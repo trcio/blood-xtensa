@@ -28,6 +28,7 @@ priv fn blood_name(t: Ty) -> str {
 priv fn is_float(t: Ty) -> bool { t is Ty.F32 | Ty.F64 }
 priv fn is_signed(t: Ty) -> bool { t is Ty.I8 | Ty.I16 | Ty.I32 | Ty.I64 | Ty.F32 | Ty.F64 }
 
+@derive(Copy)
 priv struct Dice { state: u64 }
 @overflow(wrap)
 priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
