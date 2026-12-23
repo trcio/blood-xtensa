@@ -21,6 +21,7 @@ Blood's `esp32` target uses Espressif's esp-clang 22.1.4.
 | `tls.c` | 22.1.4 only: an undefined thread-local has no TLS type, and GNU ld refuses the object that defines it. | joins the archive into one object with lld, which doesn't mind |
 | `small-struct.c` | The front end returns a struct of 1 to 4 bytes through a hidden pointer. gcc returns it in `a2`. | follows gcc |
 | `narrow-return.c` | 22.1.4 only: `signed char` results are sign-extended. gcc zero-extends them, and its callers extend again. | follows gcc |
+| `narrow-word.c` | A read or write of a whole word becomes a byte access when only some of its bits matter (18.1.2: writes only). C allows it, but the ESP32 faults on a byte access to instruction RAM, where IDF's heap keeps headers it reads as plain words. gcc narrows some reads at `-O2` as well, never the ones the heap makes. QEMU doesn't fault, so only the chip shows it. | `volatile` access keeps the word: a port uses `idf.reg_*` for anything in instruction RAM |
 
 ## Building IDF 5.4.2 itself with 22.1.4
 

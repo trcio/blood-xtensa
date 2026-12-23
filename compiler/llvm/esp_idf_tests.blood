@@ -60,3 +60,16 @@ test "the ESP-IDF runtime unit calls IDF and defines no private function" {
     // The Xtensa ELF ABI has no PC-relative data relocation.
     assert !ir.contains("i64 sub (i64 ptrtoint")
 }
+
+test "a libc call with u64 pointers and sizes goes to the ESP32 as words, with no gap left for alignment" {
+    let word = CParam.Int { scalar: BirScalar.U64 }
+    let sig = CSignature { symbol: "write", kind: FfiKind.Plain, params: [CParam.Int { scalar: BirScalar.I32 }, word, word], ret: CRet.Int { scalar: BirScalar.I64 }, callbacks: [], errno: false, variadic_from: .None }
+    let m = empty_module()
+    let memo = emit_memo_for(m, LlvmTarget.XtensaEsp32)
+    let narrowed = c_sig_abi(m, mut memo, LlvmTarget.XtensaEsp32, sig)?
+    assert narrowed.pads.len() == 0
+    // The same shape under a name that is not libc's keeps its 64-bit arguments, the first on an even register.
+    sig.symbol = "driver_write"
+    let wide = c_sig_abi(m, mut memo, LlvmTarget.XtensaEsp32, sig)?
+    assert wide.pads == [0u64, 1u64, 0u64]
+}

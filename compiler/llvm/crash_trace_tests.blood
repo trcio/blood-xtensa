@@ -65,7 +65,7 @@ test "posix_crash_target_layout covers all 19 targets exhaustively with valid PO
     for i in 0..TARGET_PROFILES.len {
         let t = TARGET_PROFILES[i].target
         let flat = crash_target_layout(t)
-        let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else { 1u64 }
+        let want_ret_sub: u64 = if target_is_arm64(t) { 4u64 } else if target_is_esp_idf(t) { 3u64 } else { 1u64 }
         assert flat.ret_sub == want_ret_sub
         if target_is_windows(t) || target_is_wasm(t) || target_is_esp_idf(t) {
             assert posix_crash_target_layout(t) is .None

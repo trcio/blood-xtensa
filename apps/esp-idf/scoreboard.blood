@@ -2,7 +2,7 @@
 /// component by component, written from the test runs' junit files and nothing else.
 ///
 /// `RESULTS` holds one directory per run: `base` (stock gcc), `clang`, `all` (every port at once),
-/// `blood-<port>` (one port) and `break-<port>[-<what>]` (a port broken on purpose). Each has one junit
+/// `blood-<port>` (one port), `qemu-base` and `qemu-all` (IDF's QEMU cases) and `break-<port>[-<what>]` (a port broken on purpose). Each has one junit
 /// file per test app and config, `<app path with dots>__<config>.xml`.
 ///
 /// Usage: `esp-idf scoreboard RESULTS CASES.json GAPS_DIR PORTS_DIR > SCOREBOARD.md`
@@ -193,6 +193,28 @@ priv fn not_run(cases: Vec<Case>) -> str {
     out
 }
 
+/// IDF's own QEMU-only cases, app by app, with gcc's C and with every port linked.
+priv fn emulated(base: Run, blood: Run) -> str {
+    let out: str = "| App | Cases that pass with gcc | Of those, with Blood |\n|---|---|---|\n"
+    let apps: Vec<str> = []
+    for (key, _) in base.cases.entries() {
+        let app = key.split("/")[0].clone()
+        if !(for a in apps { if a == app { break true } } else { false }) { apps.push(app) }
+    }
+    apps.sort()
+    let blood_apps = ran_apps(blood)
+    for app in apps {
+        let (pass, same): (u64, u64) = (0, 0)
+        for (key, v) in base.cases.entries() {
+            if key.split("/")[0] != app || v != Verdict.Pass { continue }
+            pass += 1
+            if verdict(blood, key) == .Some(Verdict.Pass) { same += 1 }
+        }
+        out.push("| $app | $pass | ${if blood_apps.contains(app) { share(same, pass) } else { "–" }} |\n")
+    }
+    out
+}
+
 priv fn failures(title: str, base: Run, r: Run) -> str {
     let (_, differ) = differences(base, r)
     let out: str = "$title: ${differ.len()}\n\n"
@@ -220,6 +242,7 @@ pub fn run(results: str, cases_file: str, gaps_dir: str, ports_dir: str) needs {
     out.push("- Baseline: IDF's test apps built with its own gcc 14.2, ${base.apps} app builds.\n- With clang: the same C built by Espressif's clang 22.1.4, ${clang.apps} app builds. No Blood is involved.\n- With Blood: the baseline build with every port below linked in place of its C file, ${blood.apps} app builds.\n\n## By component\n\n")
     out.push(components(base, clang, blood, ports, gaps))
     out.push("\n## The ports, one at a time\n\n${substitutions(results, base, ports)?}")
+    out.push("\n## QEMU only\n\nIDF marks these cases for QEMU, eFuse tests among them. None is counted above.\n\n${emulated(read_run(std.path.join(results, "qemu-base"))?, read_run(std.path.join(results, "qemu-all"))?)}")
     out.push("\n## Verdicts that differ from the baseline\n\n${failures("With every port linked", base, blood)}\n${failures("With clang", base, clang)}")
     out.push("\n## Cases the baseline itself fails: ${failed.len()}\n\nThese are not in any denominator.\n\n")
     for k in failed { out.push("- `$k`\n") }
