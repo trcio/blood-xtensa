@@ -720,13 +720,14 @@ pub fn asm_of(sig: CSignature) -> Option<str> {
     if sig.kind is FfiKind.Plain && blood.ffi_binding(sig.symbol) is blood.FfiBinding.Asm { Option.Some(blood.ffi_binding_name(sig.symbol, blood.FfiBinding.Asm)) } else { Option.None }
 }
 
-/// LLVM's spelling of gcc's `asm volatile (template : "=r" : "r".. : "memory")`: operands are `$n`
+/// LLVM's spelling of gcc's `asm volatile (template : "=&r" : "r".. : "memory")`: operands are `$n`
 /// where gcc writes `%n`, numbered alike.
 priv fn push_asm_callee(mut out: str, template: str, inputs: u64, returns: bool) {
     out.push("asm sideeffect \"")
     out.push(template.replace("%", "$$"))
     out.push("\", \"")
-    if returns { out.push("=r,") }
+    // Early-clobbered: a template of several instructions may write its result before it reads an operand.
+    if returns { out.push("=&r,") }
     for _ in 0..inputs { out.push("r,") }
     out.push("~{memory}\"")
 }

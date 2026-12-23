@@ -28,6 +28,7 @@ pub extern service Libc {
 pub extern service Cpu {
     @asm("rsr.prid %0") fn prid() -> u32;
     @asm("memw") fn memw();
+    @asm("memw ; mov %0, %3 ; wsr.scompare1 %2 ; s32c1i %0, %1, 0 ; memw") fn compare_and_swap(at: u32, expected: u32, desired: u32) -> u32;
 }
 
 /// `pdFALSE` and `pdTRUE`.
@@ -55,6 +56,63 @@ pub fn reg_read(at: u32) -> u32 needs { std.Unsafe } { std.ffi.volatile_load_u32
 @inline
 pub fn reg_write(at: u32, value: u32) needs { std.Unsafe } { std.ffi.volatile_store_u32(std.ffi.MutPtr<u32>.from_raw(at.to_u64()), value) }
 
+/// `REG_SET_BIT`, `REG_CLR_BIT` and a write of one bitfield, `value << shift` under `mask`: C reads the
+/// whole word, changes the field and writes the word back, and so do these.
+@inline
+pub fn reg_set(at: u32, bits: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) | bits) }
+@inline
+pub fn reg_clear(at: u32, bits: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) & ~bits) }
+@inline
+pub fn reg_field(at: u32, mask: u32, value: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) & ~mask | value & mask) }
+
+/// `esp_err_t`.
+pub const OK: i32 = 0
+pub const NO_MEM: i32 = 0x101
+pub const INVALID_ARG: i32 = 0x102
+pub const INVALID_STATE: i32 = 0x103
+pub const NOT_FOUND: i32 = 0x105
+pub const NOT_SUPPORTED: i32 = 0x106
+
+/// `esp_log_write` with the arguments IDF's `ESP_LOGE` and `ESP_LOGI` give it: the timestamp, the tag,
+/// then the message's own.
+pub extern service Log {
+    fn timestamp() -> u32 = "esp_log_timestamp";
+    fn check(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) = "esp_log_write";
+    fn text(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: std.ffi.CStr) = "esp_log_write";
+    fn check_number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, n: u32) = "esp_log_write";
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, n: u32) = "esp_log_write";
+}
+
+/// `ESP_LOG_ERROR` and `ESP_LOG_INFO`.
+pub const ERROR: u32 = 1
+pub const INFO: u32 = 3
+
+/// What `ESP_RETURN_ON_FALSE` does when its condition is false, short of returning.
+@cold
+pub fn refused(tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) needs { Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= ERROR {
+        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }
+        Log.check(ERROR, tag, format, Log.timestamp(), tag, func, line, text)
+    }
+}
+
+/// [[refused]] for a message that ends in a number: `format` and `colored` are the whole line, without
+/// and with `CONFIG_LOG_COLORS`.
+@cold
+pub fn refused_number(tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= ERROR {
+        Log.check_number(ERROR, tag, if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, func, line, n)
+    }
+}
+
+/// `ESP_LOGE(tag, "%s", text)`, with the text of a message that has no arguments of its own.
+@cold
+pub fn log_error(tag: std.ffi.CStr, text: std.ffi.CStr) needs { Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= ERROR {
+        Log.text(ERROR, tag, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, Log.timestamp(), tag, text)
+    }
+}
+
 /// `portENTER_CRITICAL(mux)` and `portEXIT_CRITICAL(mux)`, the interrupt forms included: on the ESP32
 /// they are the same two calls.
 @inline
@@ -65,6 +123,31 @@ pub fn exit(mux: u32) needs { Rtos } { Rtos.critical_exit(mux) }
 /// `xPortGetCoreID()`: bit 13 of the processor ID register.
 @inline
 pub fn core_id() -> u32 needs { Cpu } { (Cpu.prid() >> 13) & 1 }
+
+/// `atomic_compare_exchange_strong` on a word in internal RAM: whether the word was `expected`, and is
+/// now `desired`. [[atomic_load]] and [[atomic_store]] are `atomic_load` and `atomic_store`. They are the
+/// instructions gcc writes for an `_Atomic int`, in line, so that code in IRAM may use them.
+@inline
+pub fn exchange(at: u32, expected: u32, desired: u32) -> bool needs { Cpu } { Cpu.compare_and_swap(at, expected, desired) == expected }
+@inline
+pub fn atomic_load(at: u32) -> u32 needs { std.Unsafe, Cpu } {
+    Cpu.memw()
+    let v = load(at)
+    Cpu.memw()
+    v
+}
+@inline
+pub fn atomic_store(at: u32, value: u32) needs { std.Unsafe, Cpu } {
+    Cpu.memw()
+    store(at, value)
+    Cpu.memw()
+}
+
+/// `esp_ptr_in_iram` and `esp_ptr_internal`.
+@inline
+pub fn in_iram(p: u32) -> bool { p >= (if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { 0x4007_8000 } else { 0x4008_0000 }) && p < 0x400A_A000 }
+@inline
+pub fn internal(p: u32) -> bool { p >= 0x3FF9_0000 && p < 0x400C_2000 || p >= 0x5000_0000 && p < 0x5000_2000 || sdkconfig.ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP != 0 && p >= 0x3FF8_0000 && p < 0x3FF8_2000 }
 
 /// `portYIELD_WITHIN_API()`.
 @inline

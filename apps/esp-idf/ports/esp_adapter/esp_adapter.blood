@@ -1,0 +1,393 @@
+/// The Wi-Fi library's way into IDF: every function `components/esp_wifi/esp32/esp_adapter.c` defines, and
+/// `g_wifi_osi_funcs`, the table of 121 words through which Espressif's closed library calls them.
+///
+/// The library takes interrupts, creates its tasks and queues, and allocates every buffer through here.
+/// Most entries forward one call with an argument changed. The table names each function by the symbol C
+/// gave it, so IDF's `linker.lf` places them as before; `linker.lf` here adds the ones C marks
+/// `IRAM_ATTR`, which the library calls with the flash cache off.
+namespace esp_adapter;
+
+/// `OSI_FUNCS_TIME_BLOCKING` and FreeRTOS's `portMAX_DELAY` are both all ones, so a wait of either passes
+/// through every queue call unchanged.
+priv const FOREVER: u32 = 0xFFFF_FFFF
+
+priv const CAP_8BIT: u32 = 1 << 2
+priv const CAP_DMA: u32 = 1 << 3
+priv const CAP_SPIRAM: u32 = 1 << 10
+priv const CAP_INTERNAL: u32 = 1 << 11
+/// What the library's DMA buffers need.
+priv const DMA_BUFFER: u32 = CAP_8BIT | CAP_DMA | CAP_INTERNAL
+/// With external RAM on offer: there first, internal memory next.
+priv const LARGE_FIRST: u32 = idf.CAP_DEFAULT | CAP_SPIRAM
+priv const LARGE_SECOND: u32 = idf.CAP_DEFAULT | CAP_INTERNAL
+
+priv const WIFI_MODULE: u32 = 25
+priv const PHY_FOR_WIFI: u32 = 1
+priv const COEX_WIFI_STATUS: u32 = 1
+priv const PRIORITIES: i32 = 25
+priv const ANY_CORE: u32 = 0x7FFF_FFFF
+
+priv extern service Table {
+    @c_static("g_wifi_osi_funcs", init: [
+        8, "esp_coex_common_env_is_chip_wrapper", "set_intr_wrapper", "clear_intr_wrapper", "set_isr_wrapper",
+        "ints_on_wrapper", "ints_off_wrapper", "is_from_isr_wrapper", "esp_coex_common_spin_lock_create_wrapper",
+        "free", "esp_coex_common_int_disable_wrapper", "esp_coex_common_int_restore_wrapper",
+        "esp_coex_common_task_yield_from_isr_wrapper", "esp_coex_common_semphr_create_wrapper",
+        "esp_coex_common_semphr_delete_wrapper", "esp_coex_common_semphr_take_wrapper",
+        "esp_coex_common_semphr_give_wrapper", "wifi_thread_semphr_get_wrapper", "mutex_create_wrapper",
+        "recursive_mutex_create_wrapper", "mutex_delete_wrapper", "mutex_lock_wrapper", "mutex_unlock_wrapper",
+        "queue_create_wrapper", "queue_delete_wrapper", "queue_send_wrapper", "queue_send_from_isr_wrapper",
+        "queue_send_to_back_wrapper", "queue_send_to_front_wrapper", "queue_recv_wrapper", "uxQueueMessagesWaiting",
+        "xEventGroupCreate", "vEventGroupDelete", "xEventGroupSetBits", "xEventGroupClearBits",
+        "event_group_wait_bits_wrapper", "task_create_pinned_to_core_wrapper", "task_create_wrapper", "vTaskDelete",
+        "vTaskDelay", "task_ms_to_tick_wrapper", "xTaskGetCurrentTaskHandle", "task_get_max_priority_wrapper",
+        "malloc", "free", "esp_event_post_wrapper", "esp_get_free_internal_heap_size", "esp_random",
+        "s_esp_dport_access_stall_other_cpu_start", "s_esp_dport_access_stall_other_cpu_end",
+        "wifi_apb80m_request_wrapper", "wifi_apb80m_release_wrapper", "esp_phy_disable_wrapper",
+        "esp_phy_enable_wrapper", "esp_phy_common_clock_enable", "esp_phy_common_clock_disable",
+        "esp_phy_update_country_info", "esp_read_mac", "timer_arm_wrapper", "esp_coex_common_timer_disarm_wrapper",
+        "esp_coex_common_timer_done_wrapper", "esp_coex_common_timer_setfn_wrapper",
+        "esp_coex_common_timer_arm_us_wrapper", "wifi_reset_mac_wrapper", "wifi_clock_enable_wrapper",
+        "wifi_clock_disable_wrapper", "esp_empty_wrapper", "esp_empty_wrapper", "esp_timer_get_time", "nvs_set_i8",
+        "nvs_get_i8", "nvs_set_u8", "nvs_get_u8", "nvs_set_u16", "nvs_get_u16", "nvs_open", "nvs_close",
+        "nvs_commit", "nvs_set_blob", "nvs_get_blob", "nvs_erase_key", "os_get_random", "get_time_wrapper",
+        "os_random", "esp_log_write", "esp_log_writev", "esp_log_timestamp",
+        "esp_coex_common_malloc_internal_wrapper", "realloc_internal_wrapper", "calloc_internal_wrapper",
+        "zalloc_internal_wrapper", "wifi_malloc", "wifi_realloc", "wifi_calloc", "wifi_zalloc_wrapper",
+        "wifi_create_queue_wrapper", "wifi_delete_queue_wrapper", "coex_init_wrapper", "coex_deinit_wrapper",
+        "coex_enable_wrapper", "coex_disable_wrapper", "coex_status_get_wrapper", 0, "coex_wifi_request_wrapper",
+        "coex_wifi_release_wrapper", "coex_wifi_channel_set_wrapper", "coex_event_duration_get_wrapper",
+        "coex_pti_get_wrapper", "coex_schm_status_bit_clear_wrapper", "coex_schm_status_bit_set_wrapper",
+        "coex_schm_interval_set_wrapper", "coex_schm_interval_get_wrapper", "coex_schm_curr_period_get_wrapper",
+        "coex_schm_curr_phase_get_wrapper", "coex_schm_process_restart_wrapper", "coex_schm_register_cb_wrapper",
+        "coex_register_start_cb_wrapper", "coex_schm_flexible_period_set_wrapper",
+        "coex_schm_flexible_period_get_wrapper", "coex_schm_get_phase_by_idx_wrapper", 0xDEADBEAF])
+    fn funcs() -> std.ffi.MutPtr<u32>;
+    /// The pthread key of each task's own semaphore, and whether it has been made.
+    @c_static("blood_wifi_thread_key", init: [0, 0]) fn thread_key() -> std.ffi.MutPtr<u32>;
+    /// `sizeof(StaticQueue_t)` in this build, from `layout.c`.
+    @c_symbol("blood_static_queue_bytes") fn queue_bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("wifi_thread_semphr_free") fn free_thread_semaphore() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Cpu { @asm("rsr.ps %0") fn status() -> u32; }
+
+priv extern service Os {
+    fn route(core: i32, source: u32, line: u32) = "esp_rom_route_intr_matrix";
+    fn set_handler(line: i32, handler: u32, arg: u32) -> u32 = "xt_set_interrupt_handler";
+    fn ints_on(mask: u32) = "xt_ints_on";
+    fn ints_off(mask: u32) = "xt_ints_off";
+    fn queue_create(length: u32, item: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn queue_create_static(length: u32, item: u32, storage: u32, control: u32, kind: u8) -> u32 = "xQueueGenericCreateStatic";
+    fn queue_buffers(queue: u32, storage: u32, mut control: u32) -> i32 = "xQueueGenericGetStaticBuffers";
+    fn queue_delete(queue: u32) = "vQueueDelete";
+    fn queue_send(queue: u32, item: u32, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn queue_send_isr(queue: u32, item: u32, woken: u32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn queue_receive(queue: u32, item: u32, ticks: u32) -> i32 = "xQueueReceive";
+    fn mutex_create(kind: u8) -> u32 = "xQueueCreateMutex";
+    fn mutex_take(mutex: u32, ticks: u32) -> i32 = "xQueueTakeMutexRecursive";
+    fn mutex_give(mutex: u32) -> i32 = "xQueueGiveMutexRecursive";
+    fn semaphore_create(most: u32, first: u32) -> u32 = "xQueueCreateCountingSemaphore";
+    fn event_wait(group: u32, bits: u32, clear: i32, all: i32, ticks: u32) -> u32 = "xEventGroupWaitBits";
+    fn task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 = "xTaskCreatePinnedToCore";
+    fn key_create(key: u32, destroy: u32) -> i32 = "pthread_key_create";
+    fn key_get(key: u32) -> u32 = "pthread_getspecific";
+    fn key_set(key: u32, value: u32) -> i32 = "pthread_setspecific";
+    fn event_post(base: u32, id: i32, data: u32, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+    fn stall_other_core() = "esp_ipc_isr_stall_other_cpu";
+    fn release_other_core() = "esp_ipc_isr_release_other_cpu";
+    fn timer_arm(timer: u32, delay: u32, repeat: bool) = "ets_timer_arm";
+    fn module_reset(module: u32) = "periph_module_reset";
+    fn module_enable() = "wifi_module_enable";
+    fn module_disable() = "wifi_module_disable";
+    fn time(at: u32) -> i32 = "os_get_time";
+    fn phy_enable(modem: u32) = "esp_phy_enable";
+    fn phy_disable(modem: u32) = "esp_phy_disable";
+    fn phy_wifi(on: u8) = "phy_wifi_enable_set";
+    fn malloc(bytes: u32) -> u32 = "malloc";
+    /// `realloc` and `calloc` by the calls they are: Blood's own are 16-byte aligned.
+    fn realloc(block: u32, bytes: u32) -> u32 = "heap_caps_realloc_default";
+    fn free(block: u32) = "free";
+    fn caps_malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn caps_calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
+    fn caps_realloc(block: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_realloc";
+    fn prefer_malloc(bytes: u32, choices: u32, ...first: u32, second: u32) -> u32 = "heap_caps_malloc_prefer";
+    fn prefer_calloc(n: u32, bytes: u32, choices: u32, ...first: u32, second: u32) -> u32 = "heap_caps_calloc_prefer";
+    fn prefer_realloc(block: u32, bytes: u32, choices: u32, ...first: u32, second: u32) -> u32 = "heap_caps_realloc_prefer";
+}
+
+/// Power management (`CONFIG_PM_ENABLE`), and Wi-Fi's truce with Bluetooth over the radio
+/// (`CONFIG_SW_COEXIST_ENABLE`, `CONFIG_ESP_COEX_POWER_MANAGEMENT`): called only in a build that has them.
+priv extern service Optional {
+    fn apb_request() = "wifi_apb80m_request";
+    fn apb_release() = "wifi_apb80m_release";
+    fn init() -> i32 = "coex_init";
+    fn deinit() = "coex_deinit";
+    fn enable() -> i32 = "coex_enable";
+    fn disable() = "coex_disable";
+    fn status(bits: u8) -> u32 = "coex_status_get";
+    fn wifi_request(event: u32, latency: u32, duration: u32) -> i32 = "coex_wifi_request";
+    fn wifi_release(event: u32) -> i32 = "coex_wifi_release";
+    fn channel(primary: u8, secondary: u8) -> i32 = "coex_wifi_channel_set";
+    fn duration(event: u32, out: u32) -> i32 = "coex_event_duration_get";
+    fn status_clear(kind: u32, status: u32) = "coex_schm_status_bit_clear";
+    fn status_set(kind: u32, status: u32) = "coex_schm_status_bit_set";
+    fn interval_set(interval: u32) -> i32 = "coex_schm_interval_set";
+    fn interval_get() -> u32 = "coex_schm_interval_get";
+    fn period() -> u8 = "coex_schm_curr_period_get";
+    fn phase() -> u32 = "coex_schm_curr_phase_get";
+    fn on_start(callback: u32) -> i32 = "coex_register_start_cb";
+    fn restart() -> i32 = "coex_schm_process_restart";
+    fn on_event(kind: i32, callback: u32) -> i32 = "coex_schm_register_callback";
+    fn flexible_set(period: u8) -> i32 = "coex_schm_flexible_period_set";
+    fn flexible_get() -> u8 = "coex_schm_flexible_period_get";
+    fn phase_at(index: i32) -> u32 = "coex_schm_get_phase_by_idx";
+}
+
+priv const COEX: bool = sdkconfig.SW_COEXIST_ENABLE != 0
+priv const COEX_PERIODS: bool = sdkconfig.ESP_COEX_POWER_MANAGEMENT != 0
+priv const PM: bool = sdkconfig.PM_ENABLE != 0
+priv const ONE_CORE: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0
+priv const EXTERNAL_FIRST: bool = sdkconfig.SPIRAM_TRY_ALLOCATE_WIFI_LWIP != 0
+priv const EXTERNAL_MALLOC: bool = sdkconfig.SPIRAM_USE_MALLOC != 0
+
+/// The table's address, for the build to keep it by: nothing in Blood reads the table.
+@export("blood_wifi_osi_funcs")
+pub fn table() -> std.ffi.MutPtr<u32> { provide { Table } { Table.funcs() } }
+
+@export("wifi_malloc")
+pub fn wifi_malloc(bytes: u32) -> u32 {
+    provide { Os } { if EXTERNAL_FIRST { Os.prefer_malloc(bytes, 2, LARGE_FIRST, LARGE_SECOND) } else { Os.malloc(bytes) } }
+}
+
+@export("wifi_realloc")
+pub fn wifi_realloc(block: u32, bytes: u32) -> u32 {
+    provide { Os } { if EXTERNAL_FIRST { Os.prefer_realloc(block, bytes, 2, LARGE_FIRST, LARGE_SECOND) } else { Os.realloc(block, bytes) } }
+}
+
+@inline(always)
+priv fn zeroed(n: u32, bytes: u32) -> u32 needs { Os } {
+    if EXTERNAL_FIRST { Os.prefer_calloc(n, bytes, 2, LARGE_FIRST, LARGE_SECOND) } else { Os.caps_calloc(n, bytes, idf.CAP_DEFAULT) }
+}
+
+@export("wifi_calloc")
+pub fn wifi_calloc(n: u32, bytes: u32) -> u32 { provide { Os } { zeroed(n, bytes) } }
+
+@export("wifi_zalloc_wrapper")
+pub fn zalloc(bytes: u32) -> u32 { provide { Os } { zeroed(1, bytes) } }
+
+/// `wifi_static_queue_t`: the queue, then its storage where external RAM makes that worth choosing.
+priv const QUEUE_HANDLE: u32 = 0
+priv const QUEUE_STORAGE: u32 = 4
+
+@overflow(wrap)
+priv fn make_queue(length: u32, item: u32) -> u32 needs { std.Unsafe, Table, Os } {
+    let queue = Os.caps_malloc(8, CAP_INTERNAL | CAP_8BIT)
+    if queue == 0 { return 0 }
+    if !EXTERNAL_MALLOC {
+        idf.store(queue + QUEUE_HANDLE, Os.queue_create(length, item, 0))
+        return queue
+    }
+    // `malloc` may answer with external RAM here, and the library's queues must stay in internal memory.
+    let control = Table.queue_bytes().read()
+    let storage = Os.caps_calloc(1, control + length * item, CAP_INTERNAL | CAP_8BIT)
+    idf.store(queue + QUEUE_STORAGE, storage)
+    if storage != 0 {
+        let handle = Os.queue_create_static(length, item, storage + control, storage, 0)
+        idf.store(queue + QUEUE_HANDLE, handle)
+        if handle != 0 { return queue }
+        Os.free(storage)
+    }
+    Os.free(queue)
+    0
+}
+
+@overflow(wrap)
+priv fn drop_queue(queue: u32) needs { std.Unsafe, Os } {
+    if queue == 0 { return }
+    Os.queue_delete(idf.load(queue + QUEUE_HANDLE))
+    if EXTERNAL_MALLOC && idf.load(queue + QUEUE_STORAGE) != 0 { Os.free(idf.load(queue + QUEUE_STORAGE)) }
+    Os.free(queue)
+}
+
+@export("wifi_create_queue")
+pub fn create_queue(length: u32, item: u32) -> u32 { provide { std.Unsafe, Table, Os } { make_queue(length, item) } }
+@export("wifi_create_queue_wrapper")
+pub fn create_queue_wrapper(length: u32, item: u32) -> u32 { provide { std.Unsafe, Table, Os } { make_queue(length, item) } }
+@export("wifi_delete_queue")
+pub fn delete_queue(queue: u32) { provide { std.Unsafe, Os } { drop_queue(queue) } }
+@export("wifi_delete_queue_wrapper")
+pub fn delete_queue_wrapper(queue: u32) { provide { std.Unsafe, Os } { drop_queue(queue) } }
+
+/// Whether this runs where a task switch cannot: in an interrupt, or with interrupts masked.
+@export("is_from_isr_wrapper")
+pub fn is_from_isr() -> bool { provide { Cpu } { Cpu.status() & 15 != 0 } }
+
+@export("wifi_thread_semphr_free")
+pub fn thread_semaphore_free(semaphore: u32) { provide { Os } { if semaphore != 0 { Os.queue_delete(semaphore) } } }
+
+/// The calling task's own semaphore, made the first time it asks and deleted with the task.
+@export("wifi_thread_semphr_get_wrapper")
+@overflow(wrap)
+pub fn thread_semaphore() -> u32 {
+    provide { std.Unsafe, Table, Os } {
+        let key = Table.thread_key().raw().to_u32()
+        if idf.load(key + 4) == 0 {
+            if Os.key_create(key, std.ffi.CFn.raw(Table.free_thread_semaphore()).to_u32()) != 0 { return 0 }
+            idf.store(key + 4, 1)
+        }
+        let own = Os.key_get(idf.load(key))
+        if own != 0 { return own }
+        let made = Os.semaphore_create(1, 0)
+        if made != 0 { let _ = Os.key_set(idf.load(key), made) }
+        made
+    }
+}
+
+@export("queue_create_wrapper")
+@overflow(wrap)
+pub fn queue_create(length: u32, item: u32) -> u32 {
+    provide { std.Unsafe, Table, Os } {
+        let control = Table.queue_bytes().read()
+        let buffer = Os.prefer_malloc(control + length * item, 2, LARGE_FIRST, LARGE_SECOND)
+        if buffer == 0 { return 0 }
+        let queue = Os.queue_create_static(length, item, buffer + control, buffer, 0)
+        if queue == 0 { Os.free(buffer) }
+        queue
+    }
+}
+
+@export("queue_delete_wrapper")
+pub fn queue_delete(queue: u32) {
+    provide { Os } {
+        if queue == 0 { return }
+        let buffer: u32 = 0
+        let _ = Os.queue_buffers(queue, 0, mut buffer)
+        Os.queue_delete(queue)
+        if buffer != 0 { Os.free(buffer) }
+    }
+}
+
+// One call each, under the names the table and `linker.lf` know them by.
+
+@export("set_intr_wrapper")
+pub fn set_intr(core: i32, source: u32, line: u32, _priority: i32) { provide { Os } { Os.route(core, source, line) } }
+@export("clear_intr_wrapper")
+pub fn clear_intr(_source: u32, _line: u32) {}
+@export("set_isr_wrapper")
+pub fn set_isr(line: i32, handler: u32, arg: u32) { provide { Os } { let _ = Os.set_handler(line, handler, arg) } }
+@export("ints_on_wrapper")
+pub fn ints_on(mask: u32) { provide { Os } { Os.ints_on(mask) } }
+@export("ints_off_wrapper")
+pub fn ints_off(mask: u32) { provide { Os } { Os.ints_off(mask) } }
+@export("recursive_mutex_create_wrapper")
+pub fn recursive_mutex_create() -> u32 { provide { Os } { Os.mutex_create(4) } }
+@export("mutex_create_wrapper")
+pub fn mutex_create() -> u32 { provide { Os } { Os.mutex_create(1) } }
+@export("mutex_delete_wrapper")
+pub fn mutex_delete(mutex: u32) { provide { Os } { Os.queue_delete(mutex) } }
+@export("mutex_lock_wrapper")
+pub fn mutex_lock(mutex: u32) -> i32 { provide { Os } { Os.mutex_take(mutex, FOREVER) } }
+@export("mutex_unlock_wrapper")
+pub fn mutex_unlock(mutex: u32) -> i32 { provide { Os } { Os.mutex_give(mutex) } }
+@export("queue_send_wrapper")
+pub fn queue_send(queue: u32, item: u32, ticks: u32) -> i32 { provide { Os } { Os.queue_send(queue, item, ticks, 0) } }
+@export("queue_send_from_isr_wrapper")
+pub fn queue_send_from_isr(queue: u32, item: u32, woken: u32) -> i32 { provide { Os } { Os.queue_send_isr(queue, item, woken, 0) } }
+@export("queue_send_to_back_wrapper")
+pub fn queue_send_to_back(queue: u32, item: u32, ticks: u32) -> i32 { provide { Os } { Os.queue_send(queue, item, ticks, 0) } }
+@export("queue_send_to_front_wrapper")
+pub fn queue_send_to_front(queue: u32, item: u32, ticks: u32) -> i32 { provide { Os } { Os.queue_send(queue, item, ticks, 1) } }
+@export("queue_recv_wrapper")
+pub fn queue_recv(queue: u32, item: u32, ticks: u32) -> i32 { provide { Os } { Os.queue_receive(queue, item, ticks) } }
+@export("event_group_wait_bits_wrapper")
+pub fn event_group_wait_bits(group: u32, bits: u32, clear: i32, all: i32, ticks: u32) -> u32 { provide { Os } { Os.event_wait(group, bits, clear, all, ticks) } }
+@export("task_create_pinned_to_core_wrapper")
+pub fn task_create_pinned_to_core(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 { provide { Os } { Os.task_create(entry, name, stack, arg, priority, handle, if core < sdkconfig.FREERTOS_NUMBER_OF_CORES { core } else { ANY_CORE }) } }
+@export("task_create_wrapper")
+pub fn task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32) -> i32 { provide { Os } { Os.task_create(entry, name, stack, arg, priority, handle, ANY_CORE) } }
+@export("task_ms_to_tick_wrapper")
+pub fn task_ms_to_tick(ms: u32) -> i32 { (ms / (1000 / sdkconfig.FREERTOS_HZ)).to_i32() }
+@export("task_get_max_priority_wrapper")
+pub fn task_get_max_priority() -> i32 { PRIORITIES }
+@export("esp_event_post_wrapper")
+pub fn esp_event_post(base: u32, id: i32, data: u32, bytes: u32, ticks: u32) -> i32 { provide { Os } { Os.event_post(base, id, data, bytes, ticks) } }
+@export("s_esp_dport_access_stall_other_cpu_start")
+pub fn dport_access_stall_other_cpu_start() { provide { Os } { if !ONE_CORE { Os.stall_other_core() } } }
+@export("s_esp_dport_access_stall_other_cpu_end")
+pub fn dport_access_stall_other_cpu_end() { provide { Os } { if !ONE_CORE { Os.release_other_core() } } }
+@export("wifi_apb80m_request_wrapper")
+pub fn wifi_apb80m_request() { provide { Optional } { if PM { Optional.apb_request() } } }
+@export("wifi_apb80m_release_wrapper")
+pub fn wifi_apb80m_release() { provide { Optional } { if PM { Optional.apb_release() } } }
+@export("timer_arm_wrapper")
+pub fn timer_arm(timer: u32, delay: u32, repeat: bool) { provide { Os } { Os.timer_arm(timer, delay, repeat) } }
+@export("wifi_reset_mac_wrapper")
+pub fn wifi_reset_mac() { provide { Os } { Os.module_reset(WIFI_MODULE) } }
+@export("wifi_clock_enable_wrapper")
+pub fn wifi_clock_enable() { provide { Os } { Os.module_enable() } }
+@export("wifi_clock_disable_wrapper")
+pub fn wifi_clock_disable() { provide { Os } { Os.module_disable() } }
+@export("get_time_wrapper")
+pub fn get_time(at: u32) -> i32 { provide { Os } { Os.time(at) } }
+@export("realloc_internal_wrapper")
+pub fn realloc_internal(block: u32, bytes: u32) -> u32 { provide { Os } { Os.caps_realloc(block, bytes, DMA_BUFFER) } }
+@export("calloc_internal_wrapper")
+pub fn calloc_internal(n: u32, bytes: u32) -> u32 { provide { Os } { Os.caps_calloc(n, bytes, DMA_BUFFER) } }
+@export("zalloc_internal_wrapper")
+pub fn zalloc_internal(bytes: u32) -> u32 { provide { Os } { Os.caps_calloc(1, bytes, DMA_BUFFER) } }
+@export("esp_phy_enable_wrapper")
+pub fn esp_phy_enable() { provide { Os } { Os.phy_enable(PHY_FOR_WIFI); Os.phy_wifi(1) } }
+@export("esp_phy_disable_wrapper")
+pub fn esp_phy_disable() { provide { Os } { Os.phy_wifi(0); Os.phy_disable(PHY_FOR_WIFI) } }
+@export("esp_empty_wrapper")
+pub fn esp_empty() {}
+@export("coex_pti_get_wrapper")
+pub fn coex_pti_get(_event: u32, _pti: u32) -> i32 { 0 }
+
+// The radio's truce with Bluetooth: without `CONFIG_SW_COEXIST_ENABLE` each answers that all is well.
+
+@export("coex_init_wrapper")
+pub fn coex_init() -> i32 { provide { Optional } { if COEX { Optional.init() } else { 0 } } }
+@export("coex_deinit_wrapper")
+pub fn coex_deinit() { provide { Optional } { if COEX { Optional.deinit() } } }
+@export("coex_enable_wrapper")
+pub fn coex_enable() -> i32 { provide { Optional } { if COEX { Optional.enable() } else { 0 } } }
+@export("coex_disable_wrapper")
+pub fn coex_disable() { provide { Optional } { if COEX { Optional.disable() } } }
+@export("coex_status_get_wrapper")
+pub fn coex_status_get() -> u32 { provide { Optional } { if COEX { Optional.status(COEX_WIFI_STATUS.to_u8()) } else { 0 } } }
+@export("coex_wifi_request_wrapper")
+pub fn coex_wifi_request(event: u32, latency: u32, duration: u32) -> i32 { provide { Optional } { if COEX { Optional.wifi_request(event, latency, duration) } else { 0 } } }
+@export("coex_wifi_release_wrapper")
+pub fn coex_wifi_release(event: u32) -> i32 { provide { Optional } { if COEX { Optional.wifi_release(event) } else { 0 } } }
+@export("coex_wifi_channel_set_wrapper")
+pub fn coex_wifi_channel_set(primary: u8, secondary: u8) -> i32 { provide { Optional } { if COEX { Optional.channel(primary, secondary) } else { 0 } } }
+@export("coex_event_duration_get_wrapper")
+pub fn coex_event_duration_get(event: u32, out: u32) -> i32 { provide { Optional } { if COEX { Optional.duration(event, out) } else { 0 } } }
+@export("coex_schm_status_bit_clear_wrapper")
+pub fn coex_schm_status_bit_clear(kind: u32, status: u32) { provide { Optional } { if COEX { Optional.status_clear(kind, status) } } }
+@export("coex_schm_status_bit_set_wrapper")
+pub fn coex_schm_status_bit_set(kind: u32, status: u32) { provide { Optional } { if COEX { Optional.status_set(kind, status) } } }
+@export("coex_schm_interval_set_wrapper")
+pub fn coex_schm_interval_set(interval: u32) -> i32 { provide { Optional } { if COEX { Optional.interval_set(interval) } else { 0 } } }
+@export("coex_schm_interval_get_wrapper")
+pub fn coex_schm_interval_get() -> u32 { provide { Optional } { if COEX { Optional.interval_get() } else { 0 } } }
+@export("coex_schm_curr_period_get_wrapper")
+pub fn coex_schm_curr_period_get() -> u8 { provide { Optional } { if COEX { Optional.period() } else { 0 } } }
+@export("coex_schm_curr_phase_get_wrapper")
+pub fn coex_schm_curr_phase_get() -> u32 { provide { Optional } { if COEX { Optional.phase() } else { 0 } } }
+@export("coex_register_start_cb_wrapper")
+pub fn coex_register_start_cb(callback: u32) -> i32 { provide { Optional } { if COEX { Optional.on_start(callback) } else { 0 } } }
+@export("coex_schm_process_restart_wrapper")
+pub fn coex_schm_process_restart() -> i32 { provide { Optional } { if COEX { Optional.restart() } else { 0 } } }
+@export("coex_schm_register_cb_wrapper")
+pub fn coex_schm_register_cb(kind: i32, callback: u32) -> i32 { provide { Optional } { if COEX { Optional.on_event(kind, callback) } else { 0 } } }
+@export("coex_schm_flexible_period_set_wrapper")
+pub fn coex_schm_flexible_period_set(period: u8) -> i32 { provide { Optional } { if COEX_PERIODS { Optional.flexible_set(period) } else { 0 } } }
+@export("coex_schm_flexible_period_get_wrapper")
+pub fn coex_schm_flexible_period_get() -> u8 { provide { Optional } { if COEX_PERIODS { Optional.flexible_get() } else { 1 } } }
+@export("coex_schm_get_phase_by_idx_wrapper")
+pub fn coex_schm_get_phase_by_idx(index: i32) -> u32 { provide { Optional } { if COEX { Optional.phase_at(index) } else { 0 } } }
+
+pub fn root() {}

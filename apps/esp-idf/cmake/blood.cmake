@@ -58,7 +58,9 @@ function(blood_replace)
     # The copy is made here, so an edited source, or a new one, configures again.
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files} ${arg_PACKAGE})
     set(text "/// This build's sdkconfig, as far as the port asks for it.\nnamespace sdkconfig;\n\n")
-    foreach(option ${arg_CONFIG})
+    # The first five are the shared module's.
+    foreach(option COMPILER_OPTIMIZATION_CHECKS_SILENT LOG_MAXIMUM_LEVEL LOG_COLORS
+                   ESP_SYSTEM_SINGLE_CORE_MODE ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP ${arg_CONFIG})
         set(value ${CONFIG_${option}})
         if(value STREQUAL "y")
             set(value 1)
@@ -68,6 +70,9 @@ function(blood_replace)
         string(APPEND text "pub const ${option}: u32 = ${value}\n")
     endforeach()
     file(WRITE ${stage}/package/sdkconfig.blood "${text}")
+    # COPY keeps each file's own time, so without this a port swapped for an older one would not rebuild.
+    file(GLOB staged ${stage}/package/*.blood)
+    file(TOUCH ${staged})
 
     # Every @export is a root: what none of them reaches, strings included, stays out of the object.
     set(roots)
@@ -78,11 +83,10 @@ function(blood_replace)
             list(APPEND roots -u ${name})
         endforeach()
     endforeach()
-    # IDF's own optimization choice. Its debug level is -Og, which Blood has no counterpart for.
+    # IDF's own choice between speed and size. Its two debugging levels, -Og and -O0, build for size here:
+    # Blood's helpers are inlined at every level, and unoptimized they grow the code tenfold.
     if(CONFIG_COMPILER_OPTIMIZATION_PERF)
         set(opt 2)
-    elseif(CONFIG_COMPILER_OPTIMIZATION_NONE)
-        set(opt 0)
     else()
         set(opt s)
     endif()
@@ -96,7 +100,7 @@ function(blood_replace)
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
         COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections ${roots} --whole-archive ${stage}/port.a -o ${object}
         COMMAND ${CMAKE_OBJCOPY} --localize-hidden ${object}
-        DEPENDS ${files} ${BLOOD_COMPILER}
+        DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package
         COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"
         VERBATIM)
@@ -107,6 +111,9 @@ function(blood_replace)
     list(APPEND sources ${object})
     if(EXISTS ${arg_PACKAGE}/layout.c)
         list(APPEND sources ${arg_PACKAGE}/layout.c)
+        # Where the component keeps its private headers.
+        idf_component_get_property(component_dir ${arg_COMPONENT} COMPONENT_DIR)
+        set_source_files_properties(${arg_PACKAGE}/layout.c TARGET_DIRECTORY ${lib} PROPERTIES INCLUDE_DIRECTORIES ${component_dir})
     endif()
     set_target_properties(${lib} PROPERTIES SOURCES "${sources}")
     # linker.lf beside the package places its own helpers, as a component's LDFRAGMENTS would.

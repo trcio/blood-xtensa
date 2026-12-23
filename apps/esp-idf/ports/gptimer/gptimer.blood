@@ -1,0 +1,466 @@
+/// The general-purpose timer driver: every function `components/esp_driver_gptimer/src/gptimer.c` exports
+/// on the ESP32, and its interrupt handler. Timers and their groups are `gptimer_priv.h`'s structs, which
+/// `gptimer_common.c` shares and stays C; `layout.c` holds gcc to the offsets below.
+///
+/// With `CONFIG_GPTIMER_ISR_IRAM_SAFE` the handler runs while the flash cache is off, and with
+/// `CONFIG_GPTIMER_CTRL_FUNC_IN_IRAM` so do six of the functions: IDF's `linker.lf` puts them in IRAM by
+/// the names they have here, and what they call from this file is inlined into them.
+namespace gptimer;
+
+/// `gptimer_t`, by byte offset.
+priv const GROUP: u32 = 0
+priv const ID: u32 = 4
+priv const RESOLUTION: u32 = 8
+priv const RELOAD: u32 = 16
+priv const ALARM: u32 = 24
+priv const DIRECTION: u32 = 32
+priv const HAL: u32 = 36
+priv const HAL_DEVICE: u32 = 36
+priv const STATE: u32 = 44
+priv const PRIORITY: u32 = 48
+priv const INTR: u32 = 52
+priv const MUX: u32 = 56
+priv const ON_ALARM: u32 = 64
+priv const USER: u32 = 68
+priv const CLOCK: u32 = 72
+priv const PM_LOCK: u32 = 76
+priv const FLAGS: u32 = 80 + 16 * sdkconfig.PM_ENABLE
+priv const BYTES: u32 = FLAGS + 8
+
+/// Its bitfields.
+priv const INTR_SHARED: u32 = 1
+priv const AUTO_RELOAD: u32 = 2
+priv const ALARM_ON: u32 = 4
+
+/// `gptimer_group_t`.
+priv const GROUP_MUX: u32 = 4
+priv const GROUP_TIMERS: u32 = 12
+priv const GROUPS: u32 = 2
+priv const TIMERS: u32 = 2
+
+/// `gptimer_fsm_t`.
+priv const INIT: u32 = 0
+priv const ENABLED: u32 = 1
+priv const STOPPING: u32 = 2
+priv const RUNNING: u32 = 3
+priv const STARTING: u32 = 4
+
+/// One timer's registers within its group's, and the bits of the first.
+priv const TIMER_BYTES: u32 = 0x24
+priv const CONFIG: u32 = 0x00
+priv const COUNT_LOW: u32 = 0x04
+priv const COUNT_HIGH: u32 = 0x08
+priv const ALARM_LOW: u32 = 0x10
+priv const ALARM_HIGH: u32 = 0x14
+priv const RELOAD_LOW: u32 = 0x18
+priv const RELOAD_HIGH: u32 = 0x1C
+priv const CONFIG_ALARM: u32 = 1 << 10
+priv const CONFIG_LEVEL_INTR: u32 = 1 << 11
+priv const CONFIG_RELOAD: u32 = 1 << 29
+priv const CONFIG_UP: u32 = 1 << 30
+priv const CONFIG_RUN: u32 = 1 << 31
+priv const INTR_ENABLE: u32 = 0x98
+priv const INTR_STATUS: u32 = 0xA0
+priv const INTR_CLEAR: u32 = 0xA4
+
+priv const INTR_FLAG_SHARED: u32 = 1 << 8
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+priv const INTR_FLAG_DISABLED: u32 = 1 << 11
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+
+priv extern service Driver {
+    fn acquire_group(id: u32) -> u32 = "gptimer_acquire_group_handle";
+    fn release_group(group: u32) = "gptimer_release_group_handle";
+    fn select_clock(timer: u32, source: u32, resolution: u32) -> i32 = "gptimer_select_periph_clock";
+    fn hal_init(hal: u32, group: u32, timer: u32) = "timer_hal_init";
+    fn hal_deinit(hal: u32) = "timer_hal_deinit";
+    fn set_count(hal: u32, value: u64) = "timer_hal_set_counter_value";
+    fn capture(hal: u32) -> u64 = "timer_hal_capture_and_get_counter_value";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bit: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn intr_enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn block_bytes(block: u32) -> u32 = "heap_caps_get_allocated_size";
+    fn created(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, timer: u32, at: u32, bytes: u32) = "esp_log_write";
+    fn deleted(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, timer: u32) = "esp_log_write";
+}
+
+priv extern service Data {
+    @c_symbol("timer_group_periph_signals") fn signals() -> std.ffi.Ptr<u32>;
+    @c_symbol("gptimer_default_isr") fn handler() -> std.ffi.CFn<u64>;
+}
+
+/// `gptimer_alarm_event_data_t`.
+@repr(C) @derive(Copy)
+pub struct Event { count: u64, alarm: u64 }
+
+priv extern service Callback { @indirect fn on_alarm(callback: u64, timer: u32, mut event: Event, user: u32) -> bool; }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"gptimer", func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline @overflow(wrap)
+priv fn set_wide(at: u32, field: u32, value: u64) needs { std.Unsafe } {
+    set(at, field, value.to_u32())
+    set(at, field + 4, (value >> 32).to_u32())
+}
+@inline @overflow(wrap)
+priv fn get_wide(at: u32, field: u32) -> u64 needs { std.Unsafe } { get(at, field).to_u64() | get(at, field + 4).to_u64() << 32 }
+
+/// The address of one of a timer's registers.
+@inline @overflow(wrap)
+priv fn reg(timer: u32, register: u32) -> u32 needs { std.Unsafe } { get(timer, HAL_DEVICE) + TIMER_BYTES * get(timer, ID) + register }
+/// Sets or clears one bit of its config register: one bitfield assignment in C.
+@inline
+priv fn config_bit(timer: u32, bit: u32, on: bool) needs { std.Unsafe } { idf.reg_field(reg(timer, CONFIG), bit, if on { bit } else { 0 }) }
+@inline
+priv fn alarm_switch(timer: u32, on: bool) needs { std.Unsafe } {
+    config_bit(timer, CONFIG_ALARM, on)
+    config_bit(timer, CONFIG_LEVEL_INTR, on)
+}
+@inline
+priv fn event_bit(timer: u32) -> u32 needs { std.Unsafe } { 1u32 << (get(timer, ID) & 31) }
+
+/// Turns the timer's interrupt on or off in the register its group shares.
+@overflow(wrap)
+priv fn intr_switch(timer: u32, on: bool) needs { std.Unsafe } { idf.reg_field(get(timer, HAL_DEVICE) + INTR_ENABLE, event_bit(timer), if on { event_bit(timer) } else { 0 }) }
+
+/// Gives the timer the first free place in a group.
+@overflow(wrap)
+priv fn join_group(timer: u32) -> i32 needs { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+    for g in 0..GROUPS {
+        let group = Driver.acquire_group(g)
+        if group == 0 {
+            idf.refused_number(c"gptimer", c"gptimer_register_to_group", 56, c"E (%lu) %s: %s(%d): no mem for group (%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no mem for group (%d)\u{1b}[0m\n", g)
+            return idf.NO_MEM
+        }
+        let place: u32 = TIMERS
+        idf.enter(group + GROUP_MUX)
+        for i in 0..TIMERS {
+            if get(group, GROUP_TIMERS + 4 * i) == 0 {
+                set(group, GROUP_TIMERS + 4 * i, timer)
+                place = i
+                break
+            }
+        }
+        idf.exit(group + GROUP_MUX)
+        if place < TIMERS {
+            set(timer, ID, place)
+            set(timer, GROUP, group)
+            return idf.OK
+        }
+        Driver.release_group(group)
+    }
+    refuse(idf.NOT_FOUND, c"gptimer_register_to_group", 79, c"no free timer")
+}
+
+@overflow(wrap)
+priv fn destroy(timer: u32) -> i32 needs { std.Unsafe, Driver, idf.Rtos, idf.Libc, idf.Log } {
+    if get(timer, PM_LOCK) != 0 {
+        let e = Driver.pm_delete(get(timer, PM_LOCK))
+        if e != idf.OK { return refuse(e, c"gptimer_destroy", 126, c"delete pm_lock failed") }
+    }
+    if get(timer, INTR) != 0 {
+        let e = Driver.intr_free(get(timer, INTR))
+        if e != idf.OK { return refuse(e, c"gptimer_destroy", 129, c"delete interrupt service failed") }
+    }
+    let group = get(timer, GROUP)
+    if group != 0 {
+        idf.enter(group + GROUP_MUX)
+        set(group, GROUP_TIMERS + 4 * get(timer, ID), 0)
+        idf.exit(group + GROUP_MUX)
+        Driver.release_group(group)
+    }
+    idf.Libc.free(timer)
+    idf.OK
+}
+
+/// `gptimer_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { clock: u32, direction: u32, resolution: u32, priority: u32, flags: u32 }
+
+/// Sets up a timer already in a group: its clock, count, direction and state.
+@overflow(wrap)
+priv fn set_up(timer: u32, c: Config) -> i32 needs { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+    let group = get(timer, GROUP)
+    Driver.hal_init(timer + HAL, get(group, 0), get(timer, ID))
+    let e = Driver.select_clock(timer, c.clock, c.resolution)
+    if e != idf.OK { return refuse(e, c"gptimer_new_timer", 183, c"set periph clock failed") }
+    Driver.set_count(timer + HAL, 0)
+    config_bit(timer, CONFIG_UP, c.direction == 1)
+    idf.enter(group + GROUP_MUX)
+    intr_switch(timer, false)
+    idf.reg_write(get(timer, HAL_DEVICE) + INTR_CLEAR, event_bit(timer))
+    idf.exit(group + GROUP_MUX)
+    set(timer, MUX, idf.MUX_FREE)
+    set(timer, MUX + 4, 0)
+    set(timer, STATE, INIT)
+    set(timer, DIRECTION, c.direction)
+    set(timer, PRIORITY, c.priority)
+    set(timer, FLAGS, c.flags & INTR_SHARED)
+    idf.OK
+}
+
+@export("gptimer_new_timer")
+@overflow(wrap)
+pub fn new_timer(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"gptimer_new_timer", 146, c"invalid argument") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"gptimer_new_timer", 146, c"invalid argument") }
+        let c = given.read()
+        if c.resolution == 0 {
+            idf.refused_number(c"gptimer", c"gptimer_new_timer", 147, c"E (%lu) %s: %s(%d): invalid timer resolution:%lu\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid timer resolution:%lu\u{1b}[0m\n", c.resolution)
+            return idf.INVALID_ARG
+        }
+        if c.priority != 0 && 1u32 << (c.priority & 31) & LOW_MEDIUM_PRIORITIES == 0 {
+            idf.refused_number(c"gptimer", c"gptimer_new_timer", 149, c"E (%lu) %s: %s(%d): invalid interrupt priority:%d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid interrupt priority:%d\u{1b}[0m\n", c.priority)
+            return idf.INVALID_ARG
+        }
+        // `allow_pd` and its older name: the ESP32 cannot save a timer's registers through light sleep.
+        if c.flags & 6 != 0 { return refuse(idf.NOT_SUPPORTED, c"gptimer_new_timer", 155, c"not able to power down in light sleep") }
+        let timer = idf.Libc.calloc(1, BYTES, if sdkconfig.GPTIMER_OBJ_CACHE_SAFE != 0 { CAP_INTERNAL_8BIT } else { idf.CAP_DEFAULT })
+        if timer == 0 { return refuse(idf.NO_MEM, c"gptimer_new_timer", 159, c"no mem for gptimer") }
+        let joined = join_group(timer)
+        let ready = if joined != idf.OK { refuse(joined, c"gptimer_new_timer", 161, c"register timer failed") } else { set_up(timer, c) }
+        if ready != idf.OK {
+            let _ = destroy(timer)
+            return ready
+        }
+        if sdkconfig.GPTIMER_ENABLE_DEBUG_LOG != 0 {
+            Driver.created(4, c"gptimer", c"D (%lu) %s: new gptimer (%d,%d) at %p, %zu bytes used\n", idf.Log.timestamp(), c"gptimer", get(get(timer, GROUP), 0), get(timer, ID), timer, Driver.block_bytes(timer))
+        }
+        idf.store(out, timer)
+        idf.OK
+    }
+}
+
+@export("gptimer_del_timer")
+@overflow(wrap)
+pub fn del_timer(timer: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Cpu, idf.Libc, idf.Log } {
+        if timer == 0 { return refuse(idf.INVALID_ARG, c"gptimer_del_timer", 215, c"invalid argument") }
+        if idf.atomic_load(timer + STATE) != INIT { return refuse(idf.INVALID_STATE, c"gptimer_del_timer", 216, c"timer not in init state") }
+        if sdkconfig.GPTIMER_ENABLE_DEBUG_LOG != 0 {
+            Driver.deleted(4, c"gptimer", c"D (%lu) %s: del timer (%d,%d)\n", idf.Log.timestamp(), c"gptimer", get(get(timer, GROUP), 0), get(timer, ID))
+        }
+        Driver.hal_deinit(timer + HAL)
+        let e = destroy(timer)
+        if e != idf.OK { refuse(e, c"gptimer_del_timer", 229, c"destroy gptimer failed") } else { idf.OK }
+    }
+}
+
+@export("gptimer_set_raw_count")
+@overflow(wrap)
+pub fn set_raw_count(timer: u32, value: u64) -> i32 {
+    provide { Driver, idf.Rtos } {
+        if timer == 0 { return idf.INVALID_ARG }
+        idf.enter(timer + MUX)
+        Driver.set_count(timer + HAL, value)
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+@export("gptimer_get_raw_count")
+@overflow(wrap)
+pub fn get_raw_count(timer: u32, value: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos } {
+        if timer == 0 || value == 0 { return idf.INVALID_ARG }
+        idf.enter(timer + MUX)
+        set_wide(value, 0, Driver.capture(timer + HAL))
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+@export("gptimer_get_resolution")
+pub fn get_resolution(timer: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if timer == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"gptimer_get_resolution", 270, c"invalid argument") }
+        idf.store(out, get(timer, RESOLUTION))
+        idf.OK
+    }
+}
+
+@export("gptimer_get_captured_count")
+@overflow(wrap)
+pub fn get_captured_count(timer: u32, value: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos } {
+        if timer == 0 || value == 0 { return idf.INVALID_ARG }
+        idf.enter(timer + MUX)
+        set(value, 4, idf.reg_read(reg(timer, COUNT_HIGH)))
+        set(value, 0, idf.reg_read(reg(timer, COUNT_LOW)))
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+/// Allocates the timer's interrupt, once.
+@overflow(wrap)
+priv fn install_handler(timer: u32) -> i32 needs { std.Unsafe, Driver, Data, idf.Cpu, idf.Log } {
+    if get(timer, INTR) != 0 { return idf.OK }
+    if idf.atomic_load(timer + STATE) != INIT { return refuse(idf.INVALID_STATE, c"gptimer_register_event_callbacks", 308, c"timer not in init state") }
+    let shared = if get(timer, FLAGS) & INTR_SHARED != 0 { INTR_FLAG_SHARED } else { 0 }
+    let iram = if sdkconfig.GPTIMER_ISR_IRAM_SAFE != 0 { INTR_FLAG_IRAM } else { 0 }
+    let priority = if get(timer, PRIORITY) != 0 { 1u32 << (get(timer, PRIORITY) & 31) } else { 0 }
+    // `groups[g].timer_irq_id[t]`: each group is its module and two sources.
+    let source = idf.load(Data.signals().raw().to_u32() + 12 * get(get(timer, GROUP), 0) + 4 + 4 * get(timer, ID))
+    let e = Driver.intr_alloc(source, INTR_FLAG_DISABLED | shared | iram | priority, get(timer, HAL_DEVICE) + INTR_STATUS, event_bit(timer),
+        std.ffi.CFn.raw(Data.handler()).to_u32(), timer, timer + INTR)
+    if e != idf.OK { refuse(e, c"gptimer_register_event_callbacks", 316, c"install interrupt service failed") } else { idf.OK }
+}
+
+@export("gptimer_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(timer: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, Driver, Data, idf.Rtos, idf.Cpu, idf.Log } {
+        if timer == 0 || callbacks == 0 { return refuse(idf.INVALID_ARG, c"gptimer_register_event_callbacks", 292, c"invalid argument") }
+        let on_alarm = idf.load(callbacks)
+        if sdkconfig.GPTIMER_ISR_IRAM_SAFE != 0 {
+            if on_alarm != 0 && !idf.in_iram(on_alarm) { return refuse(idf.INVALID_ARG, c"gptimer_register_event_callbacks", 299, c"on_alarm callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"gptimer_register_event_callbacks", 302, c"user context not in internal RAM") }
+        }
+        let e = install_handler(timer)
+        if e != idf.OK { return e }
+        let group = get(timer, GROUP)
+        idf.enter(group + GROUP_MUX)
+        intr_switch(timer, on_alarm != 0)
+        idf.exit(group + GROUP_MUX)
+        set(timer, ON_ALARM, on_alarm)
+        set(timer, USER, user)
+        idf.OK
+    }
+}
+
+@export("gptimer_set_alarm_action")
+@overflow(wrap)
+pub fn set_alarm_action(timer: u32, config: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if config != 0 {
+            if sdkconfig.GPTIMER_CTRL_FUNC_IN_IRAM != 0 && !idf.internal(config) { return idf.INVALID_ARG }
+            let (alarm, reload, auto) = (get_wide(config, 0), get_wide(config, 8), get(config, 16) & 1 != 0)
+            // Reloading to the alarm's own count would ring for ever.
+            if auto && alarm == reload { return idf.INVALID_ARG }
+            idf.enter(timer + MUX)
+            set_wide(timer, RELOAD, reload)
+            set_wide(timer, ALARM, alarm)
+            set(timer, FLAGS, get(timer, FLAGS) & ~AUTO_RELOAD | ALARM_ON | (if auto { AUTO_RELOAD } else { 0 }))
+            idf.reg_write(reg(timer, RELOAD_HIGH), (reload >> 32).to_u32())
+            idf.reg_write(reg(timer, RELOAD_LOW), reload.to_u32())
+            idf.reg_write(reg(timer, ALARM_HIGH), (alarm >> 32).to_u32())
+            idf.reg_write(reg(timer, ALARM_LOW), alarm.to_u32())
+            idf.exit(timer + MUX)
+        } else {
+            idf.enter(timer + MUX)
+            set(timer, FLAGS, get(timer, FLAGS) & ~(AUTO_RELOAD | ALARM_ON))
+            idf.exit(timer + MUX)
+        }
+        idf.enter(timer + MUX)
+        config_bit(timer, CONFIG_RELOAD, get(timer, FLAGS) & AUTO_RELOAD != 0)
+        alarm_switch(timer, get(timer, FLAGS) & ALARM_ON != 0)
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+@export("gptimer_enable")
+@overflow(wrap)
+pub fn enable(timer: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Cpu, idf.Log } {
+        if timer == 0 { return refuse(idf.INVALID_ARG, c"gptimer_enable", 373, c"invalid argument") }
+        if !idf.exchange(timer + STATE, INIT, ENABLED) { return refuse(idf.INVALID_STATE, c"gptimer_enable", 377, c"timer not in init state") }
+        if get(timer, PM_LOCK) != 0 {
+            let e = Driver.pm_acquire(get(timer, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"gptimer_enable", 382, c"acquire pm_lock failed") }
+        }
+        if get(timer, INTR) != 0 {
+            let e = Driver.intr_enable(get(timer, INTR))
+            if e != idf.OK { return refuse(e, c"gptimer_enable", 387, c"enable interrupt service failed") }
+        }
+        idf.OK
+    }
+}
+
+@export("gptimer_disable")
+@overflow(wrap)
+pub fn disable(timer: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Cpu, idf.Log } {
+        if timer == 0 { return refuse(idf.INVALID_ARG, c"gptimer_disable", 395, c"invalid argument") }
+        if !idf.exchange(timer + STATE, ENABLED, INIT) { return refuse(idf.INVALID_STATE, c"gptimer_disable", 399, c"timer not in enable state") }
+        if get(timer, INTR) != 0 {
+            let e = Driver.intr_disable(get(timer, INTR))
+            if e != idf.OK { return refuse(e, c"gptimer_disable", 404, c"disable interrupt service failed") }
+        }
+        if get(timer, PM_LOCK) != 0 {
+            let e = Driver.pm_release(get(timer, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"gptimer_disable", 409, c"release pm_lock failed") }
+        }
+        idf.OK
+    }
+}
+
+@export("gptimer_start")
+@overflow(wrap)
+pub fn start(timer: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if idf.atomic_load(timer + STATE) == RUNNING { return idf.OK }
+        if !idf.exchange(timer + STATE, ENABLED, STARTING) { return idf.INVALID_STATE }
+        idf.enter(timer + MUX)
+        alarm_switch(timer, get(timer, FLAGS) & ALARM_ON != 0)
+        // An alarm close to the current count may ring as soon as this lands.
+        config_bit(timer, CONFIG_RUN, true)
+        idf.atomic_store(timer + STATE, RUNNING)
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+@export("gptimer_stop")
+@overflow(wrap)
+pub fn stop(timer: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if idf.atomic_load(timer + STATE) == ENABLED { return idf.OK }
+        if !idf.exchange(timer + STATE, RUNNING, STOPPING) { return idf.INVALID_STATE }
+        idf.enter(timer + MUX)
+        config_bit(timer, CONFIG_RUN, false)
+        alarm_switch(timer, false)
+        idf.atomic_store(timer + STATE, ENABLED)
+        idf.exit(timer + MUX)
+        idf.OK
+    }
+}
+
+/// The interrupt handler. The hardware turns the alarm off as it rings, so an auto-reloading timer
+/// has its alarm turned back on here, before the callback, which may set another.
+@export("gptimer_default_isr")
+@overflow(wrap)
+pub fn default_isr(timer: u32) {
+    provide { std.Unsafe, Driver, idf.Rtos } { provide { Callback } {
+        let group = get(timer, GROUP)
+        let on_alarm = get(timer, ON_ALARM)
+        if idf.reg_read(get(timer, HAL_DEVICE) + INTR_STATUS) & 3 & event_bit(timer) == 0 { return }
+        let event = Event { count: Driver.capture(timer + HAL), alarm: get_wide(timer, ALARM) }
+        idf.enter(group + GROUP_MUX)
+        idf.reg_write(get(timer, HAL_DEVICE) + INTR_CLEAR, event_bit(timer))
+        if get(timer, FLAGS) & AUTO_RELOAD != 0 { alarm_switch(timer, true) }
+        idf.exit(group + GROUP_MUX)
+        if on_alarm != 0 && Callback.on_alarm(on_alarm.to_u64(), timer, mut event, get(timer, USER)) { Driver.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}

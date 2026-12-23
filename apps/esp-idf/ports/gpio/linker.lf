@@ -1,0 +1,6 @@
+# gpio.c marks these IRAM_ATTR: they run with the flash cache off when the service is installed with
+# ESP_INTR_FLAG_IRAM.
+[mapping:blood_gpio]
+archive: libesp_driver_gpio.a
+entries:
+    gpio: gpio_intr_service (noflash)

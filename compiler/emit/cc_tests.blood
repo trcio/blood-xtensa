@@ -7601,6 +7601,11 @@ test "b2685: emit_cc_flags_for_cpu includes -Werror=frame-larger-than and stderr
     assert wasm.contains("-Werror=frame-larger-than")
 }
 
+test "an ESP32 C entry still takes its body in line at -Os and -Oz" {
+    let entry = "define ccc i32 @on_timer(i32 %p0) #0 {\nentry:\n  %r = call fastcc i32 @body(i32 %p0)${compiler.ESP_ENTRY_CALL_ATTRS}\n  ret i32 %r\n}\n"
+    for level in [LIBLLVM_LEVEL_OS, LIBLLVM_LEVEL_OZ] { assert emit_ir_with_size_attr(entry, level) == entry }
+}
+
 /// Issue #1308: `emit_ir_with_size_attr` strips large-switch call-site `alwaysinline` on `-Os`/`-Oz`
 /// (preserving `define ... alwaysinline` and `@__blood_sso_pack`), and real `clang` inlines
 /// switch-arm helpers at `-O3` while keeping both plain and `inlinehint` helpers out of line at `-Os`/`-Oz`.
