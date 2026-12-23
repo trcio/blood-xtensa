@@ -686,7 +686,8 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
             emit_ir4(mut out, fe, "  %lmm_e~2_~n = extractelement ~0 ~1, i32 ~2\n  %lmm_l~2_~n = and i8 %lmm_e~2_~n, 1\n  %lmm_z~2_~n = zext i8 %lmm_l~2_~n to ~3\n  %lmm_h~2_~n = shl ~3 %lmm_z~2_~n, ~2\n", n, vt, mv, k, ty)
             if i > 0 {
                 let before: str = if i == 1 { "%lmm_h0_$n" } else { "%lmm_o${i - 1}_$n" }
-                let name: str = if i + 1 == w { dreg.clone() } else { "%lmm_o${i}_$n" }
+                let own: str = if i + 1 == w { "" } else { "%lmm_o${i}_$n" }
+                let name: view str = if i + 1 == w { dreg } else { own }
                 emit_ir4(mut out, fe, "  ~0 = or ~1 ~2, %lmm_h~3_~n\n", n, name, ty, before, k)
             }
         }

@@ -2,15 +2,15 @@
 
 Blood's `esp32` target uses Espressif's esp-clang 22.1.4.
 
-| | 18.1.2, which IDF 5.4.2 pins | 22.1.4 |
-|---|---|---|
-| reads the IR Blood writes | no: `getelementptr nuw` is newer than it | yes |
-| builds IDF's own apps | yes | with the four adjustments below |
-| `bitcast <16 x i1>` to an integer | crashes | wrong code |
+| | Espressif 18.1.2, which IDF 5.4.2 pins | Espressif 22.1.4 | upstream 22.1.8, Xtensa enabled as experimental |
+|---|---|---|---|
+| reads the IR Blood writes | no: `getelementptr nuw` is newer than it | yes | yes, but its backend gives up on 9 of the 31 modules of a small program ("fixup value must be 4-byte aligned", and the scavenger failure below) |
+| builds IDF's own apps | the one tried, `esp_ringbuf` | 177 of 202, with the adjustments below | no: its clang refuses `-mcpu=esp32` |
+| `bitcast <16 x i1>` to an integer | crashes | wrong code | gives up: "Cannot select" |
 
 ## Defects in Espressif's backend, and what Blood does about each
 
-`llvm/` holds the file named; both releases have the defect unless the table says otherwise.
+`llvm/` holds the file named; both of Espressif's releases have the defect unless the table says otherwise. Upstream has the first four too, though it stops on the first instead of writing wrong code.
 
 | Reproduction | What happens | Blood's answer |
 |---|---|---|
@@ -30,3 +30,12 @@ None of these is a wrong result; each is IDF expecting clang 18 or gcc.
 - New warnings meet IDF's `-Werror=...`.
 - `-fdump-rtl-expand` is a gcc option, set by some test configurations.
 - The `-Os` bootloader is 192 bytes over its 28 KiB with frame pointers, and larger configurations are over without them.
+
+The 25 of 202 app builds that still fail:
+
+| Why | Builds | Whose fault |
+|---|---|---|
+| code too big for IRAM, by 2 to 37 KB: LLVM inlines and unrolls more than gcc (`tlsf.c` takes 34 KB against 15) | 7 | LLVM |
+| bootloader too big | 4 | LLVM |
+| `__ubsan_handle_function_type_mismatch` is missing from IDF's sanitizer runtime | 9 | IDF |
+| nested functions (`esp_pm`) and the literal `23.5d` (`cxx/exception`), which only gcc accepts | 5 | IDF's tests |
