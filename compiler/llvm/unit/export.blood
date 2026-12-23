@@ -694,6 +694,7 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
     let is_p32 = pw is PtrWidth.B32
     for j in 0..plan.params.len() {
         let pa = abi.params[j]; let ty = f.params[j].ty
+        push_c_pads(mut st.c_params, sa, j, "%unused")
         match plan.params[j] {
             ExportParam.Scalar { scalar } => { st.c_params.push("${c_scalar_param_for(target, scalar)} %p$j"); st.call_args.push("${llvm_scalar(scalar)} %p$j") }
             ExportParam.Bool => {
@@ -830,7 +831,7 @@ priv fn export_c_ret_sig(
             let bx = c_bool_ext_for(target)
             (if bx.len() > 0 { "$bx i1" } else { "i1" }, "i1")
         }
-        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => { let ext = c_extension_for(target, scalar); let lty = llvm_scalar(scalar); (if ext.len() > 0 { "$ext $lty" } else { lty.clone() }, lty) }
+        ExportRet.Scalar { scalar } | ExportRet.EnumTag { scalar } => { let ext = c_ret_extension_for(target, scalar); let lty = llvm_scalar(scalar); (if ext.len() > 0 { "$ext $lty" } else { lty.clone() }, lty) }
         ExportRet.Handle { .. } => ("ptr", "ptr")
         ExportRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(target, kind, signed)
@@ -1193,7 +1194,11 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         }
     }
     let bare_hook: Option<BareRuntimeHook> = bare_runtime_export_hook(syms.c_name, ctx.rt_mode, target, f.signal_safe)
-    let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean) && (ctx.steps is StepCount.Off)
+    // An export frame without an arena only puts thread state back when a trap unwinds to it. Under
+    // ESP-IDF a trap ends in the panic handler, so the entry stays bare and the app does not grow
+    // every FreeRTOS task's stack by the runtime's thread block.
+    let frame_unread: bool = target_is_esp_idf(target) && !(ctx.need is ExportFrameNeed.Full)
+    let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean || frame_unread) && (ctx.steps is StepCount.Off)
     let is_framed: bool = (bare_hook is Option.None) && !f.signal_safe && !pure_leaf && !lean_uncounted
     let firewall: bool = cdylib_firewall(ctx.rt_mode, target)
     let eh: ExportEh = if !is_framed { ExportEh.None }
@@ -1386,7 +1391,7 @@ pub fn export_c_abi(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, plan: 
     let slots: Vec<CSlot> = Vec.new()
     for p in plan.params {
         slots.push(match p {
-            ExportParam.Scalar { scalar } => if scalar_row(scalar).float { CSlot.Sse } else { CSlot.Gpr { n: 1 } }
+            ExportParam.Scalar { scalar } => c_scalar_slot(scalar)
             ExportParam.StructVal { def, .. } => CSlot.Rec { def }
             ExportParam.Slice { .. } => CSlot.Gpr { n: 2 }
             ExportParam.Bool | ExportParam.ScalarPtr { .. } | ExportParam.BoolPtr | ExportParam.EnumTag { .. }

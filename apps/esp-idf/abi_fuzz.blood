@@ -1,0 +1,378 @@
+/// Turns the function types Clang's `ABITestGen.py` invents into a call fuzzer between gcc and Blood.
+///
+/// `ABITestGen.py -T tests.c` writes one C declaration per line: the enums, structs, unions and
+/// arrays it made up, then a prototype. This program reads those lines and writes both sides of every
+/// call:
+///
+/// - `c_side.c`: `c_fn<N>` checks every leaf it receives and returns a known value, and `c_calls<N>`
+///   calls Blood's `blood_fn<N>` and checks what comes back;
+/// - `lib.blood`: the same two functions in Blood, plus a call to `c_fn<N>` through its address.
+///
+/// Leaf values are a fixed hash of (function, direction, argument, leaf), so both files agree on them
+/// without sharing anything at run time. A failed leaf reports exactly which one it was.
+///
+/// Usage: `abi_fuzz TESTS.c OUT_DIR`
+namespace esp_idf.abi_fuzz
+
+/// A scalar both languages spell.
+@derive(Copy, Eq)
+priv enum Prim { Int { bits: u32, signed: bool }, Bool, F32, F64, Pointer }
+
+@derive(Copy, Eq)
+priv enum Shape { Struct, Union }
+
+/// One type `ABITestGen.py` named.
+priv enum Ty {
+    Leaf { prim: Prim },
+    Record { shape: Shape, fields: Vec<str> },
+    Array { elem: str, n: u64 },
+}
+
+/// One function: its number, its result type (`"void"` for none) and its argument types.
+priv struct Proto { id: str, ret: str, args: Vec<str> }
+
+/// A scalar inside a value: how both languages reach it from the value's own name.
+priv struct LeafAt { path: str, prim: Prim }
+
+/// Where a value sits, which is all its contents depend on.
+@derive(Copy)
+priv struct Seat { index: u64, dir: u64, arg: u64 }
+
+/// `skipped` counts prototypes using an empty record: a GNU C extension Blood refuses to pass by value.
+priv struct Corpus { types: Map<str, Ty>, order: Vec<str>, protos: Vec<Proto>, skipped: u64 = 0 }
+
+/// Result values use an argument number no parameter has.
+priv const RET_ARG: u64 = 15
+
+priv const BUILTINS: [(str, Prim); 17] = [
+    ("char", Prim.Int { bits: 8, signed: false }),
+    ("signed char", Prim.Int { bits: 8, signed: true }),
+    ("unsigned char", Prim.Int { bits: 8, signed: false }),
+    ("short", Prim.Int { bits: 16, signed: true }),
+    ("signed short", Prim.Int { bits: 16, signed: true }),
+    ("unsigned short", Prim.Int { bits: 16, signed: false }),
+    ("int", Prim.Int { bits: 32, signed: true }),
+    ("signed int", Prim.Int { bits: 32, signed: true }),
+    ("unsigned int", Prim.Int { bits: 32, signed: false }),
+    ("signed long", Prim.Int { bits: 32, signed: true }),
+    ("unsigned long", Prim.Int { bits: 32, signed: false }),
+    ("signed long long", Prim.Int { bits: 64, signed: true }),
+    ("unsigned long long", Prim.Int { bits: 64, signed: false }),
+    ("_Bool", Prim.Bool),
+    ("float", Prim.F32),
+    ("double", Prim.F64),
+    ("void*", Prim.Pointer),
+]
+
+priv fn parse_typedef(line: str, mut out: Corpus) {
+    let body = line[8..line.len() - 1].trim()
+    let cut = last_space(body)
+    let name = body[cut + 1..body.len()].clone()
+    let head = body[0..cut]
+    let ty: Ty = if head.starts_with("enum ") {
+        Ty.Leaf { prim: Prim.Int { bits: 32, signed: head.contains("-1") } }
+    } else if head.starts_with("struct ") || head.starts_with("union ") {
+        let shape: Shape = if head.starts_with("struct ") { Shape.Struct } else { Shape.Union }
+        let open = head.find("{") ?? return
+        let fields: Vec<str> = []
+        let members: str = head[open + 1..head.len() - 1].clone()
+        for part in members.split(";") {
+            let decl = part.trim()
+            if decl != "" { fields.push(decl[0..last_space(decl)].clone()) }
+        }
+        Ty.Record { shape, fields }
+    } else {
+        let open = name.find("[") ?? return
+        let n = std.num.parse_u64(name[open + 1..name.len() - 1]) ?? 0
+        name = name[0..open].clone()
+        Ty.Array { elem: head.clone(), n }
+    }
+    if out.types.contains(name) { return }
+    out.order.push(name.clone())
+    out.types.insert(name, ty)
+}
+
+priv fn last_space(s: str) -> u64 {
+    loop (i: u64 = s.len()) {
+        if i == 0 { break 0 }
+        if s.byte(i - 1) == ' ' { break i - 1 }
+        continue(i - 1)
+    }
+}
+
+/// `T7 fn12(T3 arg0, unsigned int arg1);`
+priv fn parse_proto(line: str) -> Option<Proto> {
+    let open = line.find("(") ?? return .None
+    let close = line.find(");") ?? return .None
+    let head = line[0..open]
+    let cut = last_space(head)
+    if !head[cut + 1..head.len()].starts_with("fn") { return .None }
+    let args: Vec<str> = []
+    let list: str = line[open + 1..close].clone()
+    if list != "void" {
+        for part in list.split(",") {
+            let decl = part.trim()
+            args.push(decl[0..last_space(decl)].clone())
+        }
+    }
+    .Some(Proto { id: head[cut + 3..head.len()].clone(), ret: head[0..cut].clone(), args })
+}
+
+priv fn parse(text: str) -> Corpus {
+    let out = Corpus { types: Map.new(), order: [], protos: [] }
+    for (name, prim) in BUILTINS { out.types.insert(name.clone(), Ty.Leaf { prim }) }
+    for line in text.lines() {
+        if line.starts_with("typedef ") {
+            parse_typedef(line, mut out)
+        } else if !line.starts_with(" ") && !line.starts_with("static") && !line.starts_with("extern") && !line.starts_with("//") {
+            if parse_proto(line) is .Some(p) {
+                let empty = has_empty(out, p.ret)
+                for a in p.args { if has_empty(out, a) { empty = true } }
+                if empty { out.skipped += 1 } else { out.protos.push(p) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `name` is or holds a record with no members.
+priv fn has_empty(c: Corpus, name: str) -> bool {
+    match c.types.get_view(name) {
+        .Some(Ty.Record { fields, .. }) => {
+            if fields.len() == 0 { return true }
+            for f in fields { if has_empty(c, f) { break true } } else { false }
+        }
+        .Some(Ty.Array { elem, .. }) => has_empty(c, elem)
+        _ => false
+    }
+}
+
+/// The union member a value uses: the one its seat picks among those that hold any bytes.
+priv fn union_member(c: Corpus, fields: Vec<str>, at: Seat) -> Option<u64> {
+    let live: Vec<u64> = []
+    for i in 0..fields.len() {
+        let inner: Vec<LeafAt> = []
+        leaves(c, fields[i], "", at, mut inner)
+        if inner.len() > 0 { live.push(i) }
+    }
+    if live.len() == 0 { return .None }
+    .Some(live[(at.index + at.arg + at.dir) % live.len()])
+}
+
+/// Every scalar of a value of type `name`, in order.
+priv fn leaves(c: Corpus, name: str, path: str, at: Seat, mut out: Vec<LeafAt>) {
+    let .Some(ty) = c.types.get_view(name) else { return }
+    match ty {
+        Ty.Leaf { prim } => out.push(LeafAt { path: path.clone(), prim })
+        Ty.Array { elem, n } => for i in 0..n { leaves(c, elem, "$path[$i]", at, mut out) }
+        Ty.Record { shape, fields } => if shape is Shape.Union {
+            if union_member(c, fields, at) is .Some(k) { leaves(c, fields[k], "$path.field$k", at, mut out) }
+        } else {
+            for i in 0..fields.len() { leaves(c, fields[i], "$path.field$i", at, mut out) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mix(at: Seat, leaf: u64) -> u64 {
+    let z: u64 = at.index * 0x9E37_79B9_7F4A_7C15 + at.dir * 0xBF58_476D_1CE4_E5B9 + at.arg * 0x94D0_49BB_1331_11EB + leaf * 0xD6E8_FEB8_6659_FD93 + 0x1234_5678_9ABC_DEF1
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+@derive(Copy, Eq)
+priv enum Lang { C, Blood }
+
+/// Leaf `leaf` of the value at `at`, as a literal of `prim` in `lang`.
+priv fn literal(at: Seat, leaf: u64, prim: Prim, lang: Lang) -> str {
+    let r = mix(at, leaf)
+    match prim {
+        Prim.Bool => if (r & 1) == 1 { "true" } else { "false" }
+        Prim.F32 | Prim.F64 => {
+            let text = "${if (r & 1) == 1 { "-" } else { "" }}${(r >> 8) % 4000}.5"
+            if lang is Lang.C && prim is Prim.F32 { "${text}f" } else { text }
+        }
+        Prim.Pointer => if lang is Lang.C { "(void *)${r & 0xFFFF_FFFF}u" } else { "${r & 0xFFFF_FFFF}" }
+        Prim.Int { bits, signed } => {
+            // One bit short of the type, so a sign can be added without an overflow.
+            let mag = r >> (65 - bits.to_u64()).to_u32()
+            let text = if signed { "${if (r & 1) == 1 { "-" } else { "" }}$mag" } else { "${(mag << 1) | 1}" }
+            if lang is Lang.Blood { text } else if bits == 64 { if signed { "${text}ll" } else { "${text}ull" } } else { text }
+        }
+    }
+}
+
+/// A value of type `name` as an initializer; `next` numbers its leaves as [[leaves]] does.
+priv fn initializer(c: Corpus, name: str, at: Seat, lang: Lang, mut next: u64) -> str {
+    let .Some(ty) = c.types.get_view(name) else { return "" }
+    match ty {
+        Ty.Leaf { prim } => { next += 1; literal(at, next - 1, prim, lang) }
+        Ty.Array { elem, n } => {
+            let items: Vec<str> = []
+            for _ in 0..n { items.push(initializer(c, elem, at, lang, mut next)) }
+            let inner = std.text.join(items, ", ")
+            if lang is Lang.C { "{ $inner }" } else { "[$inner]" }
+        }
+        Ty.Record { shape, fields } => {
+            let items: Vec<str> = []
+            for i in 0..fields.len() {
+                if shape is Shape.Union && !(union_member(c, fields, at) is .Some(k) && k == i) { continue }
+                let value = initializer(c, fields[i], at, lang, mut next)
+                items.push(if lang is Lang.C { ".field$i = $value" } else { "field$i: $value" })
+            }
+            let inner = std.text.join(items, ", ")
+            if lang is Lang.C { "{ $inner }" } else { "$name { $inner }" }
+        }
+    }
+}
+
+priv fn is_leaf(c: Corpus, name: str) -> bool { c.types.get_view(name) is .Some(Ty.Leaf { .. }) }
+
+priv fn value(c: Corpus, name: str, at: Seat, lang: Lang) -> str {
+    let next: u64 = 0
+    let text = initializer(c, name, at, lang, mut next)
+    if lang is Lang.C && !is_leaf(c, name) { "($name)$text" } else if lang is Lang.C { "($name)$text" } else { text }
+}
+
+priv fn values(c: Corpus, p: Proto, index: u64, dir: u64, lang: Lang) -> str {
+    let out: Vec<str> = []
+    for a in 0..p.args.len() { out.push(value(c, p.args[a], Seat { index, dir, arg: a }, lang)) }
+    std.text.join(out, ", ")
+}
+
+/// The checks of the value `name` holds, one line per leaf.
+priv fn checks(c: Corpus, ty: str, name: str, at: Seat, lang: Lang, mut out: str) {
+    let all: Vec<LeafAt> = []
+    leaves(c, ty, "", at, mut all)
+    for i in 0..all.len() {
+        let want = literal(at, i, all[i].prim, lang)
+        let where = (at.index << 12) | (at.dir << 10) | (at.arg << 6) | (if i > 63 { 63 } else { i })
+        let end = if lang is Lang.C { ";" } else { "" }
+        let sink = if lang is Lang.C { "abi_check" } else { "Rec.check" }
+        out.push("    $sink($name${all[i].path} == $want, $where)$end\n")
+    }
+}
+
+priv fn blood_ty(c: Corpus, name: str) -> str {
+    match c.types.get_view(name) {
+        .Some(Ty.Leaf { prim }) => match prim {
+            Prim.Bool => "bool"
+            Prim.F32 => "f32"
+            Prim.F64 => "f64"
+            Prim.Pointer => "u32"
+            Prim.Int { bits, signed } => "${if signed { "i" } else { "u" }}$bits"
+        }
+        .Some(Ty.Array { elem, n }) => "[${blood_ty(c, elem.clone())}; $n]"
+        _ => name.clone()
+    }
+}
+
+priv fn blood_params(c: Corpus, p: Proto) -> str {
+    let out: Vec<str> = []
+    for a in 0..p.args.len() { out.push("${if is_leaf(c, p.args[a]) { "" } else { "move " }}a$a: ${blood_ty(c, p.args[a])}") }
+    std.text.join(out, ", ")
+}
+
+priv fn c_params(p: Proto) -> str {
+    if p.args.len() == 0 { return "void" }
+    let out: Vec<str> = []
+    for a in 0..p.args.len() { out.push("${p.args[a]} a$a") }
+    std.text.join(out, ", ")
+}
+
+/// `c_side.c`: the types as `ABITestGen.py` wrote them, both C functions of every prototype and the
+/// runner that calls them.
+priv fn c_side(c: Corpus, typedefs: str) -> str {
+    let out: str = "// Generated by apps/esp-idf/abi_fuzz.blood. Do not edit.\n#include \"abi_fuzz.h\"\n\n$typedefs\n"
+    for i in 0..c.protos.len() {
+        let p = c.protos[i]
+        out.push("${p.ret} c_fn${p.id}(${c_params(p)}) {\n")
+        for a in 0..p.args.len() { checks(c, p.args[a], "a$a", Seat { index: i, dir: 1, arg: a }, Lang.C, mut out) }
+        if p.ret != "void" { out.push("    return ${value(c, p.ret, Seat { index: i, dir: 1, arg: RET_ARG }, Lang.C)};\n") }
+        out.push("}\nextern ${p.ret} blood_fn${p.id}(${c_params(p)});\nextern void blood_calls${p.id}(void);\nextern void blood_indirect${p.id}(void *fp);\n")
+        out.push("static void c_calls${p.id}(void) {\n")
+        let call = "blood_fn${p.id}(${values(c, p, i, 0, Lang.C)})"
+        if p.ret == "void" { out.push("    $call;\n") } else {
+            out.push("    ${p.ret} r = $call;\n    (void)r;\n")
+            checks(c, p.ret, "r", Seat { index: i, dir: 0, arg: RET_ARG }, Lang.C, mut out)
+        }
+        out.push("}\n\n")
+    }
+    out.push("void abi_run(void) {\n")
+    for p in c.protos { out.push("    c_calls${p.id}(); blood_calls${p.id}(); blood_indirect${p.id}((void *)c_fn${p.id});\n") }
+    out.push("}\nconst int abi_functions = ${c.protos.len()};\n")
+    out
+}
+
+priv fn blood_side(c: Corpus) -> str {
+    let out: str = "// Generated by apps/esp-idf/abi_fuzz.blood. Do not edit.\nnamespace abi_fuzz_lib\n\n"
+    for name in c.order {
+        if has_empty(c, name) { continue }
+        if c.types.get_view(name) is .Some(Ty.Record { shape, fields }) {
+            let repr = if shape is Shape.Union { "C, union" } else { "C" }
+            let items: Vec<str> = []
+            for i in 0..fields.len() { items.push("field$i: ${blood_ty(c, fields[i])}") }
+            out.push("@repr($repr) @derive(Copy) pub struct $name { ${std.text.join(items, ", ")} }\n")
+        }
+    }
+    out.push("\nextern service Rec { fn check(ok: bool, at: u32) = \"abi_check\"; }\nextern service C {\n")
+    let ind: str = "extern service Indirect {\n"
+    for p in c.protos {
+        let sep = if p.args.len() > 0 { ", " } else { "" }
+        let ret = if p.ret == "void" { "" } else { " -> ${blood_ty(c, p.ret)}" }
+        out.push("    fn c_fn${p.id}(${blood_params(c, p)})$ret = \"c_fn${p.id}\";\n")
+        ind.push("    @indirect fn i_fn${p.id}(fp: u64$sep${blood_params(c, p)})$ret;\n")
+    }
+    out.push("}\n$ind}\n\n")
+    for i in 0..c.protos.len() {
+        let p = c.protos[i]
+        let ret = if p.ret == "void" { "" } else { " -> ${blood_ty(c, p.ret)}" }
+        out.push("priv fn fn${p.id}(${blood_params(c, p)})$ret needs { Rec, std.Unsafe } {\n")
+        for a in 0..p.args.len() { checks(c, p.args[a], "a$a", Seat { index: i, dir: 0, arg: a }, Lang.Blood, mut out) }
+        if p.ret != "void" { out.push("    ${value(c, p.ret, Seat { index: i, dir: 0, arg: RET_ARG }, Lang.Blood)}\n") }
+        let moved: Vec<str> = []
+        for a in 0..p.args.len() { moved.push("${if is_leaf(c, p.args[a]) { "" } else { "move " }}a$a") }
+        out.push("}\n@export(\"blood_fn${p.id}\") pub fn blood_fn${p.id}(${blood_params(c, p)})$ret { provide { std.Unsafe, Rec } { fn${p.id}(${std.text.join(moved, ", ")}) } }\n")
+        for (kind, sig, callee, lead) in [("calls", "", "C.c_fn", ""), ("indirect", "fp: u64", "Indirect.i_fn", "fp")] {
+            let args: Vec<str> = []
+            if lead != "" { args.push(lead.clone()) }
+            let lets: str = ""
+            for a in 0..p.args.len() {
+                let v = value(c, p.args[a], Seat { index: i, dir: 1, arg: a }, Lang.Blood)
+                if is_leaf(c, p.args[a]) { args.push(v) } else { lets.push("    let v$a = $v\n"); args.push("move v$a") }
+            }
+            let need = if kind == "calls" { "C" } else { "Indirect" }
+            out.push("priv fn ${kind}_${p.id}($sig) needs { Rec, $need, std.Unsafe } {\n$lets")
+            let call = "$callee${p.id}(${std.text.join(args, ", ")})"
+            if p.ret == "void" { out.push("    $call\n") } else {
+                out.push("    let r = $call\n")
+                checks(c, p.ret, "r", Seat { index: i, dir: 1, arg: RET_ARG }, Lang.Blood, mut out)
+            }
+            let root_sig = if kind == "calls" { "" } else { "fp: std.ffi.CSize" }
+            let pass = if kind == "calls" { "" } else { "fp.to_u64()" }
+            out.push("}\n@export(\"blood_$kind${p.id}\") pub fn blood_$kind${p.id}($root_sig) { provide { std.Unsafe, Rec } { provide { $need } { ${kind}_${p.id}($pass) } } }\n")
+        }
+        out.push("\n")
+    }
+    out.push("/// Library root.\npub fn root() {}\n")
+    out
+}
+
+/// Entry point.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: abi_fuzz TESTS.c OUT_DIR")
+        return 2
+    }
+    let text = std.sys.Fs.read_text(args[0])?
+    let c = parse(text)
+    let typedefs: str = ""
+    for line in text.lines() { if line.starts_with("typedef ") { typedefs.push("$line\n") } }
+    std.sys.Fs.make_dir_all(args[1])?
+    std.sys.write_text(std.path.join(args[1], "c_side.c"), c_side(c, typedefs))?
+    std.sys.write_text(std.path.join(args[1], "lib.blood"), blood_side(c))?
+    std.sys.Stdio.write_out("${c.protos.len()} functions, ${c.order.len()} types, ${c.skipped} functions skipped for an empty record\n")?
+    0
+}

@@ -3,10 +3,11 @@
 namespace compiler;
 
 pub struct CFallibleCb { env_ptr: str, env_ty: str, cb_res_def: u32, cb_res_al: u64, id: u64 }
-/// `aggs` holds the signature's record classification per parameter ([[c_sig_abi]]) and `at` the
+/// `aggs` holds the signature's record classification per parameter ([[c_sig_abi]]), `pads` the
+/// unused words before each, and `at` the
 /// parameter `c_arg` is writing.
 pub struct CSite {
-    types: Vec<str>, operands: Vec<str>, fixed: bool = true, aggs: Vec<Option<CAgg>> = Vec.new(), at: u64 = 0
+    types: Vec<str>, operands: Vec<str>, fixed: bool = true, aggs: Vec<Option<CAgg>> = Vec.new(), pads: Vec<u64> = Vec.new(), at: u64 = 0
     guards: Vec<CGuard>, strings: Vec<CStringTemp>, copies: Vec<CCopy>, outs: Vec<CWordOut> = Vec.new(), pools: Vec<CStrPoolCheck> = Vec.new(), fail_cbs: Vec<CFallibleCb> = Vec.new(), restores: str = ""
     null_outs: Vec<CNullOut> = Vec.new(), blocks: Vec<str> = Vec.new(), tag_outs: Vec<CTagOut> = Vec.new(), freeze_outs: Vec<CFreezeOut> = Vec.new(), freeze_post: Vec<PostFreeze> = Vec.new()
 }
@@ -623,6 +624,7 @@ priv fn c_lower_args(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut s:
     for i in 0..sig.params.len() {
         s.fixed = i < fixed
         s.at = i
+        if i < s.pads.len() { for _ in 0..s.pads[i] { c_operand(mut s, "i32", "i32", "undef") } }
         let cp = sig.params[i]
         if i < 2 {
             if objc_super_sel is Option.Some(sel) {
@@ -807,7 +809,7 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
     match ret {
         CRet.Void => emit_ir1(mut out, fe, "  call void ~0\n", 0, callee)
         CRet.Int { scalar } | CRet.Float { scalar } => {
-            let attr = c_extension_for(c.target, scalar)
+            let attr = c_ret_extension_for(c.target, scalar)
             if attr.len() > 0 { attr.push(" ") }
             if spec.ret_word is Option.Some(word) {
                 // The C word comes back as an `i32` (a pointer through `ptrtoint`): `%cbraw` for a
@@ -993,7 +995,9 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     }
     if is_addr { c_symbol_addr_load(mut out, mut fe, c, m, mut memo, dst, missing_sym)?; return }
     let s = CSite { types: Vec.new(), operands: Vec.new(), guards: Vec.new(), strings: Vec.new(), copies: Vec.new() }
-    s.aggs = c_sig_abi(m, mut memo, c.target, sig)?.params
+    let sa = c_sig_abi(m, mut memo, c.target, sig)?
+    s.pads = sa.pads.clone()
+    s.aggs = sa.params
     let fixed: u64 = match sig.variadic_from { Option.None => sig.params.len(), Option.Some(value) => value.to_u64() }
     let ret_stk: str = match sig.ret { CRet.StructVal { def } => c_ret_storage(mut fe, c, m, mut memo, mut s, dst, def)?, _ => "" }
     let super_stk: str = if objc_super_sel is Option.Some { c_slot(mut fe) } else { "" }

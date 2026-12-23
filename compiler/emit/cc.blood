@@ -69,7 +69,7 @@ priv fn cc_pre_target_flags_resolved(purpose: blood.drive_core.EmitPurpose, targ
             out.push("-fms-runtime-lib=dll")
             out.push("-ffile-compilation-dir=.")
             out.push("-fdebug-compilation-dir=.")
-        } else if pt.is_elf() {
+        } else if pt.is_elf() && !pt.is_esp_idf() {
             out.push("-fPIC")
         }
     }

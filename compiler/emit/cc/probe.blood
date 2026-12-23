@@ -56,7 +56,8 @@ priv fn cc_target_normalized(raw: str) -> str {
 /// checkout-independent compilation directories (`-ffile-compilation-dir=.`,
 /// `-fdebug-compilation-dir=.`). ELF objects are PIC so the same cached shards can enter a dylib.
 /// A WebAssembly object is position-independent by construction, and `-fPIC` there only buys
-/// the module a GOT it never needs (18% more `.wasm`), so wasm32 takes none.
+/// the module a GOT it never needs (18% more `.wasm`), so wasm32 takes none. Nor does an ESP-IDF
+/// app, which is one static image.
 /// Whether `kind`/`target` permits the GNU2 TLS dialect (`-mtls-dialect=gnu2`): the resolved
 /// `target`'s [[blood.drive_core.link_tls_gnu2_needed]] (only a Linux musl `--cdylib` on x86_64),
 /// so the compile and the LTO link read one answer. A blank `target` resolves to the host
@@ -268,7 +269,7 @@ priv fn cc_probe_native_cpu(cc_path: str, host: blood.drive_core.Target) -> Opti
     let flag: str = match host.arch() {
         compiler.TargetArch.Aarch64 => "-mcpu=native",
         compiler.TargetArch.X86_64 => "-march=native",
-        compiler.TargetArch.Wasm32 => return Option<NativeCpuSpec>.None,
+        compiler.TargetArch.Wasm32 | compiler.TargetArch.Xtensa => return Option<NativeCpuSpec>.None,
     }
     let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
         try {

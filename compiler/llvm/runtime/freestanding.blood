@@ -97,8 +97,9 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     let link = rt_visibility(rt.mode)
     let out = str_cap_seed(64000u64, "source_filename = \"blood\"\n; Freestanding ${triple} runtime\n")
     out.push("target datalayout = \"${layout}\"\ntarget triple = \"${triple}\"\n\n")
-    push_freestanding_intrinsics(mut out, pages)
-    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports, pages)
+    push_freestanding_intrinsics(mut out, pages.intrinsics)
+    push_freestanding_alloc_globals(mut out, pages)
+    push_freestanding_globals(mut out, target, rt.mode, link, rt.arena_capacity_bytes, frame, host_exports)
     push_freestanding_allocator(mut out, target, link, host_exports, pages)
     push_freestanding_libc_primitives(mut out, link)
     push_freestanding_rtsys_stubs(mut out, link)
@@ -131,9 +132,9 @@ priv const FREESTANDING_MEM_INTRINSIC_DECLS: [FreestandingIntrinsicDecl; 3] = [
     FreestandingIntrinsicDecl { sym: "@llvm.memset.p0.i32", decl: "declare void @llvm.memset.p0.i32(ptr nocapture writeonly, i8, i32, i1 immarg)" },
 ]
 
-priv fn push_freestanding_intrinsics(mut out: str, pages: FreestandingPageSource) {
-    for i in 0..pages.intrinsics.len() {
-        out.push(pages.intrinsics[i].decl)
+priv fn push_freestanding_intrinsics(mut out: str, extra: Vec<FreestandingIntrinsicDecl>) {
+    for i in 0..extra.len() {
+        out.push(extra[i].decl)
         out.push("\n")
     }
     for i in 0..FREESTANDING_CORE_INTRINSIC_DECLS.len() {
@@ -162,8 +163,7 @@ priv fn ensure_freestanding_alloc_intrinsics(mut out: str, pages: FreestandingPa
     }
 }
 
-priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports, pages: FreestandingPageSource) {
-    push_freestanding_alloc_globals(mut out, pages)
+priv fn push_freestanding_globals(mut out: str, target: LlvmTarget, mode: RtMode, link: str, arena_capacity_bytes: u64, frame: FreestandingExportFrame, host_exports: FreestandingHostExports) {
     out.push("@__blood_last_trap = ${link}global { i32, i32, ptr, i32 } zeroinitializer, align 4\n")
     if host_exports is FreestandingHostExports.Anchored {
         out.push("@llvm.used = appending global [3 x ptr] [ptr @blood_alloc, ptr @blood_free, ptr @__blood_last_trap_ptr], section \"llvm.metadata\"\n\n")
@@ -574,6 +574,12 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtT
         ("compact_rec", ["%fip = getelementptr inbounds i8, ptr %fn_name, i32 4", "%rec_fn = load i32, ptr %fip, align 1", "call void @__blood_wasm_record_trap_id(i32 %kind, i32 %rec_fn, i32 %expr_id) #1", "unreachable"]),
         ("ascii", ["%len32 = call i32 @strlen(ptr %fn_name)", "store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile ptr %fn_name, ptr %p2, align 4", "%p3 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 3", "store volatile i32 %len32, ptr %p3, align 4", "call void @__blood_wasm_reset_clone_stack()", "call void @llvm.trap()", "unreachable"]),
     ])
+    push_freestanding_trap_entries(mut out, link, trap_opts)
+}
+
+/// Every trap entry point generated code calls, over the runtime's own
+/// `@__blood_wasm_record_trap` / `@__blood_wasm_record_trap_id` sinks.
+priv fn push_freestanding_trap_entries(mut out: str, link: str, trap_opts: RtTrapOptions) {
     push_rt_trap(mut out, link, trap_opts)
     out.push("define ${link}void @__blood_fail_report() cold noreturn noinline #0 {\nentry:\n$FAIL_TRACE_GEPS  %len = load i32, ptr %lenp, align 4\n  %has = icmp ugt i32 %len, 0\n  br i1 %has, label %first, label %fallback\nfirst:\n  %e = load { ptr, i1 }, ptr %sites, align 4\n  %site = extractvalue { ptr, i1 } %e, 0\n  call void @__blood_wasm_record_trap(i32 255, ptr %site) #1\n  unreachable\nfallback:\n  call void @__blood_wasm_record_trap(i32 255, ptr @.rt_site) #1\n  unreachable\n}\n\n")
     let names = trap_names()

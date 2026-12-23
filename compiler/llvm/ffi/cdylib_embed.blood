@@ -44,10 +44,11 @@ namespace compiler;
 /// firewall at every guarded `@export` and `@c_fn`, nested ones included. The exceptions are
 /// `signal_safe` callbacks and bare runtime hooks ([[bare_runtime_export_hook]]), which
 /// emit a bare wrapper, and provably trap-free pure leaves (`export_trap_free_leaf`), which
-/// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. A freestanding/wasm
+/// still call `@__blood_trap_guard_reset()` but omit the `_setjmp` boundary. ESP-IDF traps into its
+/// panic handler, and a freestanding/wasm
 /// library traps with `unreachable` and has no host process.
 pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
-    mode is RtMode.Library && !target_is_wasm(target)
+    mode is RtMode.Library && !target_is_wasm(target) && !target_is_esp_idf(target)
 }
 
 /// The `jmp_buf` every guarded `--cdylib` `@export` / `@c_fn` wrapper reserves (`signal_safe`

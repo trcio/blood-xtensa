@@ -52,6 +52,7 @@ pub fn tramp_lower_params(mut t: Tramp, mut traps: TrapSiteTable, m: BirModule, 
     for j in 0..cb.params.len() {
         let pa = abi.params[j]
         let ty = f.params[j].ty
+        push_c_pads(mut c_params, sa, j, "%unused")
         match cb.params[j] {
             CParam.Int { scalar } => {
                 c_params.push("${c_scalar_param_for(target, scalar)} %p$j")
@@ -848,7 +849,7 @@ priv fn tramp_lower_ret(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, re
         }
         _ => fail BodyGap { reason: unsupported.clone() }
     }
-    let ext: str = match ret { CRet.Int { scalar } => c_extension_for(target, scalar), _ => "" }
+    let ext: str = match ret { CRet.Int { scalar } => c_ret_extension_for(target, scalar), _ => "" }
     if ext.len() > 0 { ext.push(" ") }
     (rt, ext)
 }

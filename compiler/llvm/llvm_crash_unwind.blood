@@ -23,7 +23,7 @@ pub const LINUX_SA_FLAGS: i32 = -2013265916
 pub const DARWIN_SA_FLAGS: i32 = 69
 
 /// Exhaustive POSIX signal frame and `sigaction`/`stack_t` layout for `target`, or `.None` for
-/// non-POSIX targets (Windows, WebAssembly). Every [[LlvmTarget]] variant is matched explicitly so
+/// non-POSIX targets (Windows, WebAssembly, ESP-IDF, whose panic handler prints its own frames). Every [[LlvmTarget]] variant is matched explicitly so
 /// adding a backend target cannot silently fall back to zeroed offsets.
 priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayout> {
     match target {
@@ -72,7 +72,8 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
         LlvmTarget.X86_64Windows
         | LlvmTarget.Aarch64Windows
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => .None
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.XtensaEsp32 => .None
     }
 }
 
@@ -95,6 +96,8 @@ pub fn crash_target_layout(target: LlvmTarget) -> CrashTargetLayout {
             let ret_sub: u64 = match target_profile(target).arch {
                 TargetArch.Aarch64 => 4
                 TargetArch.X86_64 | TargetArch.Wasm32 => 1
+                // `call8`/`callx8` are 3 bytes.
+                TargetArch.Xtensa => 3
             }
             CrashTargetLayout {
                 sigbus: 0, sig_unblock: 0, sa_size: 0, sa_handler_off: 0, sa_flags_off: 0, sa_flags: 0,
