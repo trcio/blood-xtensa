@@ -21,7 +21,11 @@ Blood's `esp32` target uses Espressif's esp-clang 22.1.4.
 | `tls.c` | 22.1.4 only: an undefined thread-local has no TLS type, and GNU ld refuses the object that defines it. | joins the archive into one object with lld, which doesn't mind |
 | `small-struct.c` | The front end returns a struct of 1 to 4 bytes through a hidden pointer. gcc returns it in `a2`. | follows gcc |
 | `narrow-return.c` | 22.1.4 only: `signed char` results are sign-extended. gcc zero-extends them, and its callers extend again. | follows gcc |
-| `narrow-word.c` | A read or write of a whole word becomes a byte access when only some of its bits matter (18.1.2: writes only). C allows it, but the ESP32 faults on a byte access to instruction RAM, where IDF's heap keeps headers it reads as plain words. gcc narrows some reads at `-O2` as well, never the ones the heap makes. QEMU doesn't fault, so only the chip shows it. | `volatile` access keeps the word: a port uses `idf.reg_*` for anything in instruction RAM |
+| `narrow-word.c` | A read or write of a whole word becomes a byte access when only some of its bits matter (18.1.2: writes only). C allows it, but the ESP32 faults on a byte access to instruction RAM, where IDF keeps heap headers and interrupt lists it reads as plain words. IDF does it in `tlsf_block_functions.h:103` and `rtc_module.c:147`. gcc narrows some reads at `-O2` as well, never those. QEMU doesn't fault, so only the chip shows it. | `volatile` access keeps the word: a port uses `idf.reg_*` for anything in instruction RAM |
+
+`complex-atomic.c` is clang's own, on every target, and Blood never goes through it: `+=` on an `_Atomic` complex number is a load, then a store.
+
+Float division calls a library function: 115 cycles against the 58 of gcc's inline sequence, in IDF's own benchmark. Blood's `f32` division costs the same.
 
 ## Building IDF 5.4.2 itself with 22.1.4
 
@@ -40,3 +44,21 @@ The 25 of 202 app builds that still fail:
 | bootloader too big | 4 | LLVM |
 | `__ubsan_handle_function_type_mismatch` is missing from IDF's sanitizer runtime | 9 | IDF |
 | nested functions (`esp_pm`) and the literal `23.5d` (`cxx/exception`), which only gcc accepts | 5 | IDF's tests |
+
+## IDF's tests on the board, built with 22.1.4
+
+No Blood is involved. In the apps that build, 2,527 cases pass with gcc and 2,301 of those with clang. The other 226, one cause each:
+
+| Cases | Why | Whose fault |
+|---|---|---|
+| 104 | Byte reads of words in instruction RAM (`narrow-word.c`). Seven cache-off configurations and `mspi_test` stop in `tlsf_block_functions.h:103` before any test runs; one ULP case stops in `rtc_module.c:147`. | LLVM narrows what gcc doesn't; IDF counts on it without `volatile` |
+| 40 | The case only passes in gcc's order. clang registers a file's cases last to first. Run back to front, clang passes all of these, and gcc's own build fails the same cases or their neighbours. | IDF's tests |
+| 24 | `+=` on `_Atomic` complex numbers loses updates (`complex-atomic.c`) | clang |
+| 23 | `ledc`'s cache-off configuration: the code leaves 212 bytes of IRAM, and the heap reports the scrap through `printf` before `printf` works | LLVM's code size |
+| 16 | The test panics by writing to address 0. That is undefined in C, so clang drops the write and runs on into the next function. | IDF's test |
+| 8 | `protocomm` overflows the main task's stack | LLVM's stack use |
+| 6 | `malloc(0) == NULL` is decided by the compiler, which may assume a result it chooses | clang, within the C standard |
+| 3 | the division benchmark above | LLVM |
+| 2 | `gdbstub_runtime`: GDB's 3-second timeout, which gcc's build also misses | the rig |
+
+What this says about Blood's code: the first row is the one to design for, and the ports pass the cache-off tests because they keep no data in instruction RAM.
