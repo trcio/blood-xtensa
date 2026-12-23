@@ -17,11 +17,20 @@ pub fn dt_unit_ir(input: UnitInput, triple: str) -> str fails { Malformed, BodyG
 /// `-O0` is the level a `blood test` run compiles at, so a symbol only that level keeps in the body
 /// (an affinity mask on Darwin, af5cd5eb0's eventfd family) fails here rather than at link time.
 pub fn dt_judge(cc: str, triple: str, what: str, opt: str, module: str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    // Only Espressif's LLVM has the ESP32's backend; without it the module goes unjudged, and says so.
+    let esp = triple.starts_with("xtensa")
+    let esp_dir = if esp { ir_judge_env("BLOOD_ESP_CLANG") } else { "" }
+    if esp && esp_dir == "" {
+        std.os.print("dual judge $triple skipped $what$opt.ll: BLOOD_ESP_CLANG names no esp-clang\n")?
+        return
+    }
+    let judge = if esp { "$esp_dir/bin/clang" } else { cc.clone() }
     let dir = std.os.temp_dir("/tmp", "blood-dual-target")?
     defer { std.os.remove_all(dir) ?? () }
     let name: str = "$dir/$what$opt.ll"
     shard_test_write(name, module.clone())?
-    let cmd = std.sys.command(cc)
+    let cmd = std.sys.command(judge)
+    if esp { std.sys.arg(mut cmd, "-mcpu=esp32") }
     for arg in ["-x", "ir", "-Wno-override-module", "-target", triple.clone(), opt.clone(), "-c", name.clone(), "-o", ir_judge_null_out()] { std.sys.arg(mut cmd, arg) }
     let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
     if out.status is std.sys.Exit.Code { code: 0 } { return }
@@ -615,6 +624,11 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
         if !has_bool { assert !cll.contains("zeroext") }
     }
 
+    // gcc, which IDF is built with, zero-extends a `signed char` result where clang sign-extends it.
+    let i8_ours: str = if target_is_esp_idf(t) { "zeroext i8" } else { i8_ret.clone() }
+    // An ESP32 `i64` starts on an even register, so the sixth word before it is a gap.
+    let i64_ours: str = if target_is_esp_idf(t) { "i32, i64" } else { "i64" }
+
     // 2. @export / @c_fn wrapper emission
     let e = Emit { memo: emit_memo(m), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
     let abi0 = for_function(m, mut e.memo.abi, f_exp)
@@ -623,19 +637,19 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
 
     let abi7 = for_function(m, mut e.memo.abi, f_exp_i8)
     let exp_i = emit_export_wrapper_at(m, mut e, t, f_exp_i8, abi7, "@impl_i", "u", "blood_ext_i8", StepCount.Off, [], RtMode.Program)?
-    assert exp_i.contains("ccc $i8_ret @blood_ext_i8($i8_par %p0)")
+    assert exp_i.contains("ccc $i8_ours @blood_ext_i8($i8_par %p0)")
 
     // 3. extern C declaration
     let memo_ext = emit_memo(m)
     let decl = c_sig_decl(extern_c_sig(m, mut memo_ext, t, ext_sig)?)
-    assert decl == "declare $i8_ret @c_ext_probe($i8_par, $u8_par, $i16_par, $u16_par, i32, i64)${c_extern_unwind_attrs(t)}"
+    assert decl == "declare $i8_ours @c_ext_probe($i8_par, $u8_par, $i16_par, $u16_par, i32, $i64_ours)${c_extern_unwind_attrs(t)}"
 
     // 4. closure callback trampoline (@__blood_cb_*)
     let memo_cb = emit_memo(m)
     let traps_cb = trap_table()
     let tramp = ""
     trampoline_ir(mut tramp, m, mut memo_cb, mut traps_cb, t, unit_flags(), 2, cb_spec)?
-    assert tramp.contains("define internal $i8_ret @__blood_cb_")
+    assert tramp.contains("define internal $i8_ours @__blood_cb_")
     assert tramp.contains("($i8_par %p0, $u8_par %p1, $i16_par %p2, $u16_par %p3, $u8_par %p4, $u8_par %p5, ptr %p6)")
 
     // 5. Objective-C block invoke helper (@__blood_blk_invoke_*) — 64-bit targets only.
@@ -644,7 +658,7 @@ priv fn dt_verify_c_abi_ext_target(cc: str, dir: str, m: BirModule, f_exp: BirFu
     let blk = ""
     if p.ptr_width is PtrWidth.B64 {
         let _ = objc_block_helpers_ir(mut blk, m, mut memo_blk, mut traps_blk, t, unit_flags(), 4, ObjcBlockKind.View, blk_spec)?
-        assert blk.contains("define internal $i8_ret @__blood_blk_invoke_")
+        assert blk.contains("define internal $i8_ours @__blood_blk_invoke_")
         assert blk.contains("(ptr %block, $i8_par %p0, $u8_par %p1, $i16_par %p2, $u16_par %p3, $u8_par %p4, $u8_par %p5)")
     } else {
         assert try {

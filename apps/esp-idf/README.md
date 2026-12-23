@@ -43,8 +43,24 @@ Four things C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - **State is `@c_static`.** Its name is a linker symbol, so give it the port's own.
 - **Every offset and constant copied from C goes into `layout.c`** as a `_Static_assert`. IDF's options change its structs: a constant that depends on one takes it from `sdkconfig`, a namespace the build writes for the options `port.cmake` lists.
 - **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined.
+- **Data in instruction RAM is read and written with `idf.reg_*`.** That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). None of the four ports keeps data there; the heap would.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
 
 A Blood file that allocates, opens an arena or takes a closure brings the runtime's thread-locals, 332 bytes in `runtime/`, and FreeRTOS carves them out of every task's stack, the 1 KiB ones too. Raise `CONFIG_ESP_IPC_TASK_STACK_SIZE` for such code. The four ports use none of it and cost nothing per task.
+
+## Chip errata
+
+The test board is an ESP32-D0WD-V3, revision v3.1. Of the 33 entries in [Espressif's errata](https://docs.espressif.com/projects/esp-chip-errata/en/latest/esp32/), 24 list v3.1. These are the ones a port or the compiler has to respect:
+
+| Erratum | What it asks for | Where it is met |
+|---|---|---|
+| CPU-3.16, CPU-3.18 | `memw` before each access to a peripheral's DPORT address; six or seven `nop`s between two FIFO reads | LLVM puts `memw` before every `volatile` access, so `std.ffi.volatile_*` has it. No port reads a FIFO yet |
+| CPU-3.21 | interrupts off while reading a UART or I2S FIFO | no port reads one yet |
+| UART-3.17 | work out the FIFO's length from its two offsets, not `fifo_cnt` | no port reads it yet |
+| GPIO-3.6 | set the pulls of RTC pads through the RTC registers | `ports/gpio`, as IDF's C does |
+| GPIO-3.14 | no edge interrupt alongside another interrupt in the same group of pins | the caller's to respect, as with IDF's C |
+| WDT-3.15 | a level 4 or 5 interrupt that breaks a cache live lock | IDF's `.S` files, which stay as they are |
+
+CPU-3.9, CPU-3.10 and RES-3.8 are fixed in v3.0. The others that list v3.1 concern CAN, the ULP coprocessor, LEDC fades, the PHY clock, RTC reads after light sleep and GPIO36/39.

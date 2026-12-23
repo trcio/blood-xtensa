@@ -339,7 +339,11 @@ pub fn c_sig_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSignatur
     let lead: u64 = if objc_sel_of(sig) is Option.Some { 1 } else { 0 }
     // ARM64 Windows MSVC ABI passes all HFA parameters of a variadic function in GPR words / indirect memory.
     let hfa = if t is LlvmTarget.Aarch64Windows && sig.variadic_from is Option.Some { AapcsHfa.Gpr } else { AapcsHfa.Allow }
-    c_slots_abi_with(m, mut memo, t, c_ret_def(sig.ret), lead, slots, hfa)?
+    let abi = c_slots_abi_with(m, mut memo, t, c_ret_def(sig.ret), lead, slots, hfa)?
+    // A raw `u64` pointer or size to a libc function goes as its 32-bit word ([[c_b32_narrow]]), which
+    // leaves nothing to align: `read(int, u64, u64)` is three words, not one, a gap and two pairs.
+    if t is LlvmTarget.XtensaEsp32 && c_b32_narrow(sig.symbol, sig.params.len()) is Option.Some { abi.pads = Vec.new() }
+    abi
 }
 
 /// [[c_slots_abi]] for the C function a callback or block invoke is: a block's literal pointer
