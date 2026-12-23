@@ -374,7 +374,7 @@ pub fn push_buf_read_locals_vec(mut out: LocalOperands, srcs: Vec<BirBufRead>, w
 pub fn push_atom_reads(mut out: Vec<u32>, target: AtomTarget) {
     match target {
         AtomTarget.Place { place } => push_place_reads(mut out, place)
-        AtomTarget.Addr { addr } => out.push(addr)
+        AtomTarget.Addr { addr } | AtomTarget.Device { addr } => out.push(addr)
     }
 }
 
@@ -411,7 +411,7 @@ pub fn push_atom_writes_vec(mut out: Vec<u32>, targets: Vec<AtomTarget>, writing
 pub fn push_atom_locals(mut out: LocalOperands, target: AtomTarget, writing: bool) {
     match target {
         AtomTarget.Place { place } => push_place_locals(mut out, place, writing)
-        AtomTarget.Addr { addr } => out.reads.push(addr)
+        AtomTarget.Addr { addr } | AtomTarget.Device { addr } => out.reads.push(addr)
     }
 }
 
@@ -510,8 +510,8 @@ pub fn any_op_place(op: BirOp, visit: |BirPlace, BirPlaceAccess| -> bool) -> boo
         | BirOp.InterruptTake | BirOp.CpuHas
         | BirOp.LaneOp { place: Option.None, .. }
         | BirOp.BufLen { source: BirBufRead.Const { .. }, .. } | BirOp.BufGet { source: BirBufRead.Const { .. }, .. }
-        | BirOp.AtomicLoad { target: AtomTarget.Addr { .. }, .. } | BirOp.AtomicStore { target: AtomTarget.Addr { .. }, .. }
-        | BirOp.AtomicRmw { target: AtomTarget.Addr { .. }, .. } | BirOp.AtomicCmpXchg { target: AtomTarget.Addr { .. }, .. } => false
+        | BirOp.AtomicLoad { target: AtomTarget.Addr { .. } | AtomTarget.Device { .. }, .. } | BirOp.AtomicStore { target: AtomTarget.Addr { .. } | AtomTarget.Device { .. }, .. }
+        | BirOp.AtomicRmw { target: AtomTarget.Addr { .. } | AtomTarget.Device { .. }, .. } | BirOp.AtomicCmpXchg { target: AtomTarget.Addr { .. } | AtomTarget.Device { .. }, .. } => false
     }
 }
 

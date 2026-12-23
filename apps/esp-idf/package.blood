@@ -2,7 +2,7 @@
 /// scoreboard that compares IDF's own test results with and without Blood objects linked.
 Package {
     name: "esp-idf"
-    entry: "esp_idf.abi_fuzz.main"
+    entry: "esp_idf.main"
     caps: [.Fs, .Env, .Stdio]
     test_caps: [.Fs, .Env, .Stdio]
 }

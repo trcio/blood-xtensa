@@ -208,7 +208,7 @@ priv fn pkg_binding_symbol(name: str) -> str {
     let kind = blood.ffi_binding(name)
     if kind is blood.FfiBinding.Indirect { return INDIRECT_SYMBOL_TOKEN }
     if kind is blood.FfiBinding.ObjcBlock { return "_Block_copy" }
-    blood.ffi_binding_name(name, kind)
+    blood.ffi_static_name(blood.ffi_binding_name(name, kind))
 }
 
 priv fn pkg_contains_from(source: str, needle: str, from: u64) -> bool {

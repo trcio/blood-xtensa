@@ -350,6 +350,11 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             } else {
                 let p = atom_target_ptr(mut out, mut fe, c, m, mut memo, target)?
                 let (ity, al) = atom_width_ty(width)
+                if target is AtomTarget.Device {
+                    if m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Bool { fail BodyGap { reason: "a volatile load takes an integer, not a bool" } }
+                    emit_ir3(mut out, fe, "  ~0 = load volatile ~1, ptr ~2, align ~n\n", al, reg_ssa(fe, dst), ity, p)
+                    return
+                }
                 let ord = atom_load_ord(atom_const_order_cached(c.f, mut fe.atom_orders, fe.at, order) ?? 4)
                 if m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Bool {
                     let n = fresh_tmp(mut fe)
@@ -360,8 +365,12 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         BirOp.AtomicStore { target, val, width, order } => {
             let p = atom_target_ptr(mut out, mut fe, c, m, mut memo, target)?
             let (ity, al) = atom_width_ty(width)
-            let ord = atom_store_ord(atom_const_order_cached(c.f, mut fe.atom_orders, fe.at, order) ?? 4)
             let v = atom_in_val(mut out, mut fe, m.types[body_reg_ty(c, val).to_u64()] is BirTypeNode.Bool, val)
+            if target is AtomTarget.Device {
+                emit_ir3(mut out, fe, "  store volatile ~0 ~1, ptr ~2, align ~n\n", al, ity, v, p)
+                return
+            }
+            let ord = atom_store_ord(atom_const_order_cached(c.f, mut fe.atom_orders, fe.at, order) ?? 4)
             emit_ir4(mut out, fe, "  store atomic ~0 ~1, ptr ~2 ~3, align ~n\n", al, ity, v, p, ord)
         }
         BirOp.AtomicRmw { dst, target, val, width, op: rmw, order } => {
@@ -696,7 +705,7 @@ priv fn atom_rmw_name(op: AtomRmwOp) -> str {
 priv fn atom_target_ptr(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, target: AtomTarget) -> str fails { BodyGap } {
     match target {
         AtomTarget.Place { place } => { invalidate_union_caps(mut out, fe, place); let (p, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?; p }
-        AtomTarget.Addr { addr } => { let n = fresh_tmp(mut fe); emit_ir1(mut out, fe, "  %atp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr)); ir_id("%atp_", n) }
+        AtomTarget.Addr { addr } | AtomTarget.Device { addr } => { let n = fresh_tmp(mut fe); emit_ir1(mut out, fe, "  %atp_~n = inttoptr i64 ~0 to ptr\n", n, reg_ssa(fe, addr)); ir_id("%atp_", n) }
     }
 }
 

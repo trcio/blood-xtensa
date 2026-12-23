@@ -1,0 +1,134 @@
+/// Counts what IDF's C uses that Blood may have no words for.
+///
+/// Reads one directory of `<file>.ll` (clang's unoptimized IR) and `<file>.ast` (its AST dump, filtered
+/// to declarations and member accesses), one pair per IDF C file, and prints a row per construct:
+/// how many files use it, how many times, and the first file that does. Counting IR instead of source
+/// text means a header's inline functions and macros count where a file really uses them.
+///
+/// Usage: `esp-idf gaps DIR`
+namespace esp_idf.gaps
+
+priv struct Row { name: str, files: u64 = 0, uses: u64 = 0, first: str = "" }
+
+/// A construct and the test an IR line passes to count as one use.
+@derive(Copy, Eq)
+priv enum Kind {
+    VolatileLoad, VolatileStore, Asm, WeakFn, WeakData, VarargsDef, VarargsCall,
+    IramFn, DramData, RtcAny, NoinitData, InitFn, OtherSection,
+    MutZero, MutInit, MutExported, ConstExported, Tls, Atomic, DynAlloca, ComputedGoto, Setjmp, IntrAlloc,
+    Bitfield, FlexArray, Goto, Packed, Naked, Ctor,
+}
+
+priv const KINDS: [(Kind, str); 29] = [
+    (Kind.VolatileLoad, "volatile load"), (Kind.VolatileStore, "volatile store"), (Kind.Bitfield, "bitfield member access"),
+    (Kind.IramFn, "function in IRAM (IRAM_ATTR)"), (Kind.DramData, "data forced to DRAM (DRAM_ATTR, DRAM_STR)"), (Kind.RtcAny, "RTC memory (RTC_*_ATTR)"),
+    (Kind.NoinitData, "no-init data"), (Kind.InitFn, "linker-collected record (ESP_SYSTEM_INIT_FN and kin)"), (Kind.OtherSection, "other named section"),
+    (Kind.Asm, "inline assembly"), (Kind.VarargsDef, "variadic function defined"), (Kind.VarargsCall, "variadic function called"),
+    (Kind.WeakFn, "weak function"), (Kind.WeakData, "weak data"),
+    (Kind.MutZero, "mutable static, zero"), (Kind.MutInit, "mutable static, initialized"), (Kind.MutExported, "mutable data exported to C"), (Kind.ConstExported, "constant data exported to C"),
+    (Kind.IntrAlloc, "interrupt handler registered"), (Kind.Tls, "thread-local"), (Kind.Atomic, "atomic operation"),
+    (Kind.DynAlloca, "alloca or VLA"), (Kind.ComputedGoto, "computed goto"), (Kind.Goto, "goto"), (Kind.Setjmp, "setjmp or longjmp"),
+    (Kind.FlexArray, "flexible array member"), (Kind.Packed, "packed record"), (Kind.Naked, "naked function"), (Kind.Ctor, "constructor function"),
+]
+
+priv fn hit(k: Kind, mut rows: Vec<Row>, mut seen: Vec<bool>, file: str) {
+    for i in 0..KINDS.len {
+        if KINDS[i].0 == k {
+            rows[i].uses += 1
+            if !seen[i] {
+                seen[i] = true
+                rows[i].files += 1
+                if rows[i].first == "" { rows[i].first = file.clone() }
+            }
+            return
+        }
+    }
+}
+
+priv fn section_kind(line: str) -> Option<Kind> {
+    if !line.contains("section \"") { return .None }
+    if line.contains("section \".iram1") { return .Some(Kind.IramFn) }
+    if line.contains("section \".dram1") { return .Some(Kind.DramData) }
+    if line.contains("section \".rtc") { return .Some(Kind.RtcAny) }
+    if line.contains("noinit") { return .Some(Kind.NoinitData) }
+    if line.contains("init_fn") || line.contains("section \".esp_") || line.contains("_desc") || line.contains("section \"ld_") { return .Some(Kind.InitFn) }
+    .Some(Kind.OtherSection)
+}
+
+priv fn scan_ir(text: str, mut rows: Vec<Row>, mut seen: Vec<bool>, file: str) {
+    for line in text.lines() {
+        if line.starts_with("  ") {
+            if line.contains("load volatile ") { hit(Kind.VolatileLoad, mut rows, mut seen, file) }
+            if line.contains("store volatile ") { hit(Kind.VolatileStore, mut rows, mut seen, file) }
+            if line.contains(" asm ") { hit(Kind.Asm, mut rows, mut seen, file) }
+            if line.contains("atomicrmw ") || line.contains("cmpxchg ") || line.contains("load atomic ") || line.contains("store atomic ") || line.contains("@__atomic_") { hit(Kind.Atomic, mut rows, mut seen, file) }
+            if line.contains("alloca i8, i32 %") || line.contains(", i32 %") && line.contains(" = alloca ") { hit(Kind.DynAlloca, mut rows, mut seen, file) }
+            if line.contains("indirectbr ") { hit(Kind.ComputedGoto, mut rows, mut seen, file) }
+            if line.contains("call ") {
+                if line.contains(", ...) @") || line.contains("(...) @") { hit(Kind.VarargsCall, mut rows, mut seen, file) }
+                if line.contains("@setjmp(") || line.contains("@longjmp(") { hit(Kind.Setjmp, mut rows, mut seen, file) }
+                if line.contains("@esp_intr_alloc") || line.contains("@xt_set_interrupt_handler(") || line.contains("@esp_cpu_intr_set_handler(") { hit(Kind.IntrAlloc, mut rows, mut seen, file) }
+            }
+        } else if line.starts_with("define ") {
+            if section_kind(line) is .Some(k) { hit(k, mut rows, mut seen, file) }
+            if line.contains("define weak") || line.contains("define dso_local weak") { hit(Kind.WeakFn, mut rows, mut seen, file) }
+            if line.contains(", ...)") { hit(Kind.VarargsDef, mut rows, mut seen, file) }
+            if line.contains(" naked ") { hit(Kind.Naked, mut rows, mut seen, file) }
+        } else if line.starts_with("@") {
+            let eq = line.find(" = ") ?? continue
+            let rest: view str = line[eq + 3..line.len()]
+            if rest.starts_with("external") || rest.starts_with("extern_weak") || line.starts_with("@llvm.") || line.starts_with("@.str") {
+                if line.starts_with("@llvm.global_ctors") { hit(Kind.Ctor, mut rows, mut seen, file) }
+                continue
+            }
+            if section_kind(line) is .Some(k) { hit(k, mut rows, mut seen, file) }
+            if rest.starts_with("weak") { hit(Kind.WeakData, mut rows, mut seen, file) }
+            if rest.contains("thread_local") { hit(Kind.Tls, mut rows, mut seen, file) }
+            let internal = rest.starts_with("internal ") || rest.starts_with("private ")
+            if rest.contains(" global ") {
+                hit(if rest.contains(" zeroinitializer") || rest.contains(" null, align") || rest.contains(" 0, align") || rest.contains(" false, align") || rest.contains(" undef") { Kind.MutZero } else { Kind.MutInit }, mut rows, mut seen, file)
+                if !internal { hit(Kind.MutExported, mut rows, mut seen, file) }
+            } else if rest.contains(" constant ") && !internal {
+                hit(Kind.ConstExported, mut rows, mut seen, file)
+            }
+        }
+    }
+}
+
+priv fn scan_ast(text: str, mut rows: Vec<Row>, mut seen: Vec<bool>, file: str) {
+    for line in text.lines() {
+        if line.contains("MemberExpr ") && line.contains(" bitfield ") { hit(Kind.Bitfield, mut rows, mut seen, file) }
+        else if line.contains("MemberExpr ") && line.contains("[]'") { hit(Kind.FlexArray, mut rows, mut seen, file) }
+        else if line.contains("-GotoStmt ") { hit(Kind.Goto, mut rows, mut seen, file) }
+        else if line.contains("-PackedAttr ") { hit(Kind.Packed, mut rows, mut seen, file) }
+    }
+}
+
+priv fn stems(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".ll") { out.push(e.name[0..e.name.len() - 3].clone()) }
+    }
+    out.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    out
+}
+
+priv fn empty_rows() -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for (_, name) in KINDS { rows.push(Row { name: name.clone() }) }
+    rows
+}
+
+/// `esp-idf gaps DIR`.
+pub fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let rows = empty_rows()
+    let names = stems(dir)?
+    for stem in names {
+        let seen: Vec<bool> = Vec.filled(KINDS.len, false)
+        scan_ir(std.sys.Fs.read_text(std.path.join(dir, "$stem.ll"))?, mut rows, mut seen, stem)
+        scan_ast(std.sys.Fs.read_text(std.path.join(dir, "$stem.ast"))?, mut rows, mut seen, stem)
+    }
+    let out: str = "construct\tfiles\tuses\tfirst file (of ${names.len()})\n"
+    for r in rows { out.push("${r.name}\t${r.files}\t${r.uses}\t${r.first}\n") }
+    std.sys.Stdio.write_out(out)?
+}

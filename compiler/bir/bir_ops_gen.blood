@@ -259,7 +259,7 @@ pub enum ParkOp { Wait, WakeOne, WakeAll }
 @derive(bind.Pack, Copy)
 pub enum AtomRmwOp { Xchg, Add, Sub, And, Or, Xor }
 @derive(bind.Pack, compiler.BirIds)
-pub enum AtomTarget { Place { @compiler.BirIds(access: "read") place: BirPlace }, Addr { @compiler.BirIds(role: "reg", access: "read") addr: u32 } }
+pub enum AtomTarget { Place { @compiler.BirIds(access: "read") place: BirPlace }, Addr { @compiler.BirIds(role: "reg", access: "read") addr: u32 }, Device { @compiler.BirIds(role: "reg", access: "read") addr: u32 } }
 
 @derive(Copy)
 pub enum BirOpFamily { Inst, Scalar, Aggregate, Sequence, Gap }

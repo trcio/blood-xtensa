@@ -3143,7 +3143,7 @@ priv fn eval_atom_write(mut h: Heap, id: CellId, move v: Val, f: EvalFrame, mut 
 priv fn eval_atom_cell(target: compiler.AtomTarget, f: EvalFrame, h: Heap) -> CellId fails { Trap, Gap } {
     match target {
         compiler.AtomTarget.Place { place } => heap_id(eval_load_view(place, f, h)?)?
-        compiler.AtomTarget.Addr { addr } => {
+        compiler.AtomTarget.Addr { addr } | compiler.AtomTarget.Device { addr } => {
             let raw = eval_bits(eval_reg(f, addr)?)?
             if raw == 0 { fail Gap { what: "null atomic address" } }
             let hi = raw >> 32

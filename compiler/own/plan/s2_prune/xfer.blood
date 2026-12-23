@@ -397,7 +397,7 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
         | .SimdUsdot | .SimdCompress => IntrinsicXfer.Clear
         // Atomics and park/wake return raw addresses, scalars, or unit; none propagate tracked loans.
         .AtomicAddr | .AtomicFence | .AtomicCompareExchange | .AtomicCompareExchangeAt | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd
-        | .AtomicFetchAndAt | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicLoad | .AtomicLoadAt | .AtomicStore
+        | .AtomicFetchAndAt | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicLoad | .AtomicLoadAt | .VolatileLoadAt | .VolatileStoreAt | .AtomicStore
         | .AtomicStoreAt | .AtomicSwap | .AtomicSwapAt | .ParkU32 | .WakeAllU32 | .WakeOneU32 => IntrinsicXfer.Clear
         // Buffer/slice/string/crypto ops returning owned values, lengths, bytes, bools, or unit (in-place swaps stay in-slot).
         .BufCopyBytes | .BufDropFrom | .BufGrowU8 | .BufIntoStrUnchecked | .BufLen | .BufNew | .BufSwap | .BufTruncate | .SliceLen | .SliceSwap

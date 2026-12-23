@@ -99,7 +99,7 @@ priv fn slot_ban_buf_read(mut eligible: Vec<bool>, src: BirBufRead) {
 priv fn slot_ban_atom(mut eligible: Vec<bool>, target: AtomTarget) {
     match target {
         .Place { place } => slot_ban_place(mut eligible, place)
-        .Addr => ()
+        .Addr | .Device => ()
     }
 }
 

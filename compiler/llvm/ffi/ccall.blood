@@ -513,7 +513,7 @@ priv fn c_objc_class_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
 /// [[missing_c_stub_call]] before reaching here so the canonical stub's address never escapes.
 priv fn c_symbol_addr_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, name: str) fails { BodyGap } {
     let id = fresh_tmp(mut fe); let dptr: str = "%areg_$dst"
-    emit_ir1(mut out, fe, "  %cfa_~n = ptrtoint ptr @~0 to i64\n", id, name)
+    emit_ir1(mut out, fe, "  %cfa_~n = ptrtoint ptr @~0 to i64\n", id, blood.ffi_static_name(name))
     let dst_ty = body_reg_ty(c, dst)
     let fp = c_handle_addr_ptr(mut out, fe, m, mut memo, id, dst_ty, dptr)?
     if !is_transparent_u64_struct_in(m, memo.abi, dst_ty) { emit_ir1(mut out, fe, "  store { i64, i64 } zeroinitializer, ptr ~0, align 8\n", 0, dptr) }

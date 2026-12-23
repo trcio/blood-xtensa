@@ -110,6 +110,8 @@ fn NativeCode.atom_addr(mut c: NativeCode, b: NativeBody, target: AtomTarget) fa
     match target {
         .Place { place } => c.place(b, place)?
         .Addr { addr } => c.get(b, .Ptr, addr)?
+        // A device register needs one plain access of the exact width; LLVM writes it.
+        .Device { .. } => fail NativeGap.Inst(.AtomicWidth)
     }
 }
 fn NativeCode.atom_load(mut c: NativeCode, n: u64) {

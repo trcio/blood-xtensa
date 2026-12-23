@@ -245,10 +245,10 @@ priv fn vb_check_op(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
         compiler.BirOp.MakeStackFn { dst, code, captures } => match vb_check_args(types, f, mut pool, mut env, mode, captures, bi, ii)? { .Some(na) => .Some(compiler.BirOp.MakeStackFn { dst, code, captures: na }), .None => .None }
         compiler.BirOp.CCall { dst, errno, sig, args } => match vb_check_args(types, f, mut pool, mut env, mode, args, bi, ii)? { .Some(na) => .Some(compiler.BirOp.CCall { dst, errno, sig: sig.clone(), args: na }), .None => .None }
         compiler.BirOp.BufLen { source: compiler.BirBufRead.Const { .. }, .. }
-        | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
         | compiler.BirOp.Const { .. } | compiler.BirOp.LoadConstDef { .. } | compiler.BirOp.QuoteDef { .. }
         | compiler.BirOp.Copy { .. } | compiler.BirOp.Cast { .. } | compiler.BirOp.MathUnary { .. }
         | compiler.BirOp.BlackBox { .. } | compiler.BirOp.LaneSplat { .. } | compiler.BirOp.ContractBegin
