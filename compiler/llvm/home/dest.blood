@@ -23,7 +23,7 @@ priv fn home_push_args(args: Vec<BirCallArg>, mut reads: Vec<u32>, mut slots: Ve
 priv fn home_push_atom(target: AtomTarget, mut reads: Vec<u32>, mut slots: Vec<u32>) {
     match target {
         AtomTarget.Place { place } => home_push_place(place, mut reads, mut slots)
-        AtomTarget.Addr { addr } => reads.push(addr)
+        AtomTarget.Addr { addr } | AtomTarget.Device { addr } => reads.push(addr)
     }
 }
 

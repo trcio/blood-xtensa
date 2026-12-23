@@ -56,7 +56,7 @@ priv fn legacy_bir_op_operands(op: compiler.BirOp) -> Vec<compiler.OpOperand> {
         .AtomicLoad { target, .. } | .AtomicStore { target, .. }
         | .AtomicRmw { target, .. } | .AtomicCmpXchg { target, .. } => match target {
             .Place(place) => legacy_push_place(mut out, place)
-            .Addr => ()
+            .Addr | .Device => ()
         }
         .BufSlice { elem_ty, place, .. } | .RtSliceFromParts { elem_ty, place, .. } => {
             out.push(.Type(elem_ty)); legacy_push_place(mut out, place)
@@ -158,6 +158,7 @@ priv fn legacy_mapped_atom_target(maps: compiler.BirIdMap, target: compiler.Atom
     match target {
         compiler.AtomTarget.Place { place } => compiler.AtomTarget.Place { place: legacy_mapped_place(maps, place) }
         compiler.AtomTarget.Addr { addr } => compiler.AtomTarget.Addr { addr: compiler.mapped_id(maps.regs, addr) }
+        compiler.AtomTarget.Device { addr } => compiler.AtomTarget.Device { addr: compiler.mapped_id(maps.regs, addr) }
     }
 }
 

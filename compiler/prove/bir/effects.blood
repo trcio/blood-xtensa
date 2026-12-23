@@ -782,10 +782,10 @@ priv fn vb_op_bails_slot_isolation(op: compiler.BirOp) -> bool {
     match op {
         compiler.BirOp.CCall { errno, sig, args, .. } => !vb_is_runtime_arg_ccall(errno, sig, args)
         compiler.BirOp.HostIo
-        | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Addr { .. }, .. }
-        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Addr { .. }, .. }
+        | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
+        | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Addr { .. } | compiler.AtomTarget.Device { .. }, .. }
         | compiler.BirOp.RtCellAddr | compiler.BirOp.RtSlicePtr | compiler.BirOp.RtStrParts | compiler.BirOp.RtJobParts
         | compiler.BirOp.RtStoreU8 | compiler.BirOp.RtStoreU64 | compiler.BirOp.RtAtomicStoreU64 | compiler.BirOp.RtAtomicAddI64
         | compiler.BirOp.RtMemcpy | compiler.BirOp.RtMemmove | compiler.BirOp.CellStore

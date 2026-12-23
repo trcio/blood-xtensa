@@ -40,7 +40,7 @@ priv fn prep_validate_target_os_dst(m: compiler.BirModule, f: compiler.BirFuncti
 
 priv fn prep_atom_target_disallowed(m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction, at: compiler.AtomTarget, is_trusted_rt: bool) -> Option<str> {
     match at {
-        .Addr { .. } => {
+        .Addr { .. } | .Device { .. } => {
             if is_trusted_rt { Option.None }
             else { Option.Some("rt: address-based atomic op is not allowed at comptime") }
         }

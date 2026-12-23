@@ -61,6 +61,35 @@ pub fn MutPtr.write<T: std.Copy>(p: MutPtr<T>, move value: T) needs { std.Unsafe
     std.rt.cell_store_at<T>(p.addr, move value)
 }
 
+/// C's `*(volatile uint32_t *)p` and its narrower kin: one load or store of exactly that width that the
+/// compiler never removes, merges, splits or reorders against another volatile access. For device
+/// registers and for flags an interrupt handler writes. One function per width, since only an integer the
+/// machine moves whole can be read this way: C's `volatile uint64_t` is two accesses on a 32-bit target.
+pub fn std.ffi.volatile_load_u8(p: Ptr<u8>) -> u8 needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_load_at<u8>(p.addr, std.sync.Ordering.Relaxed)
+}
+pub fn std.ffi.volatile_store_u8(p: MutPtr<u8>, value: u8) needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_store_at<u8>(p.addr, value, std.sync.Ordering.Relaxed)
+}
+pub fn std.ffi.volatile_load_u16(p: Ptr<u16>) -> u16 needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_load_at<u16>(p.addr, std.sync.Ordering.Relaxed)
+}
+pub fn std.ffi.volatile_store_u16(p: MutPtr<u16>, value: u16) needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_store_at<u16>(p.addr, value, std.sync.Ordering.Relaxed)
+}
+pub fn std.ffi.volatile_load_u32(p: Ptr<u32>) -> u32 needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_load_at<u32>(p.addr, std.sync.Ordering.Relaxed)
+}
+pub fn std.ffi.volatile_store_u32(p: MutPtr<u32>, value: u32) needs { std.Unsafe } {
+    ffi_ptr_nonnull(p.addr)
+    std.rt.volatile_store_at<u32>(p.addr, value, std.sync.Ordering.Relaxed)
+}
+
 /// The pointer `n` elements on, as C's `p + n`: the step is `size_of<T>()` bytes, so a C
 /// array is walked in its own stride. Stepping a null pointer traps.
 pub fn Ptr.add<T>(p: Ptr<T>, n: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: ffi_ptr_step(p.addr, n, std.mem.size_of<T>()) } }

@@ -319,7 +319,7 @@ priv fn atom_target_holds(m: compiler.BirModule, f: compiler.BirFunction, regs: 
                 req_rule(atom_width_holds(pn, width) || atom_cell_holds(m, abi, pn, width), rule)?
             }
         }
-        compiler.AtomTarget.Addr { addr } => req_rule(reg_scalar(m, regs, addr, compiler.BirScalar.U64, rule)?, rule)?
+        compiler.AtomTarget.Addr { addr } | compiler.AtomTarget.Device { addr } => req_rule(reg_scalar(m, regs, addr, compiler.BirScalar.U64, rule)?, rule)?
     }
 }
 

@@ -248,7 +248,7 @@ priv fn write_make_array(env: WriteEnv, oi: OpId, dst: u32, move fields: Vec<u32
 priv enum CastMode { Convert, Bitcast }
 
 @derive(Copy)
-priv enum AtomAddressing { Place, Addr }
+priv enum AtomAddressing { Place, Addr, Device }
 
 priv fn write_cast_kind(mode: CastMode, a: compiler.BirScalar, b: compiler.BirScalar) -> compiler.BirCastKind fails { WriteGap } {
     let aw = compiler.bit_width(a)
@@ -399,6 +399,7 @@ priv fn write_atom_width(m: compiler.BirModule, ty: u32) -> compiler.AtomWidth f
 priv fn write_atom_target(env: WriteEnv, g: Cfg, mode: AtomAddressing, arg: Arg) -> compiler.AtomTarget fails { WriteGap } {
     match mode {
         AtomAddressing.Addr => compiler.AtomTarget.Addr { addr: write_arg(arg)? }
+        AtomAddressing.Device => compiler.AtomTarget.Device { addr: write_arg(arg)? }
         AtomAddressing.Place => compiler.AtomTarget.Place { place: write_site_arg(env, g, arg)? }
     }
 }

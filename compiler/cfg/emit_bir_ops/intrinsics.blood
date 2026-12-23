@@ -92,8 +92,8 @@ priv fn intr_family(row: blood.intrinsics.IntrinsicId) -> IntrFamily {
         | blood.intrinsics.IntrinsicId.AtomicFetchAndAt | blood.intrinsics.IntrinsicId.AtomicFetchOr
         | blood.intrinsics.IntrinsicId.AtomicFetchOrAt | blood.intrinsics.IntrinsicId.AtomicFetchSub
         | blood.intrinsics.IntrinsicId.AtomicFetchSubAt | blood.intrinsics.IntrinsicId.AtomicIntoInner
-        | blood.intrinsics.IntrinsicId.AtomicLoad | blood.intrinsics.IntrinsicId.AtomicLoadAt
-        | blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt
+        | blood.intrinsics.IntrinsicId.AtomicLoad | blood.intrinsics.IntrinsicId.AtomicLoadAt | blood.intrinsics.IntrinsicId.VolatileLoadAt
+        | blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt | blood.intrinsics.IntrinsicId.VolatileStoreAt
         | blood.intrinsics.IntrinsicId.AtomicSwap | blood.intrinsics.IntrinsicId.AtomicSwapAt => IntrFamily.Atomic
     }
 }
@@ -717,12 +717,14 @@ priv fn write_rt_intrinsic(ctx: IntrinsicCtx, row: blood.intrinsics.IntrinsicId,
 priv fn write_atomic_intrinsic(env: WriteEnv, g: Cfg, dst: u32, row: blood.intrinsics.IntrinsicId, args: Vec<Arg>, regs: Vec<u32>, origin: Option<u32>, mut out: Vec<compiler.BirInst>) fails { WriteGap } {
     let dt = regs[dst.to_u64()]
     let one: compiler.BirOp = match row {
-        blood.intrinsics.IntrinsicId.AtomicLoad | blood.intrinsics.IntrinsicId.AtomicLoadAt => {
-            let target = write_atom_target(env, g, if row is blood.intrinsics.IntrinsicId.AtomicLoadAt { AtomAddressing.Addr } else { AtomAddressing.Place }, args[0])?
+        blood.intrinsics.IntrinsicId.AtomicLoad | blood.intrinsics.IntrinsicId.AtomicLoadAt | blood.intrinsics.IntrinsicId.VolatileLoadAt => {
+            let addressing = if row is blood.intrinsics.IntrinsicId.AtomicLoadAt { AtomAddressing.Addr } else if row is blood.intrinsics.IntrinsicId.VolatileLoadAt { AtomAddressing.Device } else { AtomAddressing.Place }
+            let target = write_atom_target(env, g, addressing, args[0])?
             compiler.BirOp.AtomicLoad { dst, target, width: write_atom_width(env.module, dt)?, order: write_arg(args[1])? }
         }
-        blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt => {
-            let target = write_atom_target(env, g, if row is blood.intrinsics.IntrinsicId.AtomicStoreAt { AtomAddressing.Addr } else { AtomAddressing.Place }, args[0])?
+        blood.intrinsics.IntrinsicId.AtomicStore | blood.intrinsics.IntrinsicId.AtomicStoreAt | blood.intrinsics.IntrinsicId.VolatileStoreAt => {
+            let addressing = if row is blood.intrinsics.IntrinsicId.AtomicStoreAt { AtomAddressing.Addr } else if row is blood.intrinsics.IntrinsicId.VolatileStoreAt { AtomAddressing.Device } else { AtomAddressing.Place }
+            let target = write_atom_target(env, g, addressing, args[0])?
             let val = write_arg(args[1])?
             write_unit_after(compiler.BirOp.AtomicStore { target, val, width: write_atom_width(env.module, regs[val.to_u64()])?, order: write_arg(args[2])? }, dst, origin, mut out); return
         }

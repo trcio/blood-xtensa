@@ -296,7 +296,7 @@ priv fn export_cast_is_trap_free(kind: BirCastKind) -> bool {
 priv fn export_atom_target_is_trap_free(target: AtomTarget) -> bool {
     match target {
         AtomTarget.Place { place } => place_reads_trap_free(place, BoundsPolicy.Checked)
-        AtomTarget.Addr { .. } => true
+        AtomTarget.Addr { .. } | AtomTarget.Device { .. } => true
     }
 }
 

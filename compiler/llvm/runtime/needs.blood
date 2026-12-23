@@ -266,7 +266,7 @@ priv fn mem_needs_bounds(mem: BirMem) -> bool {
 priv fn atom_target_needs_bounds(target: AtomTarget) -> bool {
     match target {
         AtomTarget.Place { place } => projs_need_bounds(place.projections)
-        AtomTarget.Addr { .. } => false
+        AtomTarget.Addr { .. } | AtomTarget.Device { .. } => false
     }
 }
 

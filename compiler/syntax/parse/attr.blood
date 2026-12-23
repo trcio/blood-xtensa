@@ -44,14 +44,55 @@ priv fn is_plain_quoted(s: str) -> bool {
     s.len >= 2u64 && s.byte(0) == '"' && s.byte(s.len - 1) == '"' && !s.starts_with("\"\"\"") && !s.contains("\\") && !s.contains("$")
 }
 
+/// Most 32-bit words one `@c_static` object may hold (64 KiB, past any static IDF or a driver keeps).
+priv const C_STATIC_MAX_WORDS: u64 = 16384
+
+/// A 32-bit word written as a plain decimal or `0x` literal.
+priv fn c_static_word(tree: Surface, id: SurfaceExprId, at: u32) -> u32 fails { Rejected } {
+    let idx = id.index()
+    if idx < tree.exprs.len() && tree.exprs[idx].kind is SurfaceExprKind.Lit { spelling } {
+        let text = spelling.replace("_", "")
+        let word: Option<u64> = if text.starts_with("0x") { (try std.num.parse_u64_radix(text[2u64..text.len], 16u8)).ok() } else { (try std.num.parse_u64(text)).ok() }
+        if word is Option.Some(w) && w <= 0xFFFF_FFFFu64 { return w.to_u32() }
+    }
+    fail parse_gap(at, "@c_static's `init` holds 32-bit words written as number literals")
+}
+
+/// `@c_static("name", init: [w0, w1])` or `init: [0; n]`: the `@c_symbol` binding whose address
+/// defines a writable object of those words ([[ffi_static_symbol]]). C sees it as `name`.
+priv fn parse_c_static(tree: Surface, a: SurfaceAttr) -> str fails { Rejected } {
+    let at = a.span.lo
+    if a.args.len() != 2 || a.args[0].key != "" || a.args[1].key != "init" { fail parse_gap(at, "@c_static takes a name and its words: @c_static(\"s_ctx\", init: [0; 16])") }
+    let ni = a.args[0].value.index()
+    let raw: str = if ni < tree.exprs.len() && tree.exprs[ni].kind is SurfaceExprKind.Lit { spelling } && is_plain_quoted(spelling) { spelling[1u64..spelling.len - 1].clone() } else { "" }
+    if !c_symbol_ok(raw) || raw.contains(C_STATIC_MARK) { fail parse_gap(at, "@c_static expects a C symbol name first") }
+    let words: Vec<u32> = []
+    let vi = a.args[1].value.index()
+    if vi < tree.exprs.len() {
+        match tree.exprs[vi].kind {
+            SurfaceExprKind.List { items } => for id in items { words.push(c_static_word(tree, id, at)?) }
+            SurfaceExprKind.Repeat { value, len } if len.to_u64() <= C_STATIC_MAX_WORDS => {
+                let w = c_static_word(tree, value, at)?
+                for _ in 0..len { words.push(w) }
+            }
+            _ => ()
+        }
+    }
+    if words.len() == 0 || words.len() > C_STATIC_MAX_WORDS { fail parse_gap(at, "@c_static's `init` is a list of 1 to $C_STATIC_MAX_WORDS words, `[w0, w1]` or `[0; n]`") }
+    ffi_binding_spell(FfiBinding.Address, ffi_static_symbol(raw, words))
+}
+
 /// Scan an extern op's attributes for `@objc("sel:")`, `@objc_super("sel:")`, `@objc_class("Cls")`,
-/// `@c_symbol("name")` or `@indirect`. Which attributes these are, what they store and how their
+/// `@c_symbol("name")`, `@c_static("name", init: [..])` or `@indirect`. Which attributes these are, what they store and how their
 /// argument is read all come from `FfiBinding`, the one extern-binding grammar.
 pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExternAttr fails { Rejected } {
     let binding: Option<str> = Option.None
     let rest: Vec<SurfaceAttr> = []
     for a in attrs {
-        if ffi_binding_of_attr(a.path) is Option.Some(kind) {
+        if a.path == "c_static" {
+            if binding is Option.Some { fail parse_gap(a.span.lo, "at most one binding attribute per extern op") }
+            binding = Option.Some(parse_c_static(tree, a)?)
+        } else if ffi_binding_of_attr(a.path) is Option.Some(kind) {
             if binding is Option.Some { fail parse_gap(a.span.lo, "at most one @objc, @objc_super, @objc_class, @objc_block, @c_symbol or @indirect per extern op") }
             if kind is FfiBinding.Indirect {
                 if a.args.len() != 0 { fail parse_gap(a.span.lo, "@indirect takes no arguments") }

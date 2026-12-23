@@ -175,7 +175,7 @@ priv fn call_atomic_intrinsic_kind(intrinsic: Option<str>) -> AtomicKind {
         blood.intrinsics.IntrinsicId.AtomicLoad | blood.intrinsics.IntrinsicId.AtomicStore
         | blood.intrinsics.IntrinsicId.AtomicSwap | blood.intrinsics.IntrinsicId.AtomicCompareExchange
         | blood.intrinsics.IntrinsicId.AtomicFetchAnd | blood.intrinsics.IntrinsicId.AtomicFetchOr
-        | blood.intrinsics.IntrinsicId.AtomicLoadAt | blood.intrinsics.IntrinsicId.AtomicStoreAt
+        | blood.intrinsics.IntrinsicId.AtomicLoadAt | blood.intrinsics.IntrinsicId.AtomicStoreAt | blood.intrinsics.IntrinsicId.VolatileLoadAt | blood.intrinsics.IntrinsicId.VolatileStoreAt
         | blood.intrinsics.IntrinsicId.AtomicSwapAt | blood.intrinsics.IntrinsicId.AtomicCompareExchangeAt
         | blood.intrinsics.IntrinsicId.AtomicFetchAndAt | blood.intrinsics.IntrinsicId.AtomicFetchOrAt => AtomicKind.Any
         _ => AtomicKind.None
