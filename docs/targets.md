@@ -28,6 +28,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
 | `watchos-sim-arm64` | `arm64-apple-watchos10.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
+| `esp32` | `xtensa-esp-unknown-elf` | `staticlib`, `ir` | [ESP-IDF](../apps/esp-idf/README.md) |
 
 ## Other accepted spellings
 
@@ -38,7 +39,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
+- Windows, WebAssembly, Android and `macos-x64` build no `staticlib`.
 - Linux musl builds isolate `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` stays host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.

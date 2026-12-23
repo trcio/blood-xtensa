@@ -1,0 +1,132 @@
+/// The two C calls ABITestGen has no way to write: Blood calling a variadic C function, and C calling back
+/// into a Blood closure. For each generated signature gcc and Blood fold the same constants into one
+/// number, and the C side compares the two.
+///
+/// Usage: `esp-idf abi-calls SEED COUNT OUT_DIR`, which writes `c_side.c`, `abi_fuzz.h`, `lib.blood` and
+/// `package.blood` in the shape `abi-fuzz` gives them, so the same IDF app runs either.
+namespace esp_idf.abi_calls
+
+@derive(Copy, Eq)
+priv enum Ty { U8, I8, U16, I16, U32, I32, U64, I64, F32, F64 }
+
+priv const ALL: [Ty; 10] = [Ty.U8, Ty.I8, Ty.U16, Ty.I16, Ty.U32, Ty.I32, Ty.U64, Ty.I64, Ty.F32, Ty.F64]
+/// What C's default promotions leave alone, so the types a variadic tail and the parameter before it have.
+priv const PROMOTED: [Ty; 5] = [Ty.U32, Ty.I32, Ty.U64, Ty.I64, Ty.F64]
+
+priv fn c_name(t: Ty) -> str {
+    match t {
+        Ty.U8 => "uint8_t", Ty.I8 => "int8_t", Ty.U16 => "uint16_t", Ty.I16 => "int16_t", Ty.U32 => "uint32_t", Ty.I32 => "int32_t"
+        Ty.U64 => "uint64_t", Ty.I64 => "int64_t", Ty.F32 => "float", Ty.F64 => "double"
+    }
+}
+priv fn blood_name(t: Ty) -> str {
+    match t {
+        Ty.U8 => "u8", Ty.I8 => "i8", Ty.U16 => "u16", Ty.I16 => "i16", Ty.U32 => "u32", Ty.I32 => "i32"
+        Ty.U64 => "u64", Ty.I64 => "i64", Ty.F32 => "f32", Ty.F64 => "f64"
+    }
+}
+priv fn is_float(t: Ty) -> bool { t is Ty.F32 | Ty.F64 }
+priv fn is_signed(t: Ty) -> bool { t is Ty.I8 | Ty.I16 | Ty.I32 | Ty.I64 | Ty.F32 | Ty.F64 }
+
+priv struct Dice { state: u64 }
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % sides
+}
+
+/// A constant of type `t`, as both languages write it. Floats are whole numbers, exact in either width.
+priv fn constant(t: Ty, mut d: Dice) -> str {
+    let digits: u64 = match t { Ty.U8 => 256, Ty.I8 => 128, Ty.U16 => 65536, Ty.I16 => 32768, Ty.F32 | Ty.F64 => 100000, Ty.I32 => 0x7FFF_FFFF, Ty.U32 => 0xFFFF_FFFF, _ => 0x3FFF_FFFF_FFFF }
+    let v = d.roll(digits)
+    if t is Ty.U64 | Ty.I64 { v = v * 131071 + d.roll(65536) }
+    let sign = if is_signed(t) && d.roll(2) == 1 { "-" } else { "" }
+    if is_float(t) { "$sign$v.0" } else { "$sign$v" }
+}
+priv fn c_const(t: Ty, v: str) -> str { if t is Ty.F32 { "${v}f" } else if t is Ty.U64 { "${v}ULL" } else if t is Ty.I64 { "${v}LL" } else if t is Ty.U32 { "${v}U" } else { v.clone() } }
+
+/// `h = h * 31 + v`, with `v` widened through a signed 64-bit integer.
+priv fn c_fold(v: str) -> str { "h = h * 31 + (uint64_t)(int64_t)($v);" }
+priv fn blood_fold(t: Ty, v: str) -> str {
+    let wide = if t is Ty.U64 { v.clone() } else if is_signed(t) && !(t is Ty.I64) { "$v.to_i64().to_u64()" } else { "$v.to_u64()" }
+    "h * 31 + $wide"
+}
+/// The fold turned into a value of the result type.
+priv fn c_result(t: Ty) -> str { if is_float(t) { "(${c_name(t)})(h & 0xFFFF)" } else { "(${c_name(t)})h" } }
+priv fn blood_result(t: Ty) -> str { if is_float(t) { "(h & 0xFFFF).to_${blood_name(t)}()" } else if t is Ty.U64 { "h" } else { "h.to_${blood_name(t)}()" } }
+
+priv fn join<T>(xs: Vec<T>, f: |T, u64| -> str) -> str {
+    let out: Vec<str> = []
+    for i in 0..xs.len() { out.push(f(xs[i], i)) }
+    std.text.join(out, ", ")
+}
+
+priv fn pick(from: [Ty], n: u64, mut d: Dice) -> Vec<Ty> { let out: Vec<Ty> = []; for _ in 0..n { out.push(from[d.roll(from.len)]) }; out }
+
+priv fn variadic(n: u64, mut d: Dice, mut c: str, mut decls: str, mut b: str, mut run: str) {
+    let fixed = pick(ALL, d.roll(4), mut d)
+    fixed.push(PROMOTED[d.roll(5)])
+    let k = fixed.len()
+    let tail = pick(PROMOTED, d.roll(7) + 1, mut d)
+    let all = fixed.clone()
+    for t in tail { all.push(t) }
+    let vals: Vec<str> = []
+    for t in all { vals.push(constant(t, mut d)) }
+    c.push("uint64_t va_$n(${join(fixed, |t: Ty, i: u64| -> str { "${c_name(t)} a$i" })}, ...)\n{\n    uint64_t h = 7; va_list ap; va_start(ap, a${k - 1});\n")
+    for i in 0..k { c.push("    ${c_fold("a$i")}\n") }
+    for t in tail { c.push("    ${c_fold("va_arg(ap, ${c_name(t)})")}\n") }
+    let args: Vec<str> = []
+    for i in 0..all.len() { args.push(c_const(all[i], vals[i])) }
+    c.push("    va_end(ap); return h;\n}\nuint64_t b_va_$n(void);\n")
+    run.push("    abi_check(va_$n(${std.text.join(args, ", ")}) == b_va_$n(), $n << 12);\n")
+    let params: Vec<str> = []
+    for i in 0..all.len() { params.push("${if i == k { "..." } else { "" }}a$i: ${blood_name(all[i])}") }
+    decls.push("    fn va_$n(${std.text.join(params, ", ")}) -> u64 = \"va_$n\";\n")
+    b.push("@export(\"b_va_$n\") pub fn b_va_$n() -> u64 { provide { C } { C.va_$n(${std.text.join(vals, ", ")}) } }\n")
+}
+
+priv fn callback(n: u64, mut d: Dice, mut c: str, mut decls: str, mut b: str, mut run: str) {
+    let params = pick(ALL, d.roll(8), mut d)
+    let ret = ALL[d.roll(10)]
+    let ctx = d.roll(2) == 1
+    let vals: Vec<str> = []
+    for t in params { vals.push(constant(t, mut d)) }
+    let types = join(params, |t: Ty, _i: u64| -> str { c_name(t) })
+    let sig = if ctx { if params.len() == 0 { "void *" } else { "void *, $types" } } else if params.len() == 0 { "void" } else { types.clone() }
+    let args: Vec<str> = if ctx { ["ctx"] } else { [] }
+    for i in 0..params.len() { args.push(c_const(params[i], vals[i])) }
+    c.push("${c_name(ret)} ap_$n(${c_name(ret)} (*cb)($sig)${if ctx { ", void *ctx" } else { "" }}) { return cb(${std.text.join(args, ", ")}); }\n")
+    c.push("static ${c_name(ret)} want_$n(uint64_t h)\n{\n")
+    for i in 0..params.len() { c.push("    ${c_fold("(${c_name(params[i])})${c_const(params[i], vals[i])}")}\n") }
+    c.push("    return ${c_result(ret)};\n}\n${c_name(ret)} b_cb_$n(uint64_t seed);\n")
+    let seed = d.roll(1000000)
+    run.push("    abi_check(want_$n($seed) == b_cb_$n($seed), $n << 12 | 1 << 10);\n")
+    let blood_types: Vec<str> = if ctx { ["std.ffi.Ctx"] } else { [] }
+    let names: Vec<str> = if ctx { ["_ctx"] } else { [] }
+    for i in 0..params.len() { blood_types.push(blood_name(params[i])); names.push("a$i") }
+    decls.push("    fn ap_$n(cb: (${std.text.join(blood_types, ", ")}) -> ${blood_name(ret)}${if ctx { ", ctx: std.ffi.Ctx" } else { "" }}) -> ${blood_name(ret)} = \"ap_$n\";\n")
+    // The closure reads `seed` from the function around it: what the trampoline has to carry.
+    b.push("@export(\"b_cb_$n\") @overflow(wrap)\npub fn b_cb_$n(seed: u64) -> ${blood_name(ret)} {\n    provide { C } {\n        C.ap_$n({ ${std.text.join(names, ", ")}${if names.len() == 0 { "" } else { " " }}=>\n            let h = seed\n")
+    for i in 0..params.len() { b.push("            h = ${blood_fold(params[i], "a$i")}\n") }
+    b.push("            ${blood_result(ret)}\n        }${if ctx { ", std.ffi.Ctx.null()" } else { "" }})\n    }\n}\n")
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())? }
+
+/// `esp-idf abi-calls SEED COUNT OUT_DIR`.
+pub fn run(seed: u64, count: u64, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let d = Dice { state: seed * 2654435761 + 1 }
+    let c: str = "// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\n#include <stdarg.h>\n#include \"abi_fuzz.h\"\n\n"
+    let decls: str = ""
+    let b: str = ""
+    let run: str = ""
+    for n in 0..count {
+        if n % 2 == 0 { variadic(n, mut d, mut c, mut decls, mut b, mut run) } else { callback(n, mut d, mut c, mut decls, mut b, mut run) }
+    }
+    c.push("\nconst int abi_functions = $count;\nvoid abi_run(void)\n{\n$run}\n")
+    put(std.path.join(dir, "c_side.c"), c)?
+    put(std.path.join(dir, "abi_fuzz.h"), "// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\n#pragma once\n#include <stdbool.h>\n#include <stdint.h>\nvoid abi_check(bool ok, uint32_t at);\n")?
+    put(std.path.join(dir, "lib.blood"), "/// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\nnamespace abi_fuzz;\n\nextern service C {\n$decls}\n\n$b\npub fn root() {}\n")?
+    put(std.path.join(dir, "package.blood"), "Package { name: \"abi_fuzz\", entry: \"abi_fuzz.root\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+    std.sys.Stdio.write_out("$count signatures, seed $seed\n")?
+}
