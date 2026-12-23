@@ -147,6 +147,21 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
     false
 }
 
+/// Where ESP-IDF's linker fragments find a function: ldgen places code by the `.text.<name>` section
+/// `-ffunction-sections` gives a C function, so a package's own function gets that section under the
+/// name an `@export` gives it, or its Blood leaf name, instead of one spelled with its content hash.
+/// The standard library's functions keep their own. `""` on every other target.
+priv fn esp_idf_section(target: LlvmTarget, f: BirFunction, fn_sym: str) -> str {
+    if !target_is_esp_idf(target) { return "" }
+    if f.export_name is Option.Some(name) { return " section \".text.$name\"" }
+    let label = fn_sym[(FN_SYMBOL_PREFIX.len)..fn_sym.len()]
+    let end = label.find("$$") ?? return ""
+    if label.starts_with("std.") { return "" }
+    let start: u64 = 0
+    for i in 0..end { if label.byte(i) == '.' { start = i + 1 } }
+    " section \".text.${label[start..end]}\""
+}
+
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back (b3891).
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
@@ -184,7 +199,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let prof = if run.linkage is IrLinkage.AvailableExternally { inline_branch_profs(f.blocks) } else { branch_profs(mut e.md, f.blocks) }
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
-    let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
+    let dbg: str = "${esp_idf_section(c.target, f, fn_sym)}${if e.md.debug { " !dbg !$sp" } else { "" }}"
     let mem: str = fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage)
     let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
@@ -762,7 +777,8 @@ pub fn emit_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fail
     def.allocas = take_entry_allocas(mut run.state)
     def.body = e.out
     e.out = ""
-    def.looped = run.state.looped
+    // Flash and internal memory have no 64-byte line worth padding for on the ESP32, and IRAM is scarce.
+    def.looped = run.state.looped && !target_is_esp_idf(run.ctx.target)
     def
 }
 

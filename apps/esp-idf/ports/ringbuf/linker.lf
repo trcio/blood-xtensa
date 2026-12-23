@@ -1,0 +1,8 @@
+# IDF's linker.lf places ringbuf.c function by function, and the exports here have the same names. The
+# helpers don't: with both kinds of function in flash they go there too. With only the non-ISR ones in
+# flash they stay in IRAM, where an interrupt can call them.
+[mapping:blood_ringbuf]
+archive: libesp_ringbuf.a
+entries:
+    if RINGBUF_PLACE_ISR_FUNCTIONS_INTO_FLASH = y:
+        ringbuf (default)

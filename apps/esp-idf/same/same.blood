@@ -1,0 +1,151 @@
+/// A report of what Blood computes, one `name: value` line per area, so that two targets' outputs differ
+/// on the line of whatever one of them gets wrong.
+namespace same;
+
+priv fn mix(seed: u64, i: u64) -> u64 { (seed ^ i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64) }
+
+@overflow(wrap)
+priv fn integers() -> u64 {
+    let acc: u64 = 1
+    for i in 1..200u64 {
+        let a = mix(acc, i)
+        let b = mix(a, i + 7) | 1
+        acc = acc.wrapping_add(a / b).wrapping_add(a % b).wrapping_add(a.wrapping_mul(b))
+        acc = acc ^ (a << (i & 63)) ^ (b >> (i & 63)) ^ a.rotate_left(i & 63)
+        acc = acc.wrapping_add(a.leading_zeros() * 3 + b.trailing_zeros() * 5 + a.popcount())
+        let (x, y) = (a.to_u32(), b.to_u32())
+        acc = acc.wrapping_add((x / (y | 1)).to_u64()).wrapping_add((x % (y | 1)).to_u64()).wrapping_add((x.wrapping_mul(y)).to_u64())
+        let (s, t) = (a.to_i64(), (b >> 40).to_i64() | 1)
+        acc = acc.wrapping_add((s / t).to_u64()).wrapping_add((s % t).to_u64()).wrapping_add((s >> 5).to_u64())
+        acc = acc.wrapping_add((x.to_u16().to_i16().to_i64()).to_u64()).wrapping_add((y.to_u8().to_i8().to_i64()).to_u64())
+        if s < t { acc = acc ^ 0x5555 }
+        if a < b { acc = acc ^ 0xAAAA_0000 }
+    }
+    acc
+}
+
+priv fn floats() -> str {
+    let (a, b): (f64, f64) = (1.0, 0.5)
+    let (c, d): (f32, f32) = (1.0f32, 0.25f32)
+    for i in 1..60u64 {
+        let k = i.to_f64()
+        a = a * 1.0625 + b / k
+        b = (a - k).abs().sqrt()
+        c = c * 1.03125f32 + d / i.to_f32()
+        d = (c - 3.5f32).abs().sqrt()
+    }
+    "$a $b $c $d ${a.to_i64()} ${(b * 1000.0).to_u32()} ${a.floor()} ${b.ceil()} ${1.0e300 * a} ${1.0e-300 / a} ${a > b} ${0.1f64 + 0.2f64}"
+}
+
+priv fn strings() -> str {
+    let parts: Vec<str> = []
+    for i in 0..12u64 { parts.push("n${i * i}é中") }
+    let joined = std.text.join(parts, "|")
+    let upper = joined.replace("n", "N")
+    let back = upper.split("|").map(|p: str| -> u64 { p.len }).fold(0u64, |s: u64, n: u64| -> u64 { s * 3 + n })
+    "${joined.len} ${upper.contains("N121é")} ${upper.starts_with("N0")} $back ${upper.find("中") ?? 999u64} ${(try std.num.parse_u64("18446744073709551615")).ok() ?? 0u64}"
+}
+
+priv fn maps() -> str {
+    let m = Map<str, u64>.new()
+    let n = Map<u64, u64>.new()
+    for i in 0..300u64 { m.insert("key ${mix(3, i) % 200}", i); n.insert(mix(9, i) % 1000, i); () }
+    for i in 0..60u64 { let _ = m.remove("key $i"); let _ = n.remove(i * 3); () }
+    let (sum, xor): (u64, u64) = (0, 0)
+    for i in 0..200u64 { sum = sum.wrapping_mul(31).wrapping_add(m.get("key $i") ?? 777u64) }
+    for i in 0..1000u64 { xor = xor.wrapping_mul(33) ^ (n.get(i) ?? 5u64) }
+    "${m.len()} ${n.len()} $sum $xor"
+}
+
+priv fn sorting() -> str {
+    let xs: Vec<u64> = [ mix(11, i) for i in 0..500u64 ]
+    let ys = xs.clone()
+    xs.sort()
+    ys.sort_by(|a: u64, b: u64| -> std.Ordering { (b % 1000).cmp(a % 1000) })
+    let words: Vec<str> = [ "w${mix(5, i) % 997}" for i in 0..80u64 ]
+    words.sort()
+    let ordered = for i in 1..xs.len() { if xs[i - 1] > xs[i] { break false } } else { true }
+    "$ordered ${xs[0]} ${xs[250]} ${ys[0] % 1000} ${ys[499] % 1000} ${words[0]} ${words[79]}"
+}
+
+priv fn vectors() -> str {
+    let bytes: Vec<u8> = [ (mix(2, i) >> 8).to_u8() for i in 0..64u64 ]
+    let (ones, lanes): (u64, u64) = (0, 0)
+    for at in 0..48u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(bytes, at)
+        let mask = std.simd.boolx16.bitmask(v == std.simd.u8x16.splat(bytes[at + 5]))
+        ones = ones.wrapping_mul(7).wrapping_add(mask.to_u64())
+        lanes = lanes.wrapping_mul(5).wrapping_add(std.simd.boolx16.bitmask(v < std.simd.u8x16.splat(128u8)).to_u64())
+    }
+    "$ones $lanes"
+}
+
+@overflow(wrap)
+priv fn lanes() -> str {
+    let bytes: Vec<u8> = [ (mix(4, i) >> 11).to_u8() for i in 0..80u64 ]
+    let folded = std.simd.u8x16.splat(7u8)
+    for at in 0..60u64 {
+        let v = std.simd.u8x16.load(bytes, at)
+        let w = std.simd.u8x16.alignr(folded, v, 5)
+        let sum = std.simd.u8x16.sat_add(v, folded)
+        folded = std.simd.u8x16.select(v < w, sum ^ w, std.simd.u8x16.popcount(v) + folded)
+    }
+    let out: u64 = 0
+    for b in std.simd.u8x16.to_array(folded) { out = out.wrapping_mul(257).wrapping_add(b.to_u64()) }
+    "$out ${std.simd.u8x16.lane(folded, 9)} ${std.simd.u8x16.reduce_add(folded)}"
+}
+
+enum Shape { Dot, Line { len: u32 }, Box { w: u16, h: u64, tag: str } }
+priv fn area(s: Shape) -> u64 {
+    match s { Shape.Dot => 1, Shape.Line { len } => len.to_u64() * 2, Shape.Box { w, h, tag } => w.to_u64() * h + tag.len }
+}
+priv fn enums() -> str {
+    let shapes: Vec<Shape> = []
+    for i in 0..30u64 {
+        shapes.push(if i % 3 == 0 { Shape.Dot } else if i % 3 == 1 { Shape.Line { len: i.to_u32() * 9 } } else { Shape.Box { w: i.to_u16(), h: i << 33, tag: "box number $i of the lot" } })
+    }
+    let total: u64 = 0
+    for s in shapes { total = total.wrapping_mul(3).wrapping_add(area(s)) }
+    let last = shapes.pop() ?? Shape.Dot
+    "$total ${last is Shape.Box { .. }} ${shapes.len()}"
+}
+
+priv fn hashes() -> str {
+    let text = "The quick brown fox jumps over the lazy dog, ${mix(1, 1)} times"
+    let raw = std.bytes.of_str(text)
+    let sha: Vec<u8> = []
+    for b in std.crypto.sha256(raw.view_of()) { sha.push(b) }
+    "${std.text.to_hex(sha)} ${std.hash.fnv1a(raw.view_of())} ${std.hash.crc32(raw.view_of())}"
+}
+
+priv const AREAS: u64 = 9
+
+/// One line of the report.
+priv fn line(area: u64) -> str {
+    match area {
+        0 => "integers: ${integers()}\n"
+        1 => "vectors: ${vectors()}\n"
+        2 => "floats: ${floats()}\n"
+        3 => "strings: ${strings()}\n"
+        4 => "sorting: ${sorting()}\n"
+        5 => "enums: ${enums()}\n"
+        8 => "lanes: ${lanes()}\n"
+        6 => "hashes: ${hashes()}\n"
+        _ => "maps: ${maps()}\n"
+    }
+}
+
+extern service Host { fn emit(text: [u8]) = "same_emit"; }
+
+/// The ESP-IDF app's way in: hands the report to C line by line.
+@export("same_report")
+pub fn hand_over() {
+    provide { Host } {
+        for area in 0..AREAS {
+            let text = std.bytes.of_str(line(area))
+            Host.emit(text.view_of())
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } { for area in 0..AREAS { std.sys.Stdio.write_out(line(area))? } }

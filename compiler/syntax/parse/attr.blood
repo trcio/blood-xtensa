@@ -83,7 +83,7 @@ priv fn parse_c_static(tree: Surface, a: SurfaceAttr) -> str fails { Rejected } 
 }
 
 /// Scan an extern op's attributes for `@objc("sel:")`, `@objc_super("sel:")`, `@objc_class("Cls")`,
-/// `@c_symbol("name")`, `@c_static("name", init: [..])` or `@indirect`. Which attributes these are, what they store and how their
+/// `@c_symbol("name")`, `@c_static("name", init: [..])`, `@asm("template")` or `@indirect`. Which attributes these are, what they store and how their
 /// argument is read all come from `FfiBinding`, the one extern-binding grammar.
 pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExternAttr fails { Rejected } {
     let binding: Option<str> = Option.None
@@ -108,6 +108,8 @@ pub fn parse_objc_extern_attr(tree: Surface, attrs: Vec<SurfaceAttr>) -> ObjcExt
                 }
                 if kind is FfiBinding.Address {
                     if !c_symbol_ok(raw) { fail parse_gap(a.span.lo, "invalid @c_symbol argument `$raw`") }
+                } else if kind is FfiBinding.Asm {
+                    if !asm_template_ok(raw, 10) { fail parse_gap(a.span.lo, "invalid @asm template: write printable text with operands `%0` to `%9`, numbered from the result, and `;` between instructions") }
                 } else if kind is FfiBinding.ObjcBlock {
                     if raw != "once" && raw != "repeatable" { fail parse_gap(a.span.lo, "invalid @objc_block argument `$raw` (expected \"once\" or \"repeatable\")") }
                 } else if objc_selector_colons(raw, kind is FfiBinding.ObjcClass) is Option.None {

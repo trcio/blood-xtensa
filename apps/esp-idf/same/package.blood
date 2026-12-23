@@ -1,0 +1,3 @@
+/// One program for every target: `blood run .` on a host, a wasm32-wasip1 build, and an ESP-IDF app
+/// that calls `same_report`. The three texts must be equal.
+Package { name: "same", entry: "same.main", caps: [.Stdio], ffi: Ffi { symbols: ["*", "@asm"] } }

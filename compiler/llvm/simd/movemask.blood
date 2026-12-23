@@ -677,6 +677,21 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
         emit_ir3(mut out, fe, "  %lmm_q_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_p0_~n, <16 x i8> ~0)\n  %lmm_r_~n = call <16 x i8> @llvm.aarch64.neon.addp.v16i8(<16 x i8> %lmm_q_~n, <16 x i8> %lmm_q_~n)\n  %lmm_v_~n = bitcast <16 x i8> %lmm_r_~n to ~1\n  ~2 = extractelement ~1 %lmm_v_~n, i32 0\n", n, q_rhs, out_vt, dreg)
         return
     }
+    if target_is_esp_idf(fe.target) {
+        // One lane at a time: Espressif's LLVM 22.1.4 turns `bitcast <16 x i1> .. to i16` into a load of
+        // whole bytes, and 18.1.2 crashes on it. The core has no vectors, so nothing is lost.
+        let ty: str = if w == 64 { "i64" } else { "i32" }
+        for i in 0..w {
+            let k = ir_id("", i)
+            emit_ir4(mut out, fe, "  %lmm_e~2_~n = extractelement ~0 ~1, i32 ~2\n  %lmm_l~2_~n = and i8 %lmm_e~2_~n, 1\n  %lmm_z~2_~n = zext i8 %lmm_l~2_~n to ~3\n  %lmm_h~2_~n = shl ~3 %lmm_z~2_~n, ~2\n", n, vt, mv, k, ty)
+            if i > 0 {
+                let before: str = if i == 1 { "%lmm_h0_$n" } else { "%lmm_o${i - 1}_$n" }
+                let name: str = if i + 1 == w { dreg.clone() } else { "%lmm_o${i}_$n" }
+                emit_ir4(mut out, fe, "  ~0 = or ~1 ~2, %lmm_h~3_~n\n", n, name, ty, before, k)
+            }
+        }
+        return
+    }
     if (w == 64 && !(isa is SimdIsa.X86Avx512Bw)) || (w == 32 && (isa is SimdIsa.X86Ssse3 || isa is SimdIsa.Generic)) {
         let half = w / 2
         let lo_mask = lane_range_mask(0, half)

@@ -1,0 +1,73 @@
+/// What a Blood file standing in for one of ESP-IDF's C files needs around it: words of memory at C
+/// addresses, FreeRTOS critical sections, and IDF's `assert`.
+///
+/// Addresses are `u32`, the width C's pointers have on the ESP32 and the form they take in C's own
+/// structs. Memory other tasks and the other core share is read and written through [[load]] and
+/// [[store]] inside a critical section: each is one plain access LLVM keeps in order around a call, which
+/// is what C's non-`volatile` fields get. Registers go through [[reg_read]] and [[reg_write]].
+///
+/// The build copies this file beside each port ([[blood_replace]] in `cmake/blood.cmake`), because only a
+/// package's own files may hold `std.Unsafe`.
+namespace idf;
+
+pub extern service Rtos {
+    fn critical_enter(mux: u32, timeout: i32) -> i32 = "xPortEnterCriticalTimeout";
+    fn critical_exit(mux: u32) = "vPortExitCritical";
+    fn yield_core(core: u32) = "esp_crosscore_int_send_yield";
+}
+
+pub extern service Libc {
+    fn assert_failed(file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) = "__assert_func";
+    fn copy(to: u32, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn malloc(bytes: u32) -> u32 = "malloc";
+    /// `calloc(n, bytes)`, by the capability call it makes: Blood's own `calloc` is a 16-byte aligned one.
+    fn calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
+    fn free(p: u32) = "free";
+}
+
+pub extern service Cpu {
+    @asm("rsr.prid %0") fn prid() -> u32;
+    @asm("memw") fn memw();
+}
+
+/// `pdFALSE` and `pdTRUE`.
+pub const FALSE: i32 = 0
+pub const TRUE: i32 = 1
+
+/// `MALLOC_CAP_DEFAULT`: what `malloc` asks for.
+pub const CAP_DEFAULT: u32 = 0x1000
+
+/// `portMUX_FREE_VAL`: the owner word of a spinlock nobody holds.
+pub const MUX_FREE: u32 = 0xB33F_FFFFu32
+
+@inline
+pub fn load(at: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u32>.from_raw(at.to_u64()).read_unchecked() }
+@inline
+pub fn store(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.from_raw(at.to_u64()).write_unchecked(value) }
+@inline
+pub fn load_i32(at: u32) -> i32 needs { std.Unsafe } { std.ffi.Ptr<i32>.from_raw(at.to_u64()).read_unchecked() }
+@inline
+pub fn store_i32(at: u32, value: i32) needs { std.Unsafe } { std.ffi.MutPtr<i32>.from_raw(at.to_u64()).write_unchecked(value) }
+
+/// A peripheral register, read or written whole.
+@inline
+pub fn reg_read(at: u32) -> u32 needs { std.Unsafe } { std.ffi.volatile_load_u32(std.ffi.Ptr<u32>.from_raw(at.to_u64())) }
+@inline
+pub fn reg_write(at: u32, value: u32) needs { std.Unsafe } { std.ffi.volatile_store_u32(std.ffi.MutPtr<u32>.from_raw(at.to_u64()), value) }
+
+/// `portENTER_CRITICAL(mux)` and `portEXIT_CRITICAL(mux)`, the interrupt forms included: on the ESP32
+/// they are the same two calls.
+@inline
+pub fn enter(mux: u32) needs { Rtos } { let _ = Rtos.critical_enter(mux, -1) }
+@inline
+pub fn exit(mux: u32) needs { Rtos } { Rtos.critical_exit(mux) }
+
+/// `xPortGetCoreID()`: bit 13 of the processor ID register.
+@inline
+pub fn core_id() -> u32 needs { Cpu } { (Cpu.prid() >> 13) & 1 }
+
+/// `portYIELD_WITHIN_API()`.
+@inline
+pub fn yield_within_api() needs { Rtos, Cpu } { Rtos.yield_core(core_id()) }
+
+pub fn root() {}

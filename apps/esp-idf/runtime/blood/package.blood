@@ -1,0 +1,2 @@
+/// Blood's runtime on ESP-IDF, driven by the Unity cases in ../main/test_runtime.c.
+Package { name: "runtime", entry: "runtime.root", ffi: Ffi { symbols: ["*", "@asm"] } }

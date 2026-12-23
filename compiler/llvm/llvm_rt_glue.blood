@@ -281,7 +281,11 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         BirOp.RtAlloc { dst, size } => {
             let n = fresh_tmp(mut fe)
             if fe.ptr_width is PtrWidth.B32 {
-                emit_ir2(mut out, fe, "  %rtahi_~n = icmp ugt i64 ~0, 2147483647\n  %rtas32_~n = trunc i64 ~0 to i32\n  %rtasz_~n = select i1 %rtahi_~n, i32 -1, i32 %rtas32_~n\n  %rtap_~n = call noalias ptr @malloc(i32 %rtasz_~n)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
+                let sym: str = if target_is_esp_idf(c.target) {
+                    fe.traps.allocs.push(global_row("@__blood_esp_alloc", "declare noalias ptr @__blood_esp_alloc(i32) nounwind", false))
+                    "@__blood_esp_alloc"
+                } else { "@malloc" }
+                emit_ir3(mut out, fe, "  %rtahi_~n = icmp ugt i64 ~0, 2147483647\n  %rtas32_~n = trunc i64 ~0 to i32\n  %rtasz_~n = select i1 %rtahi_~n, i32 -1, i32 %rtas32_~n\n  %rtap_~n = call noalias ptr ~2(i32 %rtasz_~n)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst), sym)
             } else {
                 emit_ir2(mut out, fe, "  %rtap_~n = call noalias ptr @malloc(i64 ~0)\n  ~1 = ptrtoint ptr %rtap_~n to i64\n", n, reg_ssa(fe, size), reg_ssa(fe, dst))
             }
@@ -434,7 +438,19 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             if target_is_wasm(c.target) { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
-            if target_is_darwin(c.target) {
+            if target_is_esp_idf(c.target) {
+                match park_op {
+                    ParkOp.Wait => {
+                        fe.traps.allocs.push(global_row("@__blood_esp_park_wait", "declare void @__blood_esp_park_wait(ptr, i32) nounwind", false))
+                        let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
+                        emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  call void @__blood_esp_park_wait(ptr %pkp_~n, i32 ~1)\n", n, a, reg_ssa(fe, er))
+                    }
+                    ParkOp.WakeOne | ParkOp.WakeAll => {
+                        fe.traps.allocs.push(global_row("@__blood_esp_park_wake", "declare void @__blood_esp_park_wake(ptr, i32) nounwind", false))
+                        emit_ir2(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n  call void @__blood_esp_park_wake(ptr %pkp_~n, i32 ~1)\n", n, a, if park_op is ParkOp.WakeAll { "1" } else { "0" })
+                    }
+                }
+            } else if target_is_darwin(c.target) {
                 match park_op {
                     ParkOp.Wait => {
                         push_c_decls(mut fe.traps.sites, ["__ulock_wait"])

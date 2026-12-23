@@ -42,6 +42,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
     if (t is LlvmTarget.Aarch64Android || t is LlvmTarget.XtensaEsp32) && symbol == "__errno_location" {
         return Option.Some("__errno")
     }
+    if t is LlvmTarget.XtensaEsp32 && (symbol == "calloc" || symbol == "realloc") { return Option.Some("__blood_esp_$symbol") }
     Option.None
 }
 
