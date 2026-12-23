@@ -56,7 +56,9 @@ priv fn esp_idf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_freestanding_cell_and_arena(mut out, target, link, rt.mode, frame, arena_release)
     push_freestanding_unwind_and_jobs(mut out, link)
     out.push("\n${unit_attrs_for(UnitUnwind.None, target, rt.target_attrs)}")
-    out
+    // The pieces shared with WebAssembly define some helpers `private`, which Espressif's LLVM cannot call
+    // ([[push_esp_idf_traps]]).
+    out.replace("define private ", "define internal ")
 }
 
 /// Kernel calls `std.rt` can name that ESP-IDF has no counterpart for. Each answers its failure

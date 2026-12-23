@@ -5,6 +5,9 @@
 /// how many files use it, how many times, and the first file that does. Counting IR instead of source
 /// text means a header's inline functions and macros count where a file really uses them.
 ///
+/// A static function that more than one file defines comes from a header, which is how `static inline`
+/// helpers are told from a file's own.
+///
 /// Usage: `esp-idf gaps DIR`
 namespace esp_idf.gaps
 
@@ -113,10 +116,111 @@ priv fn stems(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError
     out
 }
 
+/// Where IDF does it, and what Blood has. "Missing" rows give the smallest addition that would cover IDF's uses.
+priv fn note(k: Kind) -> (str, str) {
+    match k {
+        Kind.VolatileLoad => ("`hal/esp32/include/hal/gpio_ll.h:547`", "**New:** `std.ffi.volatile_load_u8`, `_u16`, `_u32`.")
+        Kind.VolatileStore => ("`hal/esp32/include/hal/gpio_ll.h:272`", "**New:** `std.ffi.volatile_store_u8`, `_u16`, `_u32`.")
+        Kind.Bitfield => ("`hal/esp32/include/hal/gpio_ll.h:272`", "**By hand**, with masks: a bitfield write is a read, a masked change and a write. Blood has no C bitfields, and none of the four ports needed them.")
+        Kind.IramFn => ("`esp_driver_gpio/src/gpio.c:477`", "**Works** through ldgen: each function has a `.text.<name>` section, and the port's `linker.lf` names it.")
+        Kind.DramData => ("`spi_flash/esp_flash_api.c:32`", "**Works** for writable data, which is in RAM already, and for a whole file's constants through ldgen. One constant alone needs a `section:` argument on `@c_static`.")
+        Kind.RtcAny => ("`esp_hw_support/sleep_modes.c:293`", "**Missing.** `section: \".rtc.data\"` on `@c_static` and `@export`.")
+        Kind.NoinitData => ("", "**Missing.** The same `section:` argument.")
+        Kind.InitFn => ("`esp_timer/src/esp_timer_init.c:27`", "**Missing.** The same `section:` argument, on a static that holds the function's address.")
+        Kind.OtherSection => ("`bootloader_support/src/bootloader_common_loader.c:254`", "**Missing.** The same `section:` argument.")
+        Kind.Asm => ("`esp_hw_support/include/esp_fault.h:44`", "**New:** `@asm(\"rsr.prid %0\")` on an extern op, with at most one result, register operands only. It can't move the stack pointer, which FreeRTOS's port and the panic handler do.")
+        Kind.VarargsDef => ("`log/src/os/log_write.c:38`", "**Missing.** A `std.ffi.VaList` parameter that an `@export` may end with, read with `next_u32`, `next_u64` and `next_f64`.")
+        Kind.VarargsCall => ("`esp_driver_gpio/src/gpio.c:404`", "**Works.** One extern op per combination of argument types.")
+        Kind.WeakFn => ("`esp_system/panic.c:493`", "**Missing.** `@export(\"name\", weak: true)`.")
+        Kind.WeakData => ("`esp_app_format/esp_app_desc.c:26`", "**New:** every `@c_static` is a weak definition. IDF's weak constants also need `section:`.")
+        Kind.MutZero => ("`esp_timer/src/esp_timer.c:88`", "**New:** `@c_static(\"s_ctx\", init: [0; 16])`, which is one linker symbol: two ports must not reuse a name.")
+        Kind.MutInit => ("`esp_driver_uart/src/uart.c:207`", "**New:** `@c_static`, with words and symbol addresses in `init`.")
+        Kind.MutExported => ("`esp_wifi/esp32/esp_adapter.c:623`", "**New:** `@c_static`, under the name C exports.")
+        Kind.ConstExported => ("`soc/esp32/gpio_periph.c:10`", "**Partly.** `@c_static` exports the words, but in RAM. A `const: true` argument would put them in flash.")
+        Kind.IntrAlloc => ("`esp_driver_uart/src/uart.c:1880`", "**Works.** An `@export` is an ordinary C function, so its address goes to `esp_intr_alloc`.")
+        Kind.Tls => ("", "Blood's runtime has its own thread-locals. A program can't declare one.")
+        Kind.Atomic => ("`esp_driver_gptimer/src/gptimer.c:346`", "**Works** on Blood's own `Atomic<T>`. For a word in a C struct a port uses `@asm`, because `std.rt`'s raw atomics are closed to packages.")
+        Kind.DynAlloca => ("`heap/heap_caps_init.c:68`", "**By hand**, with a fixed bound or the heap. Blood has no stack allocation of a size known only at run time.")
+        Kind.ComputedGoto => ("", "Missing.")
+        Kind.Goto => ("`esp_ringbuf/ringbuf.c:795`", "**Works** without it: early returns and loops.")
+        Kind.Setjmp => ("`esp_system/port/arch/xtensa/expression_with_stack.c:59`", "**Missing**, and best left in C: one file switches stacks with it, the other is a vendored regex.")
+        Kind.FlexArray => ("`bt/common/osi/buffer.c:27`", "**Works** through a pointer and an offset.")
+        Kind.Packed => ("`esp_wifi/include/esp_mesh.h:286`", "**Works** through a pointer and an offset. `@repr(C)` has no packed form.")
+        Kind.Naked => ("", "Missing.")
+        Kind.Ctor => ("`driver/i2c/i2c.c:1730`", "**Missing.** The same `section:` argument, in `.ctors`.")
+    }
+}
+
 priv fn empty_rows() -> Vec<Row> {
     let rows: Vec<Row> = []
     for (_, name) in KINDS { rows.push(Row { name: name.clone() }) }
     rows
+}
+
+/// What Blood still cannot say about C, so that a file using it cannot be replaced yet.
+priv const MISSING: [Kind; 10] = [Kind.VarargsDef, Kind.WeakFn, Kind.WeakData, Kind.InitFn, Kind.OtherSection, Kind.RtcAny, Kind.NoinitData, Kind.DynAlloca, Kind.Setjmp, Kind.Ctor]
+
+/// The IDF component a dotted path names: `components.X.src.a.c` and `tools.test_apps.system.panic` alike.
+pub fn component(stem: str) -> str {
+    let parts = stem.split(".")
+    if parts.len() > 1 && parts[0] == "components" { return parts[1].clone() }
+    if parts.len() > 3 { "tools/${parts[1]}/${parts[2]}/${parts[3]}" } else { stem.clone() }
+}
+
+/// Per component: how many C files it builds for the ESP32, and what in them Blood has no words for, as
+/// `construct (files)`.
+pub fn by_component(dir: str) -> Map<str, (u64, str)> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out = Map<str, (u64, str)>.new()
+    let names = stems(dir)?
+    let at: u64 = 0
+    while at < names.len() {
+        let who = component(names[at])
+        let rows = empty_rows()
+        let files: u64 = 0
+        while at < names.len() && component(names[at]) == who {
+            let seen: Vec<bool> = Vec.filled(KINDS.len, false)
+            scan_ir(std.sys.Fs.read_text(std.path.join(dir, "${names[at]}.ll"))?, mut rows, mut seen, names[at])
+            files += 1
+            at += 1
+        }
+        let missing: Vec<str> = []
+        for i in 0..KINDS.len {
+            for k in MISSING { if KINDS[i].0 == k && rows[i].files > 0 { missing.push("${rows[i].name} (${rows[i].files})") } }
+        }
+        out.insert(who, (files, std.text.join(missing, ", ")))
+        ()
+    }
+    out
+}
+
+/// The name an `define internal` line defines.
+priv fn static_name(line: str) -> Option<str> {
+    if !line.starts_with("define internal ") { return .None }
+    let at = line.find("@") ?? return .None
+    let end = line.find("(") ?? return .None
+    if end > at { .Some(line[at + 1..end].clone()) } else { .None }
+}
+
+/// `static` functions defined by two files or more: how many, in how many files, defined how often.
+priv fn header_inlines(dir: str, names: Vec<str>) -> (u64, u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let count = Map<str, u64>.new()
+    let per_file: Vec<Vec<str>> = []
+    for stem in names {
+        let mine: Vec<str> = []
+        for line in std.sys.Fs.read_text(std.path.join(dir, "$stem.ll"))?.lines() {
+            if static_name(line) is .Some(name) {
+                count.insert(name.clone(), (count.get(name) ?? 0u64) + 1)
+                mine.push(name)
+            }
+        }
+        per_file.push(mine)
+    }
+    let (distinct, files, uses): (u64, u64, u64) = (0, 0, 0)
+    for (_, n) in count.entries() { if n > 1 { distinct += 1; uses += n } }
+    for mine in per_file {
+        if (for name in mine { if (count.get(name) ?? 0u64) > 1 { break true } } else { false }) { files += 1 }
+    }
+    (distinct, files, uses)
 }
 
 /// `esp-idf gaps DIR`.
@@ -128,7 +232,20 @@ pub fn run(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError
         scan_ir(std.sys.Fs.read_text(std.path.join(dir, "$stem.ll"))?, mut rows, mut seen, stem)
         scan_ast(std.sys.Fs.read_text(std.path.join(dir, "$stem.ast"))?, mut rows, mut seen, stem)
     }
-    let out: str = "construct\tfiles\tuses\tfirst file (of ${names.len()})\n"
-    for r in rows { out.push("${r.name}\t${r.files}\t${r.uses}\t${r.first}\n") }
+    let (distinct, files, uses) = header_inlines(dir, names)?
+    let out: str = "<!-- Written by `esp-idf gaps` from clang's IR and AST of IDF's own C. Don't edit it: change gaps.blood and run it again. -->\n# What ESP-IDF 5.4.2's C uses, and what Blood has for it\n\n"
+    out.push("Counted over the ${names.len()} C files IDF builds for the ESP32 in its test apps. A header's inline function counts in each file that uses it. Examples are under `components/`.\n\n")
+    out.push("| C uses | Files | Uses | For example | In Blood |\n|---|---|---|---|---|\n")
+    out.push("| header inline functions and macros ($distinct functions two files or more share) | $files | $uses | `hal/esp32/include/hal/gpio_ll.h:270` | **By hand.** There is no symbol to link against, so a port writes the operation out in Blood. A `layout.c` compiled by gcc holds it to the header's offsets and constants. |\n")
+    for i in 0..KINDS.len {
+        let (kind, name) = KINDS[i]
+        let r = rows[i]
+        if r.uses == 0 { continue }
+        let (example, answer) = note(kind)
+        out.push("| $name | ${r.files} | ${r.uses} | $example | $answer |\n")
+    }
+    let none: Vec<str> = []
+    for r in rows { if r.uses == 0 { none.push(r.name.clone()) } }
+    out.push("\nNo file uses: ${std.text.join(none, ", ")}.\n")
     std.sys.Stdio.write_out(out)?
 }

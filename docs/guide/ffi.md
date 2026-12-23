@@ -13,6 +13,9 @@ C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and
 - `fails { std.os.Errno }`: negative result fails with the thread errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`, `read`, `write` and arithmetic need `std.Unsafe`, which only a local `ffi` package can provide; `raw`, `null` and `is_null` don't. `CSize.from_u64`/`to_u64`.
 
+- `std.ffi.volatile_load_u8`/`_u16`/`_u32` and `volatile_store_*`: C's `volatile` access, for device registers.
+- `@c_symbol("name")` is a C symbol's address. `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]` defines a writable C global of 32-bit words and symbol addresses and answers a `MutPtr`; the name is one object per linked image.
+
 ## Exports: `@export`, `@c_fn`
 
 `@export("nb_open") pub fn nb_open(title: [u8], mut err: [u8]) -> i32 { ... }`: non-generic, no `fails`, `needs` only `extern service`s without `@indirect`. Wire services with `provide { L }` in a needs-free local-FFI export (nest `provide { std.Unsafe }` if needed).
@@ -47,6 +50,16 @@ blood build app.tick --dev --emit dylib --state-type app.State -o tick.dylib
 - `cdylib`: a C-ABI shared library with its runtime hidden. `staticlib`: a `.a` for Apple arm64 (one per slice) or Linux x86-64/arm64, glibc or musl; not Android. `dylib`: a hot-reload image that uses the runtime of a host built with `--export-rt`.
 - Apple targets: `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, and `tvos`, `visionos` or `watchos` with `-arm64` or `-sim-arm64`. `BLOOD_IOS_SDK`, `BLOOD_XROS_SIMULATOR_SDK` etc. set the SDK path.
 - `--emit-header` roots every `@export`; declares `blood_thread_enter`/`leave`, `blood_last_trap_code`/`msg`, `blood_cdylib_last_trap`; `--rt-prefix NAME` renames them.
+
+## ESP32
+
+```sh
+blood build PKG --target esp32 --emit staticlib -o libport.a
+```
+
+For ESP-IDF apps, with Espressif's clang as `BLOOD_CC`. `apps/esp-idf/README.md` covers linking it with `idf.py`, placing code in IRAM, and replacing one of IDF's C files.
+
+`@asm("rsr.prid %0") fn prid() -> u32;` on an extern op is C's `asm volatile` with a `memory` clobber: operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
 
 ## WebAssembly
 

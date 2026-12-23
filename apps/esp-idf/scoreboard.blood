@@ -1,0 +1,228 @@
+/// The scoreboard: IDF's test results with stock gcc, with clang, and with Blood's files linked in,
+/// component by component, written from the test runs' junit files and nothing else.
+///
+/// `RESULTS` holds one directory per run: `base` (stock gcc), `clang`, `all` (every port at once),
+/// `blood-<port>` (one port) and `break-<port>[-<what>]` (a port broken on purpose). Each has one junit
+/// file per test app and config, `<app path with dots>__<config>.xml`.
+///
+/// Usage: `esp-idf scoreboard RESULTS CASES.json GAPS_DIR PORTS_DIR > SCOREBOARD.md`
+namespace esp_idf.scoreboard
+
+@derive(Copy, Eq)
+priv enum Verdict { Pass, Fail, Skip }
+
+/// One run's verdicts: `<app>__<config>/<case>` to what it said.
+priv struct Run { cases: Map<str, Verdict>, apps: u64 }
+
+/// One pytest case as `idf-cases.json` lists it; `env` is where IDF's CI runs it.
+@derive(std.Json)
+priv struct Case { name: str, path: str, env: Vec<str> }
+
+/// The value of `key="..."` in one tag.
+priv fn attr(tag: str, key: str) -> str {
+    let at = tag.find(" $key=\"") ?? return ""
+    let from = at + key.len + 3
+    let end = tag[from..tag.len()].find("\"") ?? return ""
+    tag[from..from + end].clone()
+}
+
+/// Every `<testcase>` of a junit file: a failure or an error is a fail.
+priv fn read_junit(text: str, app: str, mut into: Map<str, Verdict>) {
+    let parts = text.split("<testcase ")
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let head = part.find(">") ?? continue
+        let body = part.split("</testcase>")[0].clone()
+        let v = if body.contains("<failure") || body.contains("<error") { Verdict.Fail } else if body.contains("<skipped") { Verdict.Skip } else { Verdict.Pass }
+        let name = attr(" ${part[0..head]}", "name")
+        into.insert("$app/$name", v)
+        ()
+    }
+}
+
+priv fn read_run(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let run = Run { cases: Map<str, Verdict>.new(), apps: 0 }
+    if !std.sys.Fs.exists(dir)? { return run }
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.ends_with(".xml") { continue }
+        run.apps += 1
+        read_junit(std.sys.Fs.read_text(std.path.join(dir, e.name))?, e.name[0..e.name.len() - 4], mut run.cases)
+    }
+    run
+}
+
+/// Whether the run has a file for this case's app, so a missing case means it did not report.
+priv fn verdict(r: Run, key: str) -> Option<Verdict> { (try r.cases.get(key)).ok() }
+
+@derive(Copy)
+priv struct Score { total: u64 = 0, pass: u64 = 0, clang: u64 = 0, clang_ran: u64 = 0, blood: u64 = 0, blood_ran: u64 = 0 }
+
+/// Whether `run` ran the app `key` belongs to at all.
+priv fn ran_apps(r: Run) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for (k, _) in r.cases.entries() { out.insert(k.split("/")[0].clone()); () }
+    out
+}
+
+priv fn share(n: u64, of: u64) -> str { if of == 0 { "–" } else if n == of { "$n" } else { "**$n** of $of" } }
+
+/// A port, from its `port.cmake`: the component and the C file it stands for.
+priv struct Port { name: str, component: str, source: str }
+
+priv fn word_after(text: str, key: str) -> str {
+    let at = text.find("$key ") ?? return ""
+    let rest = text[at + key.len + 1..text.len()].clone()
+    let end: u64 = for i in 0..rest.len() { let b = rest.byte(i); if b == ' ' || b == '\n' || b == ')' { break i } } else { rest.len() }
+    rest[0..end].clone()
+}
+
+priv fn read_ports(dir: str) -> Vec<Port> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: Vec<Port> = []
+    for e in std.sys.Fs.list(dir)? {
+        let file = std.path.join(std.path.join(dir, e.name), "port.cmake")
+        if !std.sys.Fs.exists(file)? { continue }
+        let text = std.sys.Fs.read_text(file)?
+        out.push(Port { name: e.name.clone(), component: word_after(text, "COMPONENT"), source: word_after(text, "SOURCES") })
+    }
+    out.sort_by({ (a: Port, b: Port) -> Ordering => a.name.cmp(b.name) })
+    out
+}
+
+/// Why a case IDF's CI gives this marker cannot run on one bare ESP32 board.
+priv fn reason(marker: str) -> str {
+    if marker == "ethernet" || marker.starts_with("eth_") { "an Ethernet PHY wired to the board" }
+    else if marker.contains("multi") || marker.contains("two_dut") || marker == "sdio_master_slave" { "a second board" }
+    else if marker.contains("sdcard") { "an SD card" }
+    else if marker.contains("psram") { "external RAM, which this board lacks" }
+    else if marker == "flash_encryption" { "burning eFuses: QEMU only" }
+    else if marker == "qemu" { "QEMU only, by IDF's own marker" }
+    else if marker == "jtag" { "a JTAG probe" }
+    else if marker == "twai_std" { "a CAN transceiver and a USB-CAN adapter" }
+    else if marker == "xtal32k" { "a 32 kHz crystal" }
+    else { "" }
+}
+
+priv fn components(base: Run, clang: Run, blood: Run, ports: Vec<Port>, gaps: Map<str, (u64, str)>) -> str {
+    let (clang_apps, blood_apps) = (ran_apps(clang), ran_apps(blood))
+    let scores = Map<str, Score>.new()
+    let all = Score {}
+    for (key, v) in base.cases.entries() {
+        let app = key.split("/")[0].clone()
+        let who = esp_idf.gaps.component(app.split("__")[0])
+        let s = scores.get(who) ?? Score {}
+        for t in [0u64, 1u64] {
+            let it = if t == 0 { s } else { all }
+            it.total += 1
+            if v == Verdict.Pass {
+                it.pass += 1
+                if clang_apps.contains(app) { it.clang_ran += 1; if verdict(clang, key) == .Some(Verdict.Pass) { it.clang += 1 } }
+                if blood_apps.contains(app) { it.blood_ran += 1; if verdict(blood, key) == .Some(Verdict.Pass) { it.blood += 1 } }
+            }
+            if t == 0 { s = it } else { all = it }
+        }
+        scores.insert(who, s)
+        ()
+    }
+    let names: Vec<str> = []
+    for (k, _) in scores.entries() { names.push(k.clone()) }
+    for (k, _) in gaps.entries() { if !scores.contains(k) { names.push(k.clone()) } }
+    names.sort()
+    let out: str = "| Component | Baseline passes | With clang | With Blood | C files in Blood | What Blood can't say yet (files) |\n|---|---|---|---|---|---|\n"
+    for name in names {
+        let s = scores.get(name) ?? Score {}
+        let (files, missing) = gaps.get(name) ?? (0u64, "")
+        let done: Vec<str> = []
+        for p in ports { if p.component == name { done.push("`${p.source}`") } }
+        let blood_files = if files == 0 && done.len() == 0 { "–" } else if done.len() == 0 { "0 of $files" } else { "${done.len()} of $files: ${std.text.join(done, ", ")}" }
+        let baseline = if s.total == 0 { "no board test" } else if s.pass == s.total { "${s.pass}" } else { "${s.pass} of ${s.total}" }
+        out.push("| $name | $baseline | ${share(s.clang, s.clang_ran)} | ${share(s.blood, s.blood_ran)} | $blood_files | ${if missing == "" { "–" } else { missing }} |\n")
+    }
+    out.push("| **All** | **${all.pass} of ${all.total}** | ${share(all.clang, all.clang_ran)} | ${share(all.blood, all.blood_ran)} | ${ports.len()} | |\n")
+    out
+}
+
+/// Cases that passed in `base` and did not in `r`, for the apps `r` ran.
+priv fn differences(base: Run, r: Run) -> (u64, Vec<str>) {
+    let apps = ran_apps(r)
+    let compared: u64 = 0
+    let out: Vec<str> = []
+    for (key, v) in base.cases.entries() {
+        if !apps.contains(key.split("/")[0]) { continue }
+        compared += 1
+        let now = verdict(r, key)
+        if now != .Some(v) { out.push(key.clone()) }
+    }
+    out.sort()
+    (compared, out)
+}
+
+priv fn substitutions(results: str, base: Run, ports: Vec<Port>) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let out: str = "| Port | Stands for | Cases compared with gcc's | Different | Broken on purpose, cases that noticed |\n|---|---|---|---|---|\n"
+    let dirs: Vec<str> = []
+    for e in std.sys.Fs.list(results)? { dirs.push(e.name.clone()) }
+    dirs.sort()
+    for p in ports {
+        let (compared, differ) = differences(base, read_run(std.path.join(results, "blood-${p.name}"))?)
+        let broken: Vec<str> = []
+        for d in dirs {
+            if d == "break-${p.name}" || d.starts_with("break-${p.name}-") {
+                let (n, noticed) = differences(base, read_run(std.path.join(results, d))?)
+                broken.push("${noticed.len()} of $n")
+            }
+        }
+        out.push("| ${p.name} | `${p.component}/${p.source}` | $compared | ${differ.len()} | ${std.text.join(broken, "; ")} |\n")
+    }
+    out
+}
+
+priv fn not_run(cases: Vec<Case>) -> str {
+    let count = Map<str, u64>.new()
+    for c in cases {
+        let why: str = ""
+        for m in c.env { let r = reason(m); if r != "" { why = r } }
+        if c.path.starts_with("components/efuse") { why = "burning eFuses: QEMU only" }
+        if why != "" { count.insert(why.clone(), (count.get(why) ?? 0u64) + 1); () }
+    }
+    let rows: Vec<(u64, str)> = []
+    for (k, n) in count.entries() { rows.push((n, k.clone())) }
+    rows.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { b.0.cmp(a.0) } })
+    let out: str = "| They need | pytest cases |\n|---|---|\n"
+    let all: u64 = 0
+    for (n, k) in rows { out.push("| $k | $n |\n"); all += n }
+    out.push("| **All** | **$all** of ${cases.len()} |\n")
+    out
+}
+
+priv fn failures(title: str, base: Run, r: Run) -> str {
+    let (_, differ) = differences(base, r)
+    let out: str = "$title: ${differ.len()}\n\n"
+    for key in differ {
+        let was = match verdict(base, key) { .Some(Verdict.Pass) => "pass", .Some(Verdict.Fail) => "fail", _ => "skip" }
+        let now = match verdict(r, key) { .Some(Verdict.Pass) => "pass", .Some(Verdict.Fail) => "fail", .Some(Verdict.Skip) => "skip", .None => "no verdict" }
+        out.push("- `$key`: $was with gcc, $now here\n")
+    }
+    out
+}
+
+/// `esp-idf scoreboard RESULTS CASES.json GAPS_DIR PORTS_DIR`.
+pub fn run(results: str, cases_file: str, gaps_dir: str, ports_dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let base = read_run(std.path.join(results, "base"))?
+    let clang = read_run(std.path.join(results, "clang"))?
+    let blood = read_run(std.path.join(results, "all"))?
+    let ports = read_ports(ports_dir)?
+    let gaps = esp_idf.gaps.by_component(gaps_dir)?
+    let cases: Vec<Case> = std.json.decode(std.sys.Fs.read_text(cases_file)?)?
+    let failed: Vec<str> = []
+    for (k, v) in base.cases.entries() { if v == Verdict.Fail { failed.push(k.clone()) } }
+    failed.sort()
+    let out: str = "<!-- Written by `esp-idf scoreboard` from the test runs' junit files. Don't edit it: run it again. -->\n# ESP-IDF 5.4.2 on a bare ESP32: gcc's C against Blood\n\n"
+    out.push("Every count is of cases that reported a verdict on the board. A column counts only cases that pass in the baseline, in the apps that column ran: \"**9** of 10\" means one that gcc's build passes did not pass there.\n\n")
+    out.push("- Baseline: IDF's test apps built with its own gcc 14.2, ${base.apps} app builds.\n- With clang: the same C built by Espressif's clang 22.1.4, ${clang.apps} app builds. No Blood is involved.\n- With Blood: the baseline build with every port below linked in place of its C file, ${blood.apps} app builds.\n\n## By component\n\n")
+    out.push(components(base, clang, blood, ports, gaps))
+    out.push("\n## The ports, one at a time\n\n${substitutions(results, base, ports)?}")
+    out.push("\n## Verdicts that differ from the baseline\n\n${failures("With every port linked", base, blood)}\n${failures("With clang", base, clang)}")
+    out.push("\n## Cases the baseline itself fails: ${failed.len()}\n\nThese are not in any denominator.\n\n")
+    for k in failed { out.push("- `$k`\n") }
+    out.push("\n## Cases one bare board can't run\n\nNone of these is counted as a pass anywhere.\n\n${not_run(cases)}")
+    std.sys.Stdio.write_out(out)?
+}
