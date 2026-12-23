@@ -197,6 +197,19 @@ priv fn emit_cache_resolved_from_dec(prog: blood.query.ClosedBundle, cu: blood.q
     cache.insert(cu.id, rc)
 }
 
+/// Whether `prog` builds for ESP-IDF.
+priv fn emit_targets_esp_idf(prog: blood.query.ClosedBundle) -> bool {
+    compiler.target_from_triple(prog.target) is Option.Some(t) && compiler.target_is_esp_idf(t)
+}
+
+/// Whether a unit can leave an arena block behind on the FreeRTOS task that ran it. Elsewhere every C
+/// call counts, because C may call back into Blood on this thread. Under ESP-IDF such a callback is an
+/// `@export` of its own that releases what it opened, and counting C calls would put the runtime's
+/// thread block behind every driver entry point, interrupt handlers included.
+priv fn emit_esp_idf_arena(uses_arena: bool, edges: blood.link.UnitEdges) -> bool {
+    uses_arena || edges.indirect_calls is blood.link.IndirectCallUse.CallsClosures
+}
+
 /// Target OS key byte folded into `emit_unit_scan_key_into` (`0..=3` for known targets, `255`
 /// for synthetic bundles with no valid triple).
 priv fn emit_target_os_key_byte(triple: str) -> u8 {
@@ -460,6 +473,7 @@ priv struct UncachedScanRow {
 priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, collect_leaves: bool, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> (EmitFlags, Vec<LeafCandSummary>, ReleaseShardHints) fails { EmitFault } {
     let n = prog.units.len()
     let target_opt = compiler.target_from_triple(prog.target)
+    let esp_idf = emit_targets_esp_idf(prog)
     let key_deps = emit_scan_key_deps(prog)
     let staged: Vec<UncachedScanRow> = Vec.with_capacity(n)
     let unit_edges: Vec<blood.link.UnitEdges> = Vec.with_capacity(n)
@@ -488,13 +502,15 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
             }
         }
         reaches.push(emit_target_reach_scan(dec.function, dec.types, dec.refs, target_opt))
-        unit_edges.push(emit_unit_edges(cu.id, dec.function, dec.refs)?)
+        let own_edges = emit_unit_edges(cu.id, dec.function, dec.refs)?
+        let own_arena = if esp_idf { emit_esp_idf_arena(dec.function.uses_arena, own_edges) } else { local.arena }
+        unit_edges.push(own_edges)
         staged.push(UncachedScanRow {
             id: cu.id,
             uses_arena: dec.function.uses_arena,
             arena_pre_adopt: emit_arena_pre_adopt(dec.function),
             process: dec.process is blood.link.ProcessUse.Used,
-            local_arena: local.arena,
+            local_arena: own_arena,
             local_frame: local.frame,
             local_may_alloc: alloc_facts.local_may_alloc,
             has_heap_budget: alloc_facts.has_heap_budget,

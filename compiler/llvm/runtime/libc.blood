@@ -36,10 +36,10 @@ pub fn target_errno_fn(t: LlvmTarget) -> str {
 
 /// Rewrites a libc symbol name to its target equivalent when two OSes share `os_tag == 0`
 /// (Android shares `os_tag` with Linux while Bionic exports `__errno` instead of glibc's
-/// `__errno_location`). Returns `None` when no rewrite applies (zero allocation on the hot
+/// `__errno_location`; ESP-IDF shares WASM's and newlib exports `__errno`). Returns `None` when no rewrite applies (zero allocation on the hot
 /// path). // kaizen:allow-compat
 pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
-    if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+    if (t is LlvmTarget.Aarch64Android || t is LlvmTarget.XtensaEsp32) && symbol == "__errno_location" {
         return Option.Some("__errno")
     }
     Option.None
@@ -52,7 +52,7 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
 pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     if target_is_darwin(t) {
         is_linux_only(symbol)
-    } else if target_is_windows(t) || target_is_wasm(t) {
+    } else if target_is_windows(t) || target_is_wasm(t) || target_is_esp_idf(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
     } else {
         is_darwin_only(symbol)
@@ -90,6 +90,15 @@ pub fn c_extension_for(t: LlvmTarget, s: BirScalar) -> str {
         CNarrowIntExt.SignZeroExt => llvm_scalar_row(s).c_ext,
         CNarrowIntExt.None => "",
     }
+}
+
+/// [[c_extension_for]] for a C result. gcc's Xtensa `PROMOTE_MODE` makes every 8-bit integer unsigned
+/// in a register, so a `signed char` comes back zero-extended and its caller extends it again;
+/// `signext` there would let LLVM read `-59` from the 197 gcc really returned. Espressif's clang has
+/// that bug. Arguments need no such care: gcc sign-extends them at the call and again on entry.
+pub fn c_ret_extension_for(t: LlvmTarget, s: BirScalar) -> str {
+    if target_profile(t).c_abi is CAbi.Xtensa && s is BirScalar.I8 { return "zeroext" }
+    c_extension_for(t, s)
 }
 
 /// Target-aware C ABI extension attribute for `_Bool` (`i1`), projected from `TARGET_PROFILES`:
@@ -154,13 +163,13 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     let ret: str = match sig.ret {
         CRet.Void => "void"
         CRet.Int { scalar } | CRet.Float { scalar } => {
-            let ext: str = c_extension_for(t, scalar);
+            let ext: str = c_ret_extension_for(t, scalar);
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.Handle { nullable: _ } | CRet.NullableCStr => "ptr"
         CRet.TargetInt { kind, signed } => {
             let scalar = c_target_int_scalar(t, kind, signed)
-            let ext: str = c_extension_for(t, scalar);
+            let ext: str = c_ret_extension_for(t, scalar);
             if ext.len() > 0 { ext.push(" ") }; ext.push(llvm_scalar(scalar)); ext
         }
         CRet.StructVal { def } => {
@@ -176,6 +185,7 @@ pub fn extern_c_sig(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSigna
     };
     let n: u64 = match sig.variadic_from { Option.None => sig.params.len(), Option.Some(value) => value.to_u64() };
     for i in 0..n {
+        push_c_pads(mut params, sa, i, "")
         match sig.params[i] {
             CParam.Int { scalar } | CParam.Float { scalar } => params.push(c_scalar_param_for(t, scalar))
             CParam.TargetInt { kind, signed } => params.push(c_scalar_param_for(t, c_target_int_scalar(t, kind, signed)))

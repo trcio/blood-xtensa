@@ -17,6 +17,8 @@ priv fn zero_sized_agg(l: TypeLayout) -> CAgg {
 }
 
 /// The one place a C record is classified for `t`; every call, declaration and trampoline reads it.
+/// On Xtensa this is the record as a result; where a record argument goes depends on the arguments
+/// before it, so only a whole signature ([[c_slots_abi]]) can say.
 pub fn c_aggregate(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32) -> CAgg fails { BodyGap } {
     check_c_def_target_int(m, t, def)?
     c_aggregate_abi_with(m, mut memo, c_abi(t), def, AapcsHfa.Allow, aapcs_align_for(t))?
@@ -59,6 +61,7 @@ pub fn c_aggregate_abi_with(m: BirModule, mut memo: EmitMemo, abi: CAbi, def: u3
         CAbi.SysV64 => sysv_agg(m, mut memo.abi, def, tname, l)
         CAbi.Win64 => win64_agg(l)
         CAbi.Wasm32 => wasm32_agg(m, mut memo.abi, def, tname, l, is_struct)
+        CAbi.Xtensa => if xtensa_returns_in_memory(l.size) { byval_agg(tname, l, 4u64) } else { xtensa_words_agg(l) }
     }
 }
 
@@ -93,6 +96,54 @@ priv fn wasm32_agg(m: BirModule, mut memo: AbiMemo, def: u32, tname: str, l: Typ
         }
     }
     byval_agg(tname, l, l.align)
+}
+
+/// A record crossing in Xtensa address registers: its bytes in 32-bit words, the last one padded.
+priv fn xtensa_words_agg(l: TypeLayout) -> CAgg {
+    if l.size == 0 { return zero_sized_agg(l) }
+    let words = (l.size + 3) / 4
+    let ty: str = if words == 1 { "i32" } else { "[$words x i32]" }
+    CAgg { pass: CPass.Scalar, ty: ty.clone(), ret: ty.clone(), arg: ty, size: l.size, align: l.align, regs: words * 4 }
+}
+
+/// [[c_slots_abi]] under gcc's Xtensa windowed ABI ([[compiler.XtensaArgs]]). The words gcc leaves
+/// unused become explicit `i32` arguments (`pads`), so where an argument lands never depends on how
+/// LLVM's own calling convention aligns or splits it.
+priv fn xtensa_slots_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<u32>, lead: u64, slots: Vec<CSlot>) -> CSigAbi fails { BodyGap } {
+    let ret_agg: Option<CAgg> = match ret { .Some(def) => Option.Some(c_aggregate(m, mut memo, t, def)?), .None => Option<CAgg>.None }
+    let hidden: u64 = if ret_agg is .Some(r) && c_in_memory(r) { 1 } else { 0 }
+    let at = XtensaArgs.after(lead + hidden)
+    let params: Vec<Option<CAgg>> = []
+    let pads: Vec<u64> = []
+    for s in slots {
+        let agg: Option<CAgg> = .None
+        let pad: u64 = 0
+        match s {
+            CSlot.Free => ()
+            CSlot.Gpr { n } => for _ in 0..n { pad += at.seat(4, 4); at.take(4) }
+            CSlot.Sse => { pad = at.seat(4, 4); at.take(4) }
+            CSlot.Word64 { .. } => { pad = at.seat(8, 8); at.take(8) }
+            CSlot.Rec { def } => {
+                let l = c_aggregate(m, mut memo, t, def)?
+                let layout = TypeLayout { size: l.size, align: l.align }
+                if l.size > 0 {
+                    pad = at.seat(l.size, l.align)
+                    agg = .Some(if at.on_stack() { byval_agg(c_agg_type_name(m, mut memo, def)?, layout, 4u64) } else { xtensa_words_agg(layout) })
+                    at.take(l.size)
+                } else { agg = .Some(zero_sized_agg(layout)) }
+            }
+        }
+        params.push(move agg)
+        pads.push(pad)
+    }
+    CSigAbi { ret: ret_agg, params, pads }
+}
+
+/// The unused words before parameter `j`, as a signature or declaration spells them; `name` is the
+/// prefix of a definition's parameter names, or `""` for a declaration.
+pub fn push_c_pads(mut params: Vec<str>, sa: CSigAbi, j: u64, name: str) {
+    if j >= sa.pads.len() { return }
+    for k in 0..sa.pads[j] { params.push(if name == "" { "i32" } else { "i32 $name${j}_$k" }) }
 }
 
 priv fn llvm_leaf_ty(s: Leaves) -> str {
@@ -203,14 +254,16 @@ pub fn c_in_memory(a: CAgg) -> bool { a.pass is CPass.Memory || a.pass is CPass.
 
 /// What one C parameter takes from SysV64's argument registers, read left to right: `Gpr` integer
 /// registers (a pointer, an integer, a slice's two words), one `Sse` vector register (a float), a
+/// `Word64` scalar (one register on a 64-bit target, an aligned pair on Xtensa), a
 /// record `def` [[c_slots_abi]] classifies against what is left, or `Free`, a parameter that is no
 /// argument (an indirect call's function pointer).
 @derive(Copy)
-pub enum CSlot { Gpr { n: u64 }, Sse, Rec { def: u32 }, Free }
+pub enum CSlot { Gpr { n: u64 }, Sse, Word64 { float: bool }, Rec { def: u32 }, Free }
 
 /// One C signature's records as they cross: its result's classification, then each parameter's,
-/// `None` for a parameter that is no record.
-pub struct CSigAbi { ret: Option<CAgg>, params: Vec<Option<CAgg>> }
+/// `None` for a parameter that is no record. `pads` counts the unused 32-bit words the ABI leaves
+/// before each parameter (Xtensa only; empty elsewhere).
+pub struct CSigAbi { ret: Option<CAgg>, params: Vec<Option<CAgg>>, pads: Vec<u64> = [] }
 
 /// The whole-signature classification every declaration, call, callback and `@export` reads. SysV64
 /// counts its six integer and eight vector argument registers left to right (`lead` integer ones are
@@ -225,6 +278,7 @@ pub fn c_slots_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<
 }
 
 pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Option<u32>, lead: u64, slots: Vec<CSlot>, hfa: AapcsHfa) -> CSigAbi fails { BodyGap } {
+    if c_abi(t) is CAbi.Xtensa { return xtensa_slots_abi(m, mut memo, t, ret, lead, slots)? }
     let sysv = c_abi(t) is CAbi.SysV64
     let ret_agg: Option<CAgg> = match ret { .Some(def) => Option.Some(c_aggregate(m, mut memo, t, def)?), .None => Option<CAgg>.None }
     let gpr: u64 = 6
@@ -235,7 +289,8 @@ pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Op
     for s in slots {
         match s {
             CSlot.Gpr { n } => { gpr = if gpr > n { gpr - n } else { 0 }; out.push(Option<CAgg>.None) }
-            CSlot.Sse => { if sse > 0 { sse = sse - 1 }; out.push(Option<CAgg>.None) }
+            CSlot.Sse | CSlot.Word64 { float: true } => { if sse > 0 { sse = sse - 1 }; out.push(Option<CAgg>.None) }
+            CSlot.Word64 { .. } => { gpr = if gpr > 1 { gpr - 1 } else { 0 }; out.push(Option<CAgg>.None) }
             CSlot.Free => out.push(Option<CAgg>.None)
             CSlot.Rec { def } => {
                 let a = c_aggregate_param(m, mut memo, t, def, hfa)?
@@ -252,10 +307,16 @@ pub fn c_slots_abi_with(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, ret: Op
     CSigAbi { ret: ret_agg, params: out }
 }
 
+/// The register slot a scalar takes.
+pub fn c_scalar_slot(scalar: BirScalar) -> CSlot {
+    let r = scalar_row(scalar)
+    if r.bits == 64 { CSlot.Word64 { float: r.float } } else if r.float { CSlot.Sse } else { CSlot.Gpr { n: 1 } }
+}
+
 /// The register slot one C parameter takes. A `ClassAddMethod` callback also passes its encoding.
 pub fn c_param_slot(cp: CParam, kind: FfiKind) -> CSlot {
     match cp {
-        CParam.Float { .. } => CSlot.Sse
+        CParam.Int { scalar } | CParam.Float { scalar } => c_scalar_slot(scalar)
         CParam.StructVal { def } => CSlot.Rec { def }
         CParam.Slice { .. } | CParam.IoVecs => CSlot.Gpr { n: 2 }
         CParam.Callback { .. } => CSlot.Gpr { n: if kind is FfiKind.ClassAddMethod { 2 } else { 1 } }
@@ -270,7 +331,10 @@ priv fn c_ret_def(ret: CRet) -> Option<u32> { match ret { CRet.StructVal { def }
 pub fn c_sig_abi(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, sig: CSignature) -> CSigAbi fails { BodyGap } {
     let slots: Vec<CSlot> = Vec.new()
     for i in 0..sig.params.len() {
-        slots.push(if i == 0 && sig.kind is FfiKind.Indirect { CSlot.Free } else { c_param_slot(sig.params[i], sig.kind) })
+        let slot = if i == 0 && sig.kind is FfiKind.Indirect { CSlot.Free } else { c_param_slot(sig.params[i], sig.kind) }
+        // C's default promotions turn a variadic `float` into a `double`.
+        let promoted = slot is CSlot.Sse && sig.variadic_from is .Some(from) && i >= from.to_u64()
+        slots.push(if promoted { CSlot.Word64 { float: true } } else { slot })
     }
     let lead: u64 = if objc_sel_of(sig) is Option.Some { 1 } else { 0 }
     // ARM64 Windows MSVC ABI passes all HFA parameters of a variadic function in GPR words / indirect memory.

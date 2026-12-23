@@ -907,6 +907,52 @@ priv fn wasm32_ty_leaf_in(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, 
     }
 }
 
+/// Argument registers of the Xtensa windowed ABI (`a2..a7` in the callee), one 32-bit word each.
+pub const XTENSA_ARG_WORDS: u64 = 6
+
+/// Where gcc's windowed ABI (`xtensa_function_arg_1`, `xtensa_function_arg_advance`) puts a C
+/// signature's next argument, counted in 32-bit words: `0..6` are registers and `6 + n` is stack
+/// word `n`.
+///
+/// An argument is never split: one that no longer fits the registers goes to the stack whole, and
+/// so does every argument after it. 8- and 16-byte alignment holds within the registers (an even
+/// register, or `a2` alone) and again within the stack area.
+@derive(Copy, Eq)
+pub struct XtensaArgs { priv next: u64 = 0 }
+
+/// The arguments of a signature whose first `taken` words are already spoken for (a hidden result
+/// pointer).
+pub fn XtensaArgs.after(taken: u64) -> XtensaArgs { XtensaArgs { next: taken } }
+
+/// Whether the next argument lands on the stack.
+pub fn XtensaArgs.on_stack(a: XtensaArgs) -> bool { a.next >= XTENSA_ARG_WORDS }
+
+/// Skips to where an argument of `bytes` bytes aligned to `align` starts, and answers how many
+/// words that left unused. Call [[XtensaArgs.take]] next.
+pub fn XtensaArgs.seat(mut a: XtensaArgs, bytes: u64, align: u64) -> u64 {
+    let from = a.next
+    let words = (bytes + 3) / 4
+    let step: u64 = if align >= 16 { 4 } else if align >= 8 { 2 } else { 1 }
+    if a.next < XTENSA_ARG_WORDS {
+        a.next = xtensa_round_up(a.next, step)
+        if a.next + words > XTENSA_ARG_WORDS { a.next = XTENSA_ARG_WORDS }
+    } else {
+        a.next = XTENSA_ARG_WORDS + xtensa_round_up(a.next - XTENSA_ARG_WORDS, step)
+    }
+    a.next - from
+}
+
+/// Counts the words of the argument [[XtensaArgs.seat]] placed.
+pub fn XtensaArgs.take(mut a: XtensaArgs, bytes: u64) { a.next += (bytes + 3) / 4 }
+
+priv fn xtensa_round_up(n: u64, step: u64) -> u64 { (n + step - 1) / step * step }
+
+/// Whether a C record of `size` bytes returns through a hidden pointer (`xtensa_return_in_memory`):
+/// up to four words come back in `a2..a5`, whatever the record holds and however small it is.
+/// Espressif's clang disagrees below 5 bytes and returns those through a pointer; gcc's own output
+/// decides, because IDF's prebuilt libraries and tests are gcc's.
+pub fn xtensa_returns_in_memory(size: u64) -> bool { size > 16 }
+
 /// One Win64 C record's backend-neutral classification, with no backend IR spelling.
 @derive(Copy, Eq)
 pub enum Win64Agg {

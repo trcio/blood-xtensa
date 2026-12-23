@@ -1,0 +1,8 @@
+/// ESP-IDF support tools: the C ABI fuzzer that holds Blood's Xtensa calls to gcc's, and the
+/// scoreboard that compares IDF's own test results with and without Blood objects linked.
+Package {
+    name: "esp-idf"
+    entry: "esp_idf.abi_fuzz.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

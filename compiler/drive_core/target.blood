@@ -54,10 +54,14 @@ pub const WASM32_WASI: Target = Target { parsed: compiler.ParsedTarget { target:
 /// ARM64 Android, API 28+ (Bionic libc).
 pub const ANDROID_ARM64: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.Aarch64Android, env: compiler.ParsedEnv.Android } }
 
+/// The original ESP32 under ESP-IDF (Xtensa LX6, newlib over FreeRTOS); a static archive IDF's own
+/// build links, never an image.
+pub const ESP32: Target = Target { parsed: compiler.ParsedTarget { target: compiler.LlvmTarget.XtensaEsp32, env: compiler.ParsedEnv.EspIdf } }
+
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)
 pub enum TargetInvalid {
-    /// `text` is neither one of the eighteen short names nor a triple of a supported target.
+    /// `text` is neither one of the nineteen short names nor a triple of a supported target.
     Unrecognized { text: str },
 }
 
@@ -121,7 +125,7 @@ pub fn Target.is_windows(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Coff
 }
 
-/// Whether `t` emits ELF objects (Linux GNU, musl, or Android).
+/// Whether `t` emits ELF objects (Linux GNU, musl, Android, or ESP-IDF).
 @budget(max_heap_allocs: 0)
 pub fn Target.is_elf(t: Target) -> bool {
     t.obj_format() is compiler.ObjFormat.Elf
@@ -151,7 +155,13 @@ pub fn Target.is_android(t: Target) -> bool {
     t.os() is compiler.TargetOsKind.Android
 }
 
-/// The target `text` names: one of the eighteen short names (`macos-arm64`, `wasm32-wasi`,
+/// Whether `t` is an ESP-IDF app target (the ESP32), which builds a static archive only.
+@budget(max_heap_allocs: 0)
+pub fn Target.is_esp_idf(t: Target) -> bool {
+    t.os() is compiler.TargetOsKind.EspIdf
+}
+
+/// The target `text` names: one of the nineteen short names (`macos-arm64`, `wasm32-wasi`,
 /// `ios-arm64`, `ios-sim-arm64`, `maccatalyst-arm64`, `tvos-sim-arm64`, `watchos-arm64`, ...),
 /// one of the three bare WebAssembly spellings (`wasm32`, `wasi`, `wasip1`), or an LLVM triple
 /// (`aarch64-apple-darwin`, `arm64-apple-tvos17.0`, `arm64-apple-ios17.0-macabi`,

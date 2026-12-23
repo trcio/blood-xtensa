@@ -349,6 +349,7 @@ priv fn emit_scan_merge(
     let sites = if collect_leaves { Map.with_capacity<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>(n) } else { Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>() }
     let inline_class = Map.new<blood.link.UnitId, ScanInlineClass>()
     if cache.len() < n { cache.reserve(n - cache.len()) }
+    let esp_idf = emit_targets_esp_idf(prog)
     let sig_len = sigs.len()
     let i: u64 = 0u64
     for row in move rows {
@@ -384,7 +385,7 @@ priv fn emit_scan_merge(
         }
         if ua { arena = ArenaUse.Used }
         if apa { arena_pre_adopt = true }
-        local_arena.insert(cu.id, la)
+        local_arena.insert(cu.id, if esp_idf { emit_esp_idf_arena(ua, re) } else { la })
         local_frame.insert(cu.id, lf)
         if lma {
             local_alloc.insert(cu.id, true)
