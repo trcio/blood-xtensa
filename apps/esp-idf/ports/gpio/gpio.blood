@@ -1,3 +1,10 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_gpio/src/gpio.c, with parts of src/rtc_io.c
+// and components/hal/esp32/include/hal/gpio_ll.h.
+
 /// The GPIO driver: every function `components/esp_driver_gpio/src/gpio.c` exports on the ESP32, with the
 /// register writes its hardware layer (`hal/esp32/include/hal/gpio_ll.h`) would have inlined.
 ///
