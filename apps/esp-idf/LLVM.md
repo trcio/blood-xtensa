@@ -47,7 +47,7 @@ The 25 of 202 app builds that still fail:
 
 ## IDF's tests on the board, built with 22.1.4
 
-No Blood is involved. In the apps that build, 2,527 cases pass with gcc and 2,301 of those with clang. The other 226, one cause each:
+No Blood is involved. In the apps that build, 2,559 cases pass with gcc and 2,333 of those with clang. The other 226, one cause each:
 
 | Cases | Why | Whose fault |
 |---|---|---|

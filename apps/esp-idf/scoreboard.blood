@@ -2,8 +2,8 @@
 /// component by component, written from the test runs' junit files and nothing else.
 ///
 /// `RESULTS` holds one directory per run: `base` (stock gcc), `clang`, `all` (every port at once),
-/// `blood-<port>` (one port), `qemu-base` and `qemu-all` (IDF's QEMU cases) and `break-<port>[-<what>]` (a port broken on purpose). Each has one junit
-/// file per test app and config, `<app path with dots>__<config>.xml`.
+/// `blood-<port>` (one port), `qemu-base` and `qemu-all` (IDF's QEMU cases), `repeat-base-<n>` and `repeat-all-<n>` (one app run again) and
+/// `break-<port>[-<what>]` (a port broken on purpose). Each has one junit file per test app and config, `<app path with dots>__<config>.xml`.
 ///
 /// Usage: `esp-idf scoreboard RESULTS CASES.json GAPS_DIR PORTS_DIR > SCOREBOARD.md`
 namespace esp_idf.scoreboard
@@ -215,6 +215,26 @@ priv fn emulated(base: Run, blood: Run) -> str {
     out
 }
 
+/// The cases that failed at least once when an app was run again and again: how often each build passed.
+priv fn repeated(results: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let passes: Map<str, (u64, u64, u64, u64)> = Map.new()
+    for e in std.sys.Fs.list(results)? {
+        let gcc = e.name.starts_with("repeat-base-")
+        if !gcc && !e.name.starts_with("repeat-all-") { continue }
+        for (key, v) in read_run(std.path.join(results, e.name))?.cases.entries() {
+            if v == Verdict.Skip { continue }
+            let (a, b, c, d) = (try passes.get(key)).ok() ?? (0, 0, 0, 0)
+            let ok: u64 = if v == Verdict.Pass { 1 } else { 0 }
+            passes.insert(key.clone(), if gcc { (a + ok, b + 1, c, d) } else { (a, b, c + ok, d + 1) })
+            ()
+        }
+    }
+    let rows: Vec<str> = []
+    for (key, (a, b, c, d)) in passes.entries() { if a != b || c != d { rows.push("| `$key` | $a of $b | $c of $d |\n") } }
+    rows.sort()
+    "| Case | Passes with gcc | Passes with Blood |\n|---|---|---|\n${std.text.join(rows, "")}"
+}
+
 priv fn failures(title: str, base: Run, r: Run) -> str {
     let (_, differ) = differences(base, r)
     let out: str = "$title: ${differ.len()}\n\n"
@@ -244,6 +264,7 @@ pub fn run(results: str, cases_file: str, gaps_dir: str, ports_dir: str) needs {
     out.push("\n## The ports, one at a time\n\n${substitutions(results, base, ports)?}")
     out.push("\n## QEMU only\n\nIDF marks these cases for QEMU, eFuse tests among them. None is counted above.\n\n${emulated(read_run(std.path.join(results, "qemu-base"))?, read_run(std.path.join(results, "qemu-all"))?)}")
     out.push("\n## Verdicts that differ from the baseline\n\n${failures("With every port linked", base, blood)}\n${failures("With clang", base, clang)}")
+    out.push("\n## Cases that come and go\n\nThe apps where the two builds disagreed, run again several times each, half of `gdbstub_runtime`'s runs on a busy host.\n\n${repeated(results)?}")
     out.push("\n## Cases the baseline itself fails: ${failed.len()}\n\nThese are not in any denominator.\n\n")
     for k in failed { out.push("- `$k`\n") }
     out.push("\n## Cases one bare board can't run\n\nNone of these is counted as a pass anywhere.\n\n${not_run(cases)}")
