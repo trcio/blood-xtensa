@@ -52,6 +52,8 @@ pub enum ForeignNeed {
     SlicePtr,
     /// A fixed-size array `[T; N]` parameter, which cannot cross C ABI directly.
     Array,
+    /// `@asm` takes and answers integers of up to 32 bits and pointers, each named by its `%n`.
+    Asm,
 }
 
 @derive(Copy)
@@ -178,6 +180,9 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         if params.len() == 0 || !(params[0] is ForeignParam.C { param: compiler.CParam.Int { scalar: compiler.BirScalar.U64 } }) { fail ForeignRefused { at: ForeignAt.Param { index: 0 }, need: ForeignNeed.Indirect } }
         if op.variadic_from is Option.Some { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Indirect } }
         compiler.FfiKind.Indirect
+    } else if binding is blood.FfiBinding.Asm {
+        foreign_asm(blood.ffi_binding_name(symbol, blood.FfiBinding.Asm), params, ret, errno, op.variadic_from)?
+        compiler.FfiKind.Plain
     } else { match foreign_check_objc(binding, symbol, params, ret, errno, op.variadic_from)? {
         .Some(value) => value
         .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) { compiler.FfiKind.Plain } else { fail whole }
@@ -198,6 +203,29 @@ priv fn foreign_symbol_address(symbol: str, params: Vec<ForeignParam>, ret: Fore
     if !holds || params.len() != 0 || errno || forwards_fails || variadic_from is Option.Some || !blood.c_symbol_ok(name) {
         fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
     }
+}
+
+/// Whether an integer of this type fills at most one 32-bit register.
+priv fn foreign_asm_scalar(scalar: compiler.BirScalar) -> bool { scalar is compiler.BirScalar.U8 | compiler.BirScalar.U16 | compiler.BirScalar.U32 | compiler.BirScalar.I8 | compiler.BirScalar.I16 | compiler.BirScalar.I32 }
+
+/// `@asm("template")` runs machine code over registers: each argument and the result is an integer of up
+/// to 32 bits or a pointer, no `fails` row, no variadic tail, and every `%n` in the template names one
+/// of them (the result first, when there is one, as gcc numbers operands).
+priv fn foreign_asm(template: str, params: Vec<ForeignParam>, ret: ForeignRet, errno: bool, variadic_from: Option<u8>) fails { ForeignRefused } {
+    for i in 0..params.len() {
+        let ok = match params[i] {
+            ForeignParam.C { param: compiler.CParam.Int { scalar } } => foreign_asm_scalar(scalar)
+            ForeignParam.C { param: compiler.CParam.Handle { .. } } => true
+            _ => false
+        }
+        if !ok { fail ForeignRefused { at: ForeignAt.Param { index: i.to_u32() }, need: ForeignNeed.Asm } }
+    }
+    let results: u64 = match ret {
+        ForeignRet.C { ret: compiler.CRet.Void } => 0
+        ForeignRet.C { ret: compiler.CRet.Int { scalar } } if foreign_asm_scalar(scalar) => 1
+        _ => fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Asm }
+    }
+    if errno || variadic_from is Option.Some || !blood.asm_template_ok(template, params.len() + results) { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Asm } }
 }
 
 /// Maps `@objc_block("once" | "repeatable")`'s argument to its heap `ObjcBlockKind`.

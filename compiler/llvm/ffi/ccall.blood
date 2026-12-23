@@ -715,6 +715,22 @@ priv fn c_lower_args(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut s:
     fn_ptr
 }
 
+/// The template an `@asm("..")` op carries as its symbol.
+pub fn asm_of(sig: CSignature) -> Option<str> {
+    if sig.kind is FfiKind.Plain && blood.ffi_binding(sig.symbol) is blood.FfiBinding.Asm { Option.Some(blood.ffi_binding_name(sig.symbol, blood.FfiBinding.Asm)) } else { Option.None }
+}
+
+/// LLVM's spelling of gcc's `asm volatile (template : "=r" : "r".. : "memory")`: operands are `$n`
+/// where gcc writes `%n`, numbered alike.
+priv fn push_asm_callee(mut out: str, template: str, inputs: u64, returns: bool) {
+    out.push("asm sideeffect \"")
+    out.push(template.replace("%", "$$"))
+    out.push("\", \"")
+    if returns { out.push("=r,") }
+    for _ in 0..inputs { out.push("r,") }
+    out.push("~{memory}\"")
+}
+
 /// Shared read-only callee inputs for [[c_build_callee]].
 @derive(Copy)
 priv struct CCalleeCtx { priv c: view FnCtx, priv m: view BirModule, priv sig: view CSignature, priv call_id: u64, priv objc_sel: view Option<str>, priv objc_super_sel: view Option<str>, priv variadic: bool }
@@ -784,7 +800,8 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
     let callee: str = "("
     push_join(mut callee, s.types)
     callee.push(") ")
-    if fn_ptr.len() > 0 { callee.push(fn_ptr) } else { callee.push("@"); callee.push(callee_sym) }
+    if asm_of(sig) is Option.Some(template) { push_asm_callee(mut callee, template, s.types.len(), !(sig.ret is CRet.Void)) }
+    else if fn_ptr.len() > 0 { callee.push(fn_ptr) } else { callee.push("@"); callee.push(callee_sym) }
     callee.push("(")
     push_join(mut callee, s.operands)
     callee.push(")")
@@ -985,6 +1002,7 @@ priv fn c_check_slot_drift(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: Emit
 pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, errno: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { BodyGap } {
     let slot_base: u64 = fe.call_slots.next
     let errno_scalar = c_errno_scalar(c.target, sig.ret, errno)?
+    if asm_of(sig) is Option.Some && !target_is_esp_idf(c.target) { fail BodyGap { reason: "@asm is built for esp32 only" } }
     if objc_class_of(sig) is Option.Some(cls) { c_objc_class_load(mut out, mut fe, c, m, mut memo, dst, cls)?; return }
     let is_addr = sig.kind is FfiKind.Address
     if !is_addr { invalidate_union_caps_args(mut out, fe, args) }

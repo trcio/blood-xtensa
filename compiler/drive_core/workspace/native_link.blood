@@ -189,11 +189,13 @@ priv fn pkg_link_add(mut disk: Disk, mut into: LinkSpec, from: LinkSpec, root: s
 /// Explicit `ffi.symbols` token required to admit `@indirect` extern ops (never matched by a
 /// trailing-`*` prefix glob, because `@indirect` calls arbitrary `u64` addresses).
 priv const INDIRECT_SYMBOL_TOKEN: str = "@indirect"
+/// The `symbols` entry that admits `@asm` ops, exactly as `"@indirect"` admits indirect calls.
+priv const ASM_SYMBOL_TOKEN: str = "@asm"
 
 /// Whether one `symbols` entry admits `name`: the exact name, or a trailing-`*` prefix glob
 /// (except `INDIRECT_SYMBOL_TOKEN`, which requires an exact `"@indirect"` grant).
 priv fn pkg_symbol_admitted(symbols: Vec<str>, name: str) -> bool {
-    let exact_only = name == INDIRECT_SYMBOL_TOKEN
+    let exact_only = name == INDIRECT_SYMBOL_TOKEN || name == ASM_SYMBOL_TOKEN
     for s in symbols {
         if !exact_only && s.ends_with("*") { let cut: u64 = s.len() - 1; if name.starts_with(s[0u64..cut]) { break true } }
         else if s == name { break true }
@@ -207,6 +209,7 @@ priv fn pkg_symbol_admitted(symbols: Vec<str>, name: str) -> bool {
 priv fn pkg_binding_symbol(name: str) -> str {
     let kind = blood.ffi_binding(name)
     if kind is blood.FfiBinding.Indirect { return INDIRECT_SYMBOL_TOKEN }
+    if kind is blood.FfiBinding.Asm { return ASM_SYMBOL_TOKEN }
     if kind is blood.FfiBinding.ObjcBlock { return "_Block_copy" }
     blood.ffi_static_name(blood.ffi_binding_name(name, kind))
 }

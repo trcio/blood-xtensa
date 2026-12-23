@@ -23,7 +23,7 @@ pub fn rt_cell_global_for(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> s
     let row = rt_singleton(s)
     let tl = rt_singleton_tls_word(mode, target, row.tls)
     let head = "${row.sym} = "
-    let bytes = if mode is RtMode.Shared && s is RtSingleton.Tls { std.rt.TLS_LEGACY_BYTES } else { row.bytes }
+    let bytes = if (mode is RtMode.Shared || target_is_esp_idf(target)) && s is RtSingleton.Tls { std.rt.TLS_LEGACY_BYTES } else { row.bytes }
     let tail = "global [${bytes} x i8]"
     if mode is RtMode.Shared || target_is_wasm(target) {
         "${head}external ${tl}${tail}, align ${row.align}\n"
@@ -77,6 +77,18 @@ pub fn rt_singletons_defined(mode: RtMode, link: str) -> str {
 /// `dso_local [thread_local] global` definition per singleton; Wasm emits plain
 /// `${link}thread_local global`; Unix and Mach-O keep the initial-exec word per mode.
 pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) -> str {
+    if target_is_esp_idf(target) {
+        // FreeRTOS carves every task's thread-locals out of its stack, the 1 KiB ones too, so the thread
+        // block is the 256-byte one, whose clear `TLS_FLAG_EXT_512` turns away what lives above it: hot
+        // reload, deterministic scheduling and cancellation masks.
+        let out: str = ""
+        for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
+            let row = rt_singleton(s)
+            let bytes = if s is RtSingleton.Tls { std.rt.TLS_LEGACY_BYTES } else { row.bytes }
+            out.push("${row.sym} = ${link}${rt_singleton_tls_word(mode, target, row.tls)}global [$bytes x i8] zeroinitializer, align ${row.align}\n")
+        }
+        return out
+    }
     if target_is_windows(target) {
         let out: str = ""
         for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {

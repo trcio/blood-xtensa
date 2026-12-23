@@ -1,0 +1,770 @@
+/// FreeRTOS ring buffers: every function `components/esp_ringbuf/ringbuf.c` exports, with its behaviour.
+///
+/// Three kinds share one control block. No-split and allow-split buffers hold items behind 8-byte
+/// headers, 4-byte aligned; a byte buffer holds a plain stream. C picks each kind's five operations with
+/// function pointers in the block; here the flags word picks them, and those five words stay unused
+/// because nothing outside this file reads them. `layout.c` holds C's compiler to the offsets below.
+namespace ringbuf;
+
+/// `Ringbuffer_t`, by byte offset.
+priv const SIZE: u32 = 0
+priv const MAX_ITEM: u32 = 4
+priv const FLAGS: u32 = 8
+priv const ACQUIRE: u32 = 32
+priv const WRITE: u32 = 36
+priv const READ: u32 = 40
+priv const FREE: u32 = 44
+priv const HEAD: u32 = 48
+priv const TAIL: u32 = 52
+priv const WAITING: u32 = 56
+priv const SENDERS: u32 = 60
+priv const RECEIVERS: u32 = SENDERS + LIST_BYTES
+priv const QUEUE_SET: u32 = RECEIVERS + LIST_BYTES
+priv const MUX: u32 = QUEUE_SET + 4
+priv const BYTES: u32 = MUX + 8
+
+/// `List_t`, which `CONFIG_FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES` grows by three guard words, the
+/// first of them in front of the task count.
+priv const LIST_COUNT: u32 = 4 * sdkconfig.FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES
+priv const LIST_BYTES: u32 = 20 + 12 * sdkconfig.FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES
+
+priv const ALLOW_SPLIT: u32 = 1
+priv const BYTE_BUFFER: u32 = 2
+priv const FULL: u32 = 4
+priv const STATIC: u32 = 8
+
+/// `ItemHeader_t`: the item's length, then its flags.
+priv const HEADER: u32 = 8
+priv const ITEM_LEN: u32 = 0
+priv const ITEM_FLAGS: u32 = 4
+priv const ITEM_FREE: u32 = 1
+priv const ITEM_DUMMY: u32 = 2
+priv const ITEM_SPLIT: u32 = 4
+priv const ITEM_WRITTEN: u32 = 8
+
+priv const TYPE_NOSPLIT: u32 = 0
+priv const TYPE_ALLOWSPLIT: u32 = 1
+priv const TYPE_BYTEBUF: u32 = 2
+priv const TYPE_MAX: u32 = 3
+
+/// `TimeOut_t`.
+@repr(C) @derive(Copy)
+pub struct TimeOut { overflows: i32, entered: u32 }
+
+/// The FreeRTOS calls this file makes, and `printf`.
+pub extern service Tasks {
+    fn list_init(list: u32) = "vListInitialise";
+    fn wake_one(list: u32) -> i32 = "xTaskRemoveFromEventList";
+    fn block_on(list: u32, ticks: u32) = "vTaskPlaceOnEventList";
+    fn time_start(mut at: TimeOut) = "vTaskInternalSetTimeOutState";
+    fn timed_out(mut at: TimeOut, mut ticks: u32) -> i32 = "xTaskCheckForTimeOut";
+    fn queue_send(queue: u32, mut item: u32, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn queue_send_isr(queue: u32, mut item: u32, woken: u32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn heap_malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn heap_free(p: u32) = "heap_caps_free";
+    fn print(format: std.ffi.CStr, ...size: i32, free: i32, read: i32, freed: i32, write: i32, acquire: i32) -> i32 = "printf";
+}
+
+/// `configASSERT(condition)`: IDF's `assert`, with the C file's name.
+@inline
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } {
+    if !ok { idf.Libc.assert_failed(c"ringbuf.blood", 0, func, expr) }
+}
+
+@inline @overflow(wrap)
+priv fn align4(n: u32) -> u32 { (n + 3) & ~3u32 }
+@inline
+priv fn aligned(p: u32) -> bool { p & 3 == 0 }
+
+@inline @overflow(wrap)
+priv fn get(rb: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(rb + field) }
+@inline @overflow(wrap)
+priv fn set(rb: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(rb + field, value) }
+@inline
+priv fn has(rb: u32, flag: u32) -> bool needs { std.Unsafe } { get(rb, FLAGS) & flag != 0 }
+@inline
+priv fn raise(rb: u32, flag: u32) needs { std.Unsafe } { set(rb, FLAGS, get(rb, FLAGS) | flag) }
+@inline
+priv fn lower(rb: u32, flag: u32) needs { std.Unsafe } { set(rb, FLAGS, get(rb, FLAGS) & ~flag) }
+/// Items (bytes, in a byte buffer) not yet read: C's signed `xItemsWaiting`.
+@inline @overflow(wrap)
+priv fn count(rb: u32, change: u32) needs { std.Unsafe } { set(rb, WAITING, get(rb, WAITING) + change) }
+@inline
+priv fn in_storage(rb: u32, p: u32) -> bool needs { std.Unsafe } { p >= get(rb, HEAD) && p < get(rb, TAIL) }
+@inline
+priv fn readable(rb: u32) -> bool needs { std.Unsafe } {
+    signed(get(rb, WAITING)) > 0 && (get(rb, READ) != get(rb, WRITE) || has(rb, FULL))
+}
+
+@inline @overflow(wrap)
+priv fn signed(v: u32) -> i32 { v.to_i32() }
+
+@overflow(wrap)
+priv fn initialize(size: u32, kind: u32, rb: u32, storage: u32) needs { std.Unsafe, Tasks } {
+    set(rb, SIZE, size)
+    set(rb, HEAD, storage)
+    set(rb, TAIL, storage + size)
+    set(rb, FREE, storage)
+    set(rb, READ, storage)
+    set(rb, WRITE, storage)
+    set(rb, ACQUIRE, storage)
+    set(rb, WAITING, 0)
+    // An item needs one header; split in two at the end of the storage, two. A no-split item must fit
+    // even when every pointer sits half way along.
+    if kind == TYPE_NOSPLIT {
+        set(rb, FLAGS, 0)
+        set(rb, MAX_ITEM, align4(size / 2) - HEADER)
+    } else if kind == TYPE_ALLOWSPLIT {
+        set(rb, FLAGS, ALLOW_SPLIT)
+        set(rb, MAX_ITEM, size - 2 * HEADER)
+    } else {
+        set(rb, FLAGS, BYTE_BUFFER)
+        set(rb, MAX_ITEM, size)
+    }
+    Tasks.list_init(rb + SENDERS)
+    Tasks.list_init(rb + RECEIVERS)
+    set(rb, QUEUE_SET, 0)
+    set(rb, MUX, idf.MUX_FREE)
+    set(rb, MUX + 4, 0)
+}
+
+/// Bytes between the acquire and free pointers, headers and all: C's `prvGetFreeSize`.
+@overflow(wrap)
+priv fn free_bytes(rb: u32) -> u32 needs { std.Unsafe, idf.Libc } {
+    let n: u32 = if has(rb, FULL) { 0 } else {
+        let (free, acquire) = (get(rb, FREE), get(rb, ACQUIRE))
+        if free > acquire { free - acquire } else { free - acquire + get(rb, SIZE) }
+    }
+    check(n <= get(rb, SIZE), c"prvGetFreeSize", c"xReturn <= pxRingbuffer->xSize")
+    n
+}
+
+/// Whether an item of `size` bytes fits now: C's `xCheckItemFits`.
+@overflow(wrap)
+priv fn fits(rb: u32, size: u32) -> bool needs { std.Unsafe, idf.Libc } {
+    let (acquire, free) = (get(rb, ACQUIRE), get(rb, FREE))
+    check(in_storage(rb, acquire), c"prvCheckItemFits", c"pucAcquire >= pucHead && pucAcquire < pucTail")
+    if acquire == free { return !has(rb, FULL) }
+    if has(rb, BYTE_BUFFER) {
+        return if free > acquire { size <= free - acquire } else { size <= get(rb, SIZE) - (acquire - free) }
+    }
+    check(aligned(acquire), c"prvCheckItemFits", c"rbCHECK_ALIGNED(pucAcquire)")
+    let total = align4(size) + HEADER
+    if free > acquire { return total <= free - acquire }
+    if total <= get(rb, TAIL) - acquire { return true }
+    if has(rb, ALLOW_SPLIT) { total + HEADER <= get(rb, SIZE) - (acquire - free) } else { total <= free - get(rb, HEAD) }
+}
+
+/// Moves the acquire pointer to `to`, or to the start when less than a header is left there, and marks
+/// the buffer full when it meets the free pointer.
+@inline @overflow(wrap)
+priv fn acquired_up_to(rb: u32, to: u32) needs { std.Unsafe } {
+    let at = if get(rb, TAIL) - to < HEADER { get(rb, HEAD) } else { to }
+    set(rb, ACQUIRE, at)
+    if at == get(rb, FREE) { raise(rb, FULL) }
+}
+
+/// Reserves `size` bytes in a no-split buffer and answers their address.
+@overflow(wrap)
+priv fn acquire_nosplit(rb: u32, size: u32) -> u32 needs { std.Unsafe, idf.Libc } {
+    let at = get(rb, ACQUIRE)
+    let left = get(rb, TAIL) - at
+    check(aligned(at) && in_storage(rb, at) && left >= HEADER, c"prvAcquireItemNoSplit", c"pucAcquire is aligned and has room for a header")
+    if left < align4(size) + HEADER {
+        // The rest of the storage is too short: mark it as dummy data and start again at the head.
+        idf.store(at + ITEM_FLAGS, ITEM_DUMMY)
+        idf.store(at + ITEM_LEN, 0)
+        at = get(rb, HEAD)
+    }
+    idf.store(at + ITEM_LEN, size)
+    idf.store(at + ITEM_FLAGS, 0)
+    acquired_up_to(rb, at + HEADER + align4(size))
+    at + HEADER
+}
+
+/// Marks the no-split item at `item` written, and moves the write pointer past every item that is.
+@overflow(wrap)
+priv fn written_nosplit(rb: u32, item: u32) needs { std.Unsafe, idf.Libc } {
+    check(aligned(item) && item >= get(rb, HEAD) && item <= get(rb, TAIL), c"prvSendItemDoneNoSplit", c"pucItem is an aligned address in the buffer")
+    let own = item - HEADER
+    let flags = idf.load(own + ITEM_FLAGS)
+    check(idf.load(own + ITEM_LEN) <= get(rb, MAX_ITEM), c"prvSendItemDoneNoSplit", c"pxCurHeader->xItemLen <= pxRingbuffer->xMaxItemSize")
+    check(flags & (ITEM_DUMMY | ITEM_WRITTEN) == 0, c"prvSendItemDoneNoSplit", c"the item is not dummy data and was not written before")
+    idf.store(own + ITEM_FLAGS, flags & ~ITEM_SPLIT | ITEM_WRITTEN)
+    count(rb, 1)
+    let at = get(rb, WRITE)
+    loop {
+        let f = idf.load(at + ITEM_FLAGS)
+        if f & (ITEM_WRITTEN | ITEM_DUMMY) == 0 { break }
+        if f & ITEM_DUMMY != 0 {
+            idf.store(at + ITEM_FLAGS, f | ITEM_WRITTEN)
+            at = get(rb, HEAD)
+        } else {
+            at += align4(idf.load(at + ITEM_LEN)) + HEADER
+            check(at <= get(rb, HEAD) + get(rb, SIZE), c"prvSendItemDoneNoSplit", c"pucWrite <= pucHead + xSize")
+        }
+        if get(rb, TAIL) - at < HEADER { at = get(rb, HEAD) }
+        if at == get(rb, ACQUIRE) { break }
+    }
+    set(rb, WRITE, at)
+}
+
+@overflow(wrap)
+priv fn put_allow_split(rb: u32, item: u32, size: u32) needs { std.Unsafe, idf.Libc } {
+    let at = get(rb, ACQUIRE)
+    let left = get(rb, TAIL) - at
+    check(aligned(at) && in_storage(rb, at) && left >= HEADER, c"prvCopyItemAllowSplit", c"pucAcquire is aligned and has room for a header")
+    let (from, rest, room) = (item, size, align4(size))
+    if left < room + HEADER {
+        // The first part fills what is left; with room for a header only, the whole item goes to the head.
+        let part = left - HEADER
+        idf.store(at + ITEM_LEN, part)
+        if part > 0 {
+            let _ = idf.Libc.copy(at + HEADER, from, part)
+            count(rb, 1)
+            from += part
+            rest -= part
+            room -= part
+            idf.store(at + ITEM_FLAGS, ITEM_SPLIT)
+        } else {
+            idf.store(at + ITEM_FLAGS, ITEM_DUMMY)
+        }
+        at = get(rb, HEAD)
+    }
+    idf.store(at + ITEM_LEN, rest)
+    idf.store(at + ITEM_FLAGS, 0)
+    let _ = idf.Libc.copy(at + HEADER, from, rest)
+    count(rb, 1)
+    acquired_up_to(rb, at + HEADER + room)
+    set(rb, WRITE, get(rb, ACQUIRE))
+}
+
+@overflow(wrap)
+priv fn put_bytes(rb: u32, item: u32, size: u32) needs { std.Unsafe, idf.Libc } {
+    let at = get(rb, ACQUIRE)
+    check(in_storage(rb, at), c"prvCopyItemByteBuf", c"pucAcquire >= pucHead && pucAcquire < pucTail")
+    let (from, rest) = (item, size)
+    let left = get(rb, TAIL) - at
+    if left < rest {
+        let _ = idf.Libc.copy(at, from, left)
+        from += left
+        rest -= left
+        at = get(rb, HEAD)
+    }
+    let _ = idf.Libc.copy(at, from, rest)
+    count(rb, size)
+    at += rest
+    if at == get(rb, TAIL) { at = get(rb, HEAD) }
+    set(rb, ACQUIRE, at)
+    if at == get(rb, FREE) { raise(rb, FULL) }
+    set(rb, WRITE, at)
+}
+
+/// Copies an item in, once [[fits]] says it fits: C's `vCopyItem`.
+priv fn put(rb: u32, item: u32, size: u32) needs { std.Unsafe, idf.Libc } {
+    let flags = get(rb, FLAGS)
+    if flags & BYTE_BUFFER != 0 { put_bytes(rb, item, size) }
+    else if flags & ALLOW_SPLIT != 0 { put_allow_split(rb, item, size) }
+    else {
+        let at = acquire_nosplit(rb, size)
+        let _ = idf.Libc.copy(at, item, size)
+        written_nosplit(rb, at)
+    }
+}
+
+/// Whether something can be read now: C's `prvCheckItemAvail`.
+priv fn available(rb: u32) -> bool needs { std.Unsafe } {
+    let flags = get(rb, FLAGS)
+    // A byte buffer hands out one piece at a time.
+    if flags & BYTE_BUFFER != 0 && get(rb, READ) != get(rb, FREE) { return false }
+    if !readable(rb) { return false }
+    flags & (BYTE_BUFFER | ALLOW_SPLIT) != 0 || idf.load(get(rb, READ) + ITEM_FLAGS) & ITEM_WRITTEN != 0
+}
+
+/// What one read hands out: its address, its length, and whether the rest of the item is at the head.
+@derive(Copy)
+priv struct Piece { at: u32, len: u32, split: bool }
+
+@overflow(wrap)
+priv fn take_item(rb: u32) -> Piece needs { std.Unsafe, idf.Libc } {
+    let header = get(rb, READ)
+    check(readable(rb) && aligned(header) && in_storage(rb, header), c"prvGetItemDefault", c"there is an item to read at an aligned address in the buffer")
+    let flags = idf.load(header + ITEM_FLAGS)
+    check(idf.load(header + ITEM_LEN) <= get(rb, MAX_ITEM) || flags & ITEM_DUMMY != 0, c"prvGetItemDefault", c"pxHeader->xItemLen <= pxRingbuffer->xMaxItemSize")
+    if flags & ITEM_DUMMY != 0 {
+        header = get(rb, HEAD)
+        flags = idf.load(header + ITEM_FLAGS)
+        check(idf.load(header + ITEM_LEN) <= get(rb, MAX_ITEM), c"prvGetItemDefault", c"pxHeader->xItemLen <= pxRingbuffer->xMaxItemSize")
+    }
+    let len = idf.load(header + ITEM_LEN)
+    let at = header + HEADER
+    // An empty item may end exactly at the tail.
+    check(at >= get(rb, HEAD) && (at < get(rb, TAIL) || len == 0 && at == get(rb, TAIL)), c"prvGetItemDefault", c"pcReturn is in the buffer")
+    count(rb, 0xFFFF_FFFFu32)
+    let next = at + align4(len)
+    set(rb, READ, if get(rb, TAIL) - next < HEADER { get(rb, HEAD) } else { next })
+    Piece { at, len, split: flags & ITEM_SPLIT != 0 }
+}
+
+/// Up to `most` contiguous bytes of a byte buffer, or all of them when `most` is 0.
+@overflow(wrap)
+priv fn take_bytes(rb: u32, most: u32) -> Piece needs { std.Unsafe, idf.Libc } {
+    let at = get(rb, READ)
+    check(readable(rb) && in_storage(rb, at) && at == get(rb, FREE), c"prvGetItemByteBuf", c"there are bytes to read and none are out")
+    let wraps = at > get(rb, WRITE) || has(rb, FULL)
+    let end = if wraps { get(rb, TAIL) } else { get(rb, WRITE) }
+    let whole = most == 0 || end - at <= most
+    let len = if whole { end - at } else { most }
+    count(rb, 0 - len)
+    set(rb, READ, if whole && wraps { get(rb, HEAD) } else { at + len })
+    Piece { at, len, split: false }
+}
+
+/// Takes back an item handed out earlier: C's `vReturnItem`.
+@overflow(wrap)
+priv fn give_back(rb: u32, item: u32) needs { std.Unsafe, idf.Libc } {
+    if has(rb, BYTE_BUFFER) {
+        check(in_storage(rb, item), c"prvReturnItemByteBuf", c"pucItem >= pucHead && pucItem < pucTail")
+        set(rb, FREE, get(rb, READ))
+        lower(rb, FULL)
+        return
+    }
+    check(aligned(item) && item >= get(rb, HEAD) && item <= get(rb, TAIL), c"prvReturnItemDefault", c"pucItem is an aligned address in the buffer")
+    let own = item - HEADER
+    let flags = idf.load(own + ITEM_FLAGS)
+    check(idf.load(own + ITEM_LEN) <= get(rb, MAX_ITEM), c"prvReturnItemDefault", c"pxCurHeader->xItemLen <= pxRingbuffer->xMaxItemSize")
+    check(flags & (ITEM_DUMMY | ITEM_FREE) == 0, c"prvReturnItemDefault", c"the item is not dummy data and was not returned before")
+    idf.store(own + ITEM_FLAGS, flags & ~ITEM_SPLIT | ITEM_FREE)
+    // Items may come back out of order: the free pointer moves over every item that has, up to the
+    // read pointer.
+    let at = get(rb, FREE)
+    loop {
+        let f = idf.load(at + ITEM_FLAGS)
+        if f & (ITEM_FREE | ITEM_DUMMY) == 0 || at == get(rb, READ) { break }
+        if f & ITEM_DUMMY != 0 {
+            idf.store(at + ITEM_FLAGS, f | ITEM_FREE)
+            at = get(rb, HEAD)
+        } else {
+            at += align4(idf.load(at + ITEM_LEN)) + HEADER
+            check(at <= get(rb, HEAD) + get(rb, SIZE), c"prvReturnItemDefault", c"pucFree <= pucHead + xSize")
+        }
+        if get(rb, TAIL) - at < HEADER { at = get(rb, HEAD) }
+    }
+    set(rb, FREE, at)
+    if has(rb, FULL) && (at != get(rb, ACQUIRE) || at == get(rb, READ)) { lower(rb, FULL) }
+}
+
+/// The largest item that could be sent now: C's `xGetCurMaxSize`.
+@overflow(wrap)
+priv fn max_now(rb: u32) -> u32 needs { std.Unsafe } {
+    if has(rb, FULL) { return 0 }
+    let (acquire, free, head, tail) = (get(rb, ACQUIRE), get(rb, FREE), get(rb, HEAD), get(rb, TAIL))
+    if has(rb, BYTE_BUFFER) { return if free > acquire { free - acquire } else { free - acquire + get(rb, SIZE) } }
+    let room: u32 = if acquire < free { free - acquire - HEADER }
+        else if !has(rb, ALLOW_SPLIT) { (if tail - acquire > free - head { tail - acquire } else { free - head }) - HEADER }
+        else if acquire == head && free == head { get(rb, SIZE) - HEADER }
+        else { free - head + (tail - acquire) - 2 * HEADER }
+    if signed(room) < 0 { 0 } else if room > get(rb, MAX_ITEM) { get(rb, MAX_ITEM) } else { room }
+}
+
+/// Wakes the longest-waiting, highest-priority task on `list`. Whether that task should run now.
+@inline @overflow(wrap)
+priv fn wake(list: u32) -> bool needs { std.Unsafe, Tasks } { idf.load(list + LIST_COUNT) != 0 && Tasks.wake_one(list) == idf.TRUE }
+
+/// After an item arrives, inside the critical section: whether the caller must tell the queue set once
+/// outside it. Without a queue set, a waiting receiver wakes instead.
+@overflow(wrap)
+priv fn arrived(rb: u32) -> bool needs { std.Unsafe, Tasks, idf.Rtos, idf.Cpu } {
+    if get(rb, QUEUE_SET) != 0 { return true }
+    if wake(rb + RECEIVERS) { idf.yield_within_api() }
+    false
+}
+
+@inline
+priv fn tell_queue_set(rb: u32) needs { std.Unsafe, Tasks } {
+    let handle: u32 = rb
+    let _ = Tasks.queue_send(get(rb, QUEUE_SET), mut handle, 0, 0)
+}
+
+/// Sends `item`, or with `slot` reserves room for one and stores its address there. Blocks up to
+/// `ticks` for space.
+@overflow(wrap)
+priv fn send_or_acquire(rb: u32, item: u32, slot: u32, size: u32, ticks: u32) -> i32 needs { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+    let (left, timing, sent, notify, done) = (ticks, false, false, false, false)
+    let since = TimeOut { overflows: 0, entered: 0 }
+    while !done {
+        idf.enter(rb + MUX)
+        if fits(rb, size) {
+            if slot != 0 { idf.store(slot, acquire_nosplit(rb, size)) } else {
+                put(rb, item, size)
+                notify = arrived(rb)
+            }
+            sent = true
+            done = true
+        } else if left == 0 {
+            done = true
+        } else {
+            if !timing { Tasks.time_start(mut since); timing = true }
+            if Tasks.timed_out(mut since, mut left) == idf.FALSE {
+                Tasks.block_on(rb + SENDERS, left)
+                idf.yield_within_api()
+            } else { done = true }
+        }
+        idf.exit(rb + MUX)
+    }
+    if notify { tell_queue_set(rb) }
+    if sent { idf.TRUE } else { idf.FALSE }
+}
+
+/// What a receive took: the first piece and, for an item split in two, the second. No item: `None`.
+@derive(Copy)
+priv struct Taken { first: Piece, second: Piece }
+
+priv const NO_PIECE: Piece = Piece { at: 0, len: 0, split: false }
+
+/// Reads one item, or up to `most` bytes. The caller holds the critical section.
+priv fn take(rb: u32, most: u32) -> Option<Taken> needs { std.Unsafe, idf.Libc } {
+    if !available(rb) { return Option.None }
+    let first = if has(rb, BYTE_BUFFER) { take_bytes(rb, most) } else { take_item(rb) }
+    if !first.split || !has(rb, ALLOW_SPLIT) { return Option.Some(Taken { first, second: NO_PIECE }) }
+    let second = take_item(rb)
+    check(second.at < first.at && !second.split, c"prvReceiveGeneric", c"the second part is at the head and is the last")
+    Option.Some(Taken { first, second })
+}
+
+@overflow(wrap)
+priv fn receive(rb: u32, most: u32, ticks: u32) -> Option<Taken> needs { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+    let (left, timing, done) = (ticks, false, false)
+    let since = TimeOut { overflows: 0, entered: 0 }
+    let taken: Option<Taken> = Option.None
+    while !done {
+        idf.enter(rb + MUX)
+        taken = take(rb, most)
+        if taken is Option.Some || left == 0 {
+            done = true
+        } else {
+            if !timing { Tasks.time_start(mut since); timing = true }
+            if Tasks.timed_out(mut since, mut left) == idf.FALSE {
+                Tasks.block_on(rb + RECEIVERS, left)
+                idf.yield_within_api()
+            } else { done = true }
+        }
+        idf.exit(rb + MUX)
+    }
+    taken
+}
+
+@overflow(wrap)
+priv fn receive_isr(rb: u32, most: u32) -> Option<Taken> needs { std.Unsafe, idf.Rtos, idf.Libc } {
+    idf.enter(rb + MUX)
+    let taken = take(rb, most)
+    idf.exit(rb + MUX)
+    taken
+}
+
+/// Answers a one-part receive: the item's address with its length at `size`, or null.
+@inline
+priv fn answer(taken: Option<Taken>, size: u32) -> u32 needs { std.Unsafe } {
+    let Option.Some(t) = taken else { return 0 }
+    idf.store(size, t.first.len)
+    t.first.at
+}
+
+/// Answers a receive of an item that may be in two parts.
+@inline
+priv fn answer_split(taken: Option<Taken>, head: u32, tail: u32, head_size: u32, tail_size: u32) -> i32 needs { std.Unsafe } {
+    let Option.Some(t) = taken else { return idf.FALSE }
+    idf.store(head, t.first.at)
+    idf.store(head_size, t.first.len)
+    idf.store(tail, t.second.at)
+    if t.second.at != 0 { idf.store(tail_size, t.second.len) }
+    idf.TRUE
+}
+
+@export("xRingbufferCreate")
+@overflow(wrap)
+pub fn create(size: u32, kind: u32) -> u32 {
+    provide { std.Unsafe, Tasks, idf.Libc } {
+        check(size > 0 && kind < TYPE_MAX, c"xRingbufferCreate", c"xBufferSize > 0 && xBufferType < RINGBUF_TYPE_MAX")
+        let bytes = if kind == TYPE_BYTEBUF { size } else { align4(size) }
+        let rb = idf.Libc.calloc(1, BYTES, idf.CAP_DEFAULT)
+        let storage = idf.Libc.malloc(bytes)
+        if rb == 0 || storage == 0 {
+            idf.Libc.free(rb)
+            idf.Libc.free(storage)
+            return 0
+        }
+        initialize(bytes, kind, rb, storage)
+        rb
+    }
+}
+
+@export("xRingbufferCreateNoSplit")
+@overflow(wrap)
+pub fn create_nosplit(item: u32, items: u32) -> u32 { create((align4(item) + HEADER) * items, TYPE_NOSPLIT) }
+
+@export("xRingbufferCreateStatic")
+pub fn create_static(size: u32, kind: u32, storage: u32, rb: u32) -> u32 {
+    provide { std.Unsafe, Tasks, idf.Libc } {
+        check(size > 0 && kind < TYPE_MAX && storage != 0 && rb != 0, c"xRingbufferCreateStatic", c"the size, type, storage and control block are valid")
+        check(kind == TYPE_BYTEBUF || aligned(size), c"xRingbufferCreateStatic", c"rbCHECK_ALIGNED(xBufferSize)")
+        initialize(size, kind, rb, storage)
+        raise(rb, STATIC)
+        rb
+    }
+}
+
+@export("xRingbufferSendAcquire")
+pub fn send_acquire(rb: u32, slot: u32, size: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && slot != 0, c"xRingbufferSendAcquire", c"pxRingbuffer && ppvItem != NULL")
+        check(!has(rb, BYTE_BUFFER | ALLOW_SPLIT), c"xRingbufferSendAcquire", c"the ring buffer is no-split")
+        idf.store(slot, 0)
+        if size > get(rb, MAX_ITEM) { return idf.FALSE }
+        send_or_acquire(rb, 0, slot, size, ticks)
+    }
+}
+
+@export("xRingbufferSendComplete")
+@overflow(wrap)
+pub fn send_complete(rb: u32, item: u32) -> i32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && item != 0, c"xRingbufferSendComplete", c"pxRingbuffer && pvItem != NULL")
+        check(!has(rb, BYTE_BUFFER | ALLOW_SPLIT), c"xRingbufferSendComplete", c"the ring buffer is no-split")
+        idf.enter(rb + MUX)
+        written_nosplit(rb, item)
+        let notify = arrived(rb)
+        idf.exit(rb + MUX)
+        if notify { tell_queue_set(rb) }
+        idf.TRUE
+    }
+}
+
+@export("xRingbufferSend")
+pub fn send(rb: u32, item: u32, size: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && (item != 0 || size == 0), c"xRingbufferSend", c"pxRingbuffer && (pvItem != NULL || xItemSize == 0)")
+        if size > get(rb, MAX_ITEM) { return idf.FALSE }
+        if has(rb, BYTE_BUFFER) && size == 0 { return idf.TRUE }
+        send_or_acquire(rb, item, 0, size, ticks)
+    }
+}
+
+@export("xRingbufferSendFromISR")
+@overflow(wrap)
+pub fn send_isr(rb: u32, item: u32, size: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc } {
+        check(rb != 0 && (item != 0 || size == 0), c"xRingbufferSendFromISR", c"pxRingbuffer && (pvItem != NULL || xItemSize == 0)")
+        if size > get(rb, MAX_ITEM) { return idf.FALSE }
+        if has(rb, BYTE_BUFFER) && size == 0 { return idf.TRUE }
+        let (sent, notify) = (false, false)
+        idf.enter(rb + MUX)
+        if fits(rb, size) {
+            put(rb, item, size)
+            if get(rb, QUEUE_SET) != 0 { notify = true }
+            else if wake(rb + RECEIVERS) && woken != 0 { idf.store_i32(woken, idf.TRUE) }
+            sent = true
+        }
+        idf.exit(rb + MUX)
+        if notify {
+            let handle: u32 = rb
+            let _ = Tasks.queue_send_isr(get(rb, QUEUE_SET), mut handle, woken, 0)
+        }
+        if sent { idf.TRUE } else { idf.FALSE }
+    }
+}
+
+@export("xRingbufferReceive")
+pub fn receive_any(rb: u32, size: u32, ticks: u32) -> u32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && size != 0 && !has(rb, ALLOW_SPLIT), c"xRingbufferReceive", c"pxRingbuffer && pxItemSize, and the ring buffer is not allow-split")
+        answer(receive(rb, 0, ticks), size)
+    }
+}
+
+@export("xRingbufferReceiveFromISR")
+pub fn receive_any_isr(rb: u32, size: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0 && size != 0 && !has(rb, ALLOW_SPLIT), c"xRingbufferReceiveFromISR", c"pxRingbuffer && pxItemSize, and the ring buffer is not allow-split")
+        answer(receive_isr(rb, 0), size)
+    }
+}
+
+@export("xRingbufferReceiveSplit")
+pub fn receive_split(rb: u32, head: u32, tail: u32, head_size: u32, tail_size: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && head != 0 && tail != 0 && head_size != 0 && tail_size != 0, c"xRingbufferReceiveSplit", c"no argument is NULL")
+        check(has(rb, ALLOW_SPLIT), c"xRingbufferReceiveSplit", c"the ring buffer is allow-split")
+        answer_split(receive(rb, 0, ticks), head, tail, head_size, tail_size)
+    }
+}
+
+@export("xRingbufferReceiveSplitFromISR")
+pub fn receive_split_isr(rb: u32, head: u32, tail: u32, head_size: u32, tail_size: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0 && head != 0 && tail != 0 && head_size != 0 && tail_size != 0, c"xRingbufferReceiveSplitFromISR", c"no argument is NULL")
+        check(has(rb, ALLOW_SPLIT), c"xRingbufferReceiveSplitFromISR", c"the ring buffer is allow-split")
+        answer_split(receive_isr(rb, 0), head, tail, head_size, tail_size)
+    }
+}
+
+@export("xRingbufferReceiveUpTo")
+pub fn receive_up_to(rb: u32, size: u32, ticks: u32, most: u32) -> u32 {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && size != 0 && has(rb, BYTE_BUFFER), c"xRingbufferReceiveUpTo", c"pxRingbuffer && pxItemSize, and the ring buffer is a byte buffer")
+        if most == 0 { return 0 }
+        answer(receive(rb, most, ticks), size)
+    }
+}
+
+@export("xRingbufferReceiveUpToFromISR")
+pub fn receive_up_to_isr(rb: u32, size: u32, most: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0 && size != 0 && has(rb, BYTE_BUFFER), c"xRingbufferReceiveUpToFromISR", c"pxRingbuffer && pxItemSize, and the ring buffer is a byte buffer")
+        if most == 0 { return 0 }
+        answer(receive_isr(rb, most), size)
+    }
+}
+
+@export("vRingbufferReturnItem")
+@overflow(wrap)
+pub fn return_item(rb: u32, item: u32) {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc, idf.Cpu } {
+        check(rb != 0 && item != 0, c"vRingbufferReturnItem", c"pxRingbuffer && pvItem != NULL")
+        idf.enter(rb + MUX)
+        give_back(rb, item)
+        if wake(rb + SENDERS) { idf.yield_within_api() }
+        idf.exit(rb + MUX)
+    }
+}
+
+@export("vRingbufferReturnItemFromISR")
+@overflow(wrap)
+pub fn return_item_isr(rb: u32, item: u32, woken: u32) {
+    provide { std.Unsafe, Tasks, idf.Rtos, idf.Libc } {
+        check(rb != 0 && item != 0, c"vRingbufferReturnItemFromISR", c"pxRingbuffer && pvItem != NULL")
+        idf.enter(rb + MUX)
+        give_back(rb, item)
+        if wake(rb + SENDERS) && woken != 0 { idf.store_i32(woken, idf.TRUE) }
+        idf.exit(rb + MUX)
+    }
+}
+
+@export("vRingbufferDelete")
+pub fn delete(rb: u32) {
+    provide { std.Unsafe, idf.Libc } {
+        check(rb != 0, c"vRingbufferDelete", c"pxRingbuffer")
+        if !has(rb, STATIC) {
+            idf.Libc.free(get(rb, HEAD))
+            idf.Libc.free(rb)
+        }
+    }
+}
+
+@export("xRingbufferGetMaxItemSize")
+pub fn max_item_size(rb: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc } {
+        check(rb != 0, c"xRingbufferGetMaxItemSize", c"pxRingbuffer")
+        get(rb, MAX_ITEM)
+    }
+}
+
+@export("xRingbufferGetCurFreeSize")
+@overflow(wrap)
+pub fn current_free_size(rb: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0, c"xRingbufferGetCurFreeSize", c"pxRingbuffer")
+        idf.enter(rb + MUX)
+        let n = max_now(rb)
+        idf.exit(rb + MUX)
+        n
+    }
+}
+
+/// Puts `to` in place of queue set `from`, unless another set holds the buffer or data waits in it.
+@overflow(wrap)
+priv fn change_queue_set(rb: u32, from: u32, to: u32) -> i32 needs { std.Unsafe, idf.Rtos } {
+    idf.enter(rb + MUX)
+    let ok = get(rb, QUEUE_SET) == from && !available(rb)
+    if ok { set(rb, QUEUE_SET, to) }
+    idf.exit(rb + MUX)
+    if ok { idf.TRUE } else { idf.FALSE }
+}
+
+@export("xRingbufferAddToQueueSetRead")
+pub fn add_to_queue_set(rb: u32, queue_set: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0 && queue_set != 0, c"xRingbufferAddToQueueSetRead", c"pxRingbuffer && xQueueSet")
+        change_queue_set(rb, 0, queue_set)
+    }
+}
+
+@export("xRingbufferRemoveFromQueueSetRead")
+pub fn remove_from_queue_set(rb: u32, queue_set: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0 && queue_set != 0, c"xRingbufferRemoveFromQueueSetRead", c"pxRingbuffer && xQueueSet")
+        change_queue_set(rb, queue_set, 0)
+    }
+}
+
+@export("vRingbufferGetInfo")
+@overflow(wrap)
+pub fn info(rb: u32, free: u32, read: u32, write: u32, acquire: u32, waiting: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc } {
+        check(rb != 0, c"vRingbufferGetInfo", c"pxRingbuffer")
+        idf.enter(rb + MUX)
+        let head = get(rb, HEAD)
+        if free != 0 { idf.store(free, get(rb, FREE) - head) }
+        if read != 0 { idf.store(read, get(rb, READ) - head) }
+        if write != 0 { idf.store(write, get(rb, WRITE) - head) }
+        if acquire != 0 { idf.store(acquire, get(rb, ACQUIRE) - head) }
+        if waiting != 0 { idf.store(waiting, get(rb, WAITING)) }
+        idf.exit(rb + MUX)
+    }
+}
+
+@export("xRingbufferPrintInfo")
+@overflow(wrap)
+pub fn print_info(rb: u32) {
+    provide { std.Unsafe, Tasks, idf.Libc } {
+        check(rb != 0, c"xRingbufferPrintInfo", c"pxRingbuffer")
+        let head = get(rb, HEAD)
+        let _ = Tasks.print(c"Rb size:%ld\tfree: %ld\trptr: %ld\tfreeptr: %ld\twptr: %ld, aptr: %ld\n", signed(get(rb, SIZE)), signed(free_bytes(rb)), signed(get(rb, READ) - head), signed(get(rb, FREE) - head), signed(get(rb, WRITE) - head), signed(get(rb, ACQUIRE) - head))
+    }
+}
+
+@export("xRingbufferGetStaticBuffer")
+pub fn static_buffer(rb: u32, storage: u32, control: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        check(rb != 0 && storage != 0 && control != 0, c"xRingbufferGetStaticBuffer", c"no argument is NULL")
+        if !has(rb, STATIC) { return idf.FALSE }
+        idf.store(storage, get(rb, HEAD))
+        idf.store(control, rb)
+        idf.TRUE
+    }
+}
+
+@export("xRingbufferCreateWithCaps")
+pub fn create_with_caps(size: u32, kind: u32, caps: u32) -> u32 {
+    provide { Tasks } {
+        let bytes = if kind == TYPE_BYTEBUF { size } else { align4(size) }
+        let rb = Tasks.heap_malloc(BYTES, caps)
+        let storage = Tasks.heap_malloc(bytes, caps)
+        if rb != 0 && storage != 0 { return create_static(bytes, kind, storage, rb) }
+        Tasks.heap_free(rb)
+        Tasks.heap_free(storage)
+        0
+    }
+}
+
+@export("vRingbufferDeleteWithCaps")
+pub fn delete_with_caps(rb: u32) {
+    provide { std.Unsafe, Tasks, idf.Libc } {
+        check(rb != 0 && has(rb, STATIC), c"vRingbufferDeleteWithCaps", c"xResult == pdTRUE")
+        let storage = get(rb, HEAD)
+        Tasks.heap_free(rb)
+        Tasks.heap_free(storage)
+    }
+}
+
+pub fn root() {}

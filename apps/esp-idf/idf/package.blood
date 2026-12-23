@@ -1,0 +1,3 @@
+/// The module every port shares. The build copies its source in beside the port, so this package is
+/// only for checking it alone.
+Package { name: "idf", entry: "idf.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,86 @@
+/// What the Unity cases in `main/test_runtime.c` call: the heap, traps, thread-locals, atomics,
+/// parking and the clocks, each from ordinary FreeRTOS tasks IDF made.
+namespace runtime;
+
+extern service C {
+    fn step(x: u32) = "rt_test_step";
+    /// Runs `body` once on each of four new FreeRTOS tasks, two to a core, and returns when all are done.
+    fn on_tasks(body: (std.ffi.Ctx, u32) -> (), ctx: std.ffi.Ctx) = "rt_test_on_tasks";
+}
+
+/// Builds strings and vectors that grow through several sizes, and answers a checksum of them.
+@export("rt_heap_churn")
+pub fn heap_churn(rounds: u32) -> u32 {
+    let sum: u32 = 7
+    for r in 0..rounds {
+        let words: Vec<str> = []
+        for i in 0..40u32 { words.push("item ${i * r} of round $r, long enough to leave the inline buffer") }
+        let sizes = Map<str, u64>.new()
+        for w in words { sizes.insert(w.clone(), w.len()) ; () }
+        for w in words { sum = sum.wrapping_mul(31).wrapping_add((sizes.get(w) ?? 0u64).to_u32()) }
+    }
+    sum
+}
+
+/// Bytes live in one vector of `n`, for the caller to find in IDF's heap while it exists.
+@export("rt_heap_hold")
+pub fn heap_hold(n: u32) -> u32 {
+    provide { C } {
+        let held: Vec<u8> = Vec.with_capacity(n.to_u64())
+        for i in 0..n { held.push((i & 255).to_u8()) }
+        C.step(n)
+        let sum: u32 = 0
+        for b in held { sum += b.to_u32() }
+        sum
+    }
+}
+
+@export("rt_trap_index")
+pub fn trap_index(i: u32) -> u32 { let xs: Vec<u32> = [1, 2, 3]; xs[i.to_u64()] }
+@export("rt_trap_overflow")
+pub fn trap_overflow(a: u32) -> u32 { a + 1 }
+@export("rt_trap_divide")
+pub fn trap_divide(a: u32, b: u32) -> u32 { a / b }
+
+/// Four tasks add to a 32-bit and a 64-bit atomic at once. The 64-bit one's halves both count, so a torn
+/// add shows. Answers whether both came out exact.
+@export("rt_atomics")
+pub fn atomics(times: u32) -> bool {
+    provide { C } {
+        let narrow = Atomic.new<u32>(0)
+        let wide = Atomic.new<u64>(0)
+        C.on_tasks({ _ctx, _task =>
+            for _ in 0..times {
+                let _ = narrow.fetch_add(1, std.sync.Ordering.AcqRel)
+                let _ = wide.fetch_add(0x1_0000_0001u64, std.sync.Ordering.AcqRel)
+            }
+        }, std.ffi.Ctx.null())
+        narrow.load(std.sync.Ordering.Acquire) == 4 * times && wide.load(std.sync.Ordering.Acquire) == 0x1_0000_0001u64 * (4 * times).to_u64()
+    }
+}
+
+priv fn add_one(total: Mutex<u32>, i: u32) needs { C } {
+    total.with({ n => n += 1; if i % 64 == 0 { C.step(i) } })
+}
+
+/// Four tasks add to a plain number behind one `Mutex`, and now and then sleep while they hold it, so the
+/// others park. The mutex knows its holder by a thread-local address: were two tasks' the same, taking a
+/// held lock would trap as a re-entry. Answers the total.
+@export("rt_mutex")
+pub fn mutex(times: u32) -> u32 {
+    provide { C } {
+        let total = Mutex.new<u32>(0)
+        C.on_tasks({ _ctx, _task =>
+            for i in 0..times { add_one(total, i) }
+        }, std.ffi.Ctx.null())
+        total.into_inner()
+    }
+}
+
+/// `std.sys.Clock`'s monotonic and wall clocks, in nanoseconds.
+@export("rt_clock_now")
+pub fn clock_now() -> u64 { provide { std.sys.Clock.Live } { std.sys.Clock.now() } }
+@export("rt_clock_wall")
+pub fn clock_wall() -> i64 { provide { std.sys.Clock.Live } { std.sys.Clock.wall().ns } }
+
+pub fn root() {}

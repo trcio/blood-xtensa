@@ -1,0 +1,128 @@
+# Links Blood files in place of ESP-IDF's C files, without editing IDF.
+#
+# CMake includes this at the end of the app's project() call:
+#
+#   idf.py -DCMAKE_PROJECT_INCLUDE=<this file> "-DBLOOD_PORTS=ringbuf;gpio" build
+#
+# Each port is a directory, by its name under apps/esp-idf/ports or by its path, with its package and a port.cmake that calls
+# blood_replace(). The Blood files become one object inside the component's own archive, under the
+# name the C object had, so the component's linker.lf places it as it placed the C.
+#
+# BLOOD_COMPILER, BLOOD_ESP_CLANG (a directory holding bin/clang, bin/ld.lld) and BLOOD_STD (a sealed
+# std store) come from the cache or the environment.
+include_guard(GLOBAL)
+set(BLOOD_ESP_IDF_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
+foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
+    if(NOT ${var})
+        set(${var} $ENV{${var}})
+    endif()
+endforeach()
+
+# blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
+#               [CONFIG <sdkconfig option>...])
+#
+# Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
+# package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
+# uses. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
+# switch, its value for a number.
+function(blood_replace)
+    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG" ${ARGN})
+    idf_component_get_property(lib ${arg_COMPONENT} COMPONENT_LIB)
+    if(NOT TARGET ${lib})
+        message(STATUS "Blood: ${arg_COMPONENT} is not in this app, so ${arg_OBJECT} stays out")
+        return()
+    endif()
+    get_target_property(sources ${lib} SOURCES)
+    foreach(source ${arg_SOURCES})
+        set(kept)
+        set(found FALSE)
+        foreach(item ${sources})
+            get_filename_component(name ${item} NAME)
+            if(name STREQUAL source)
+                set(found TRUE)
+            else()
+                list(APPEND kept ${item})
+            endif()
+        endforeach()
+        if(NOT found)
+            message(FATAL_ERROR "Blood: ${arg_COMPONENT} does not build ${source}")
+        endif()
+        set(sources ${kept})
+    endforeach()
+
+    set(stage ${CMAKE_BINARY_DIR}/blood/${arg_OBJECT})
+    file(REMOVE_RECURSE ${stage}/package)
+    file(MAKE_DIRECTORY ${stage}/package)
+    file(GLOB files ${arg_PACKAGE}/*.blood ${BLOOD_ESP_IDF_DIR}/idf/idf.blood)
+    file(COPY ${files} DESTINATION ${stage}/package)
+    # The copy is made here, so an edited source, or a new one, configures again.
+    set_property(DIRECTORY ${CMAKE_SOURCE_DIR} APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files} ${arg_PACKAGE})
+    set(text "/// This build's sdkconfig, as far as the port asks for it.\nnamespace sdkconfig;\n\n")
+    foreach(option ${arg_CONFIG})
+        set(value ${CONFIG_${option}})
+        if(value STREQUAL "y")
+            set(value 1)
+        elseif(NOT value)
+            set(value 0)
+        endif()
+        string(APPEND text "pub const ${option}: u32 = ${value}\n")
+    endforeach()
+    file(WRITE ${stage}/package/sdkconfig.blood "${text}")
+
+    # Every @export is a root: what none of them reaches, strings included, stays out of the object.
+    set(roots)
+    foreach(file ${files})
+        file(STRINGS ${file} lines REGEX "^@export\\(\"")
+        foreach(line ${lines})
+            string(REGEX REPLACE "^@export\\(\"([^\"]+)\".*" "\\1" name "${line}")
+            list(APPEND roots -u ${name})
+        endforeach()
+    endforeach()
+    # IDF's own optimization choice. Its debug level is -Og, which Blood has no counterpart for.
+    if(CONFIG_COMPILER_OPTIMIZATION_PERF)
+        set(opt 2)
+    elseif(CONFIG_COMPILER_OPTIMIZATION_NONE)
+        set(opt 0)
+    else()
+        set(opt s)
+    endif()
+
+    set(object ${stage}/${arg_OBJECT}.blood.o)
+    # One relocatable object: the port, and the parts of Blood's library and runtime it uses, with every
+    # name but its exports made local. lld, because GNU ld refuses LLVM's untyped references to
+    # thread-local symbols.
+    add_custom_command(OUTPUT ${object}
+        COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
+            ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
+        COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections ${roots} --whole-archive ${stage}/port.a -o ${object}
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden ${object}
+        DEPENDS ${files} ${BLOOD_COMPILER}
+        WORKING_DIRECTORY ${stage}/package
+        COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"
+        VERBATIM)
+    set_source_files_properties(${object} TARGET_DIRECTORY ${lib} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    # A target of this directory's own: a custom command's output is only known where it was added.
+    add_custom_target(blood_${arg_OBJECT} DEPENDS ${object})
+    add_dependencies(${lib} blood_${arg_OBJECT})
+    list(APPEND sources ${object})
+    if(EXISTS ${arg_PACKAGE}/layout.c)
+        list(APPEND sources ${arg_PACKAGE}/layout.c)
+    endif()
+    set_target_properties(${lib} PROPERTIES SOURCES "${sources}")
+    # linker.lf beside the package places its own helpers, as a component's LDFRAGMENTS would.
+    if(EXISTS ${arg_PACKAGE}/linker.lf)
+        idf_build_set_property(__LDGEN_FRAGMENT_FILES ${arg_PACKAGE}/linker.lf APPEND)
+    endif()
+    message(STATUS "Blood: ${arg_COMPONENT} builds ${arg_OBJECT}.blood.o in place of ${arg_SOURCES}")
+endfunction()
+
+function(blood_ports)
+    foreach(port ${BLOOD_PORTS})
+        cmake_path(ABSOLUTE_PATH port BASE_DIRECTORY ${BLOOD_ESP_IDF_DIR}/ports)
+        include(${port}/port.cmake)
+    endforeach()
+endfunction()
+
+# IDF's project() adds the components after this file runs, so the swap waits for the end of the
+# app's CMakeLists.txt.
+cmake_language(DEFER DIRECTORY ${CMAKE_SOURCE_DIR} CALL blood_ports)

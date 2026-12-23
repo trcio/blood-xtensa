@@ -178,7 +178,7 @@ pub fn collect_ccall_decls(m: BirModule, mut memo: EmitMemo, target: LlvmTarget,
     }
     if needs_b32_trap { set.push(c_decl("llvm.trap", DECL_TRAP)) }
     if sig_has_objc_block(sig) { set.append_move(objc_block_decls(target)) }
-    if sig.symbol == "blood_arg" || sig.kind is FfiKind.Indirect || sig.kind is FfiKind.Block { return }
+    if asm_of(sig) is Option.Some || sig.symbol == "blood_arg" || sig.kind is FfiKind.Indirect || sig.kind is FfiKind.Block { return }
     if sig.kind is FfiKind.Address {
         let addr_sym: str = target_c_symbol_alias(target, sig.symbol) ?? sig.symbol.clone()
         if target_lacks_c_symbol(target, addr_sym) {
@@ -342,8 +342,8 @@ priv fn c_b32(move ptrs: Vec<u64>, move trunc: Vec<u64>, move size: Vec<u64>, mo
 pub fn c_b32_narrow(symbol: str, n: u64) -> Option<CB32Narrow> {
     if symbol == "free" && n == 1 { return c_b32([0], [], [], [], .None) }
     if symbol == "malloc" && n == 1 { return c_b32([], [], [], [0], .Some(CB32Word.Ptr)) }
-    if symbol == "calloc" && n == 2 { return c_b32([], [], [], [0, 1], .Some(CB32Word.Ptr)) }
-    if symbol == "realloc" && n == 2 { return c_b32([0], [], [], [1], .Some(CB32Word.Ptr)) }
+    if (symbol == "calloc" || symbol == "__blood_esp_calloc") && n == 2 { return c_b32([], [], [], [0, 1], .Some(CB32Word.Ptr)) }
+    if (symbol == "realloc" || symbol == "__blood_esp_realloc") && n == 2 { return c_b32([0], [], [], [1], .Some(CB32Word.Ptr)) }
     if symbol == "posix_memalign" && n == 3 { return c_b32([0], [], [], [1, 2], .None) }
     // `read`/`write` are `(int, void *, size_t) -> ssize_t`: the buffer stays a pointer, the count
     // traps past `i32::MAX` before narrowing to `i32`, and a signed answer widens back with `sext`.

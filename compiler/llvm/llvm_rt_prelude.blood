@@ -213,6 +213,8 @@ pub const RT_SITE_CHARGE_ONLY: u64 = 1
 /// Options for `push_rt_trap`.
 @derive(Copy)
 pub struct RtTrapOptions {
+    /// Whose object format decides how a site record names its function ([[site_word]]).
+    target: LlvmTarget
     /// Skip the `bounds_check` arm body: the program was proved bounds-safe.
     unchecked: bool
     /// Call `@__blood_trap_<name>_impl` handlers forwarding bit 7 (`std.rt.TRAP_FLAG_FATAL`) as
@@ -248,7 +250,7 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
     }
     let fatal_ir: str = if opts.library { "  %is_fatal = icmp slt i8 %kind, 0\n" } else { "" }
     push_cstr_global(mut out, "@.rt_site_name", "<std.rt>")
-    out.push("@.rt_site = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.rt_site_name to i64), i64 ptrtoint (ptr @.rt_site to i64)) to i32), i32 0 }, align 4\n")
+    out.push("@.rt_site = private unnamed_addr constant { i32, i32 } { ${site_word("@.rt_site_name", "@.rt_site", opts.target)}, i32 0 }, align 4\n")
     let site_ir: str = if opts.ignore_site { "  %p = getelementptr inbounds i8, ptr @.rt_site, i64 0\n" } else {
         "  %is_null = icmp ule i64 %site, $RT_SITE_CHARGE_ONLY\n  %given = inttoptr i64 %site to ptr\n  %p = select i1 %is_null, ptr @.rt_site, ptr %given\n"
     }
