@@ -1,0 +1,8 @@
+/// Stand-ins for the constants the build writes from a real sdkconfig, for checking this module alone.
+namespace sdkconfig;
+
+pub const COMPILER_OPTIMIZATION_CHECKS_SILENT: u32 = 0
+pub const LOG_MAXIMUM_LEVEL: u32 = 3
+pub const LOG_COLORS: u32 = 0
+pub const ESP_SYSTEM_SINGLE_CORE_MODE: u32 = 0
+pub const ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP: u32 = 0

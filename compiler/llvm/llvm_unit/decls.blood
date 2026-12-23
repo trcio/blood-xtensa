@@ -267,10 +267,19 @@ pub fn c_static_row(symbol: str) -> Option<EmitRow> {
     let name = symbol[0..at]
     let spec: str = symbol[at + blood.C_STATIC_MARK.len..symbol.len()].clone()
     let body: str = if spec.starts_with("z") { "[${spec[1..spec.len()]} x i32] zeroinitializer" } else {
-        let items: Vec<str> = [ "i32 ${std.num.parse_u64_radix(w, 16u8) ?? 0u64}" for w in spec.split("_") ]
+        let items: Vec<str> = [ if w.starts_with("$$") { "i32 ptrtoint (ptr @${w[1..w.len()]} to i32)" } else { "i32 ${std.num.parse_u64_radix(w, 16u8) ?? 0u64}" } for w in spec.split(".") ]
         "[${items.len()} x i32] [${std.text.join(items, ", ")}]"
     }
     Option.Some(global_row("@$name", "@$name = weak global $body, align 8", false))
+}
+
+/// The C symbols whose addresses an `@c_static` symbol's words hold.
+priv fn c_static_refs(symbol: str) -> Vec<str> {
+    let at = symbol.find(blood.C_STATIC_MARK) ?? return []
+    let spec: str = symbol[at + blood.C_STATIC_MARK.len..symbol.len()].clone()
+    let refs: Vec<str> = []
+    for w in spec.split(".") { if w.starts_with("$$") { refs.push(w[1..w.len()].clone()) } }
+    refs
 }
 
 /// An `@c_symbol` unit takes a C function's address, so its symbol gets a
@@ -285,6 +294,12 @@ pub fn push_c_symbol_addr_decls(mut decls: Vec<EmitRow>, target: LlvmTarget, ops
         if op is BirOp.CCall { sig, .. } && sig.kind is FfiKind.Address {
             if c_static_row(sig.symbol) is Option.Some(row) {
                 if !declared.contains_str(row.key) { let _ = declared.insert(row.key.clone()); decls.push(row) }
+                for name in c_static_refs(sig.symbol) {
+                    let key: str = "@$name"
+                    if declared.contains_str(key) { continue }
+                    decls.push(symbol_addr_row(key, "${key} = external global i8"))
+                    let _ = declared.insert(move key)
+                }
                 continue
             }
             let key: str = match target_c_symbol_alias(target, sig.symbol) {

@@ -1,0 +1,2 @@
+/// `components/esp_driver_gpio/src/gpio.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "gpio", entry: "gpio.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

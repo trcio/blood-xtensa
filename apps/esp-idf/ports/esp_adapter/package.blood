@@ -1,0 +1,2 @@
+/// `components/esp_wifi/esp32/esp_adapter.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_adapter", entry: "esp_adapter.root", ffi: Ffi { symbols: ["*", "@asm"] } }

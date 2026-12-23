@@ -857,7 +857,9 @@ priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCal
     let c_sret = sret is ExportSret.InMemory
     let (call_kw, call_tail): (str, str) = match mode {
         ExportCallMode.InvokeEh => ("invoke", "\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
-        ExportCallMode.Call => ("call", "\n")
+        // On the ESP32 the entry takes the body in line: a call of its own costs 32 bytes of every
+        // caller's task stack and, in IRAM, a second place the linker would have to be told about.
+        ExportCallMode.Call => ("call", if target_is_esp_idf(target) { " alwaysinline\n" } else { "\n" })
     }
     let call_val: Option<str> = match abi.ret {
         RetAbi.Scalar { value: av } => {

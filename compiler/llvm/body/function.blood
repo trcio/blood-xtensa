@@ -149,11 +149,12 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
 
 /// Where ESP-IDF's linker fragments find a function: ldgen places code by the `.text.<name>` section
 /// `-ffunction-sections` gives a C function, so a package's own function gets that section under the
-/// name an `@export` gives it, or its Blood leaf name, instead of one spelled with its content hash.
+/// Blood leaf name instead of one spelled with its content hash. An `@export`'s C entry has that section already.
 /// The standard library's functions keep their own. `""` on every other target.
 priv fn esp_idf_section(target: LlvmTarget, f: BirFunction, fn_sym: str) -> str {
     if !target_is_esp_idf(target) { return "" }
-    if f.export_name is Option.Some(name) { return " section \".text.$name\"" }
+    // The C entry has its symbol's own section and takes this body in line ([[export_emit_call_and_ret]]).
+    if f.export_name is Option.Some { return "" }
     let label = fn_sym[(FN_SYMBOL_PREFIX.len)..fn_sym.len()]
     let end = label.find("$$") ?? return ""
     if label.starts_with("std.") { return "" }
@@ -177,8 +178,12 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let f = c.f
     // `@cold` outranks every size tier: the body stays out of line and LLVM lays its callers'
     // paths into it as unlikely. `IrFnDef.cold` writes `cold noinline` (`push_ir_fn_def`).
+    // On the ESP32 a small leaf is never left to LLVM's judgement: a handler that runs with the flash cache
+    // off may call nothing the linker puts in flash, and an accessor out of line would be there.
+    let esp_leaf: bool = target_is_esp_idf(c.target) && leaf_weight(f) <= INLINE_LINE && !budget_saves_deadline(m, mut e.memo, f)
     let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
         InlineAttr.Always => "alwaysinline "
+        InlineAttr.Hint | InlineAttr.Auto if esp_leaf => "alwaysinline "
         InlineAttr.Hint => "inlinehint "
         InlineAttr.Auto => if f.always_inline { "alwaysinline " } else if f.inline_hint { "inlinehint " } else {
             let weight: u64 = leaf_weight(f)

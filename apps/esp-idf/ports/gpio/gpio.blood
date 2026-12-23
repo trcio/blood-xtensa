@@ -1,0 +1,838 @@
+/// The GPIO driver: every function `components/esp_driver_gpio/src/gpio.c` exports on the ESP32, with the
+/// register writes its hardware layer (`hal/esp32/include/hal/gpio_ll.h`) would have inlined.
+///
+/// Registers are read and written whole through `idf.reg_*`, one volatile access each. A C bitfield
+/// assignment is a read, a masked change and a write, so that is what [[pin_field]] and
+/// `idf.reg_field` do. `layout.c` holds gcc to the addresses, offsets and bits below.
+namespace gpio;
+
+/// `GPIO`, the peripheral's registers, by byte offset.
+priv const BASE: u32 = 0x3FF4_4000
+priv const OUT_SET: u32 = BASE + 0x08
+priv const OUT_CLEAR: u32 = BASE + 0x0C
+priv const OUT1_SET: u32 = BASE + 0x14
+priv const OUT1_CLEAR: u32 = BASE + 0x18
+priv const ENABLE: u32 = BASE + 0x20
+priv const ENABLE_SET: u32 = BASE + 0x24
+priv const ENABLE_CLEAR: u32 = BASE + 0x28
+priv const ENABLE1: u32 = BASE + 0x2C
+priv const ENABLE1_SET: u32 = BASE + 0x30
+priv const ENABLE1_CLEAR: u32 = BASE + 0x34
+priv const IN: u32 = BASE + 0x3C
+priv const IN1: u32 = BASE + 0x40
+priv const STATUS_CLEAR: u32 = BASE + 0x4C
+priv const STATUS1_CLEAR: u32 = BASE + 0x58
+priv const APP_STATUS: u32 = BASE + 0x60
+priv const PRO_STATUS: u32 = BASE + 0x68
+priv const APP_STATUS1: u32 = BASE + 0x74
+priv const PRO_STATUS1: u32 = BASE + 0x7C
+priv const PIN: u32 = BASE + 0x88
+priv const SIGNAL_IN: u32 = BASE + 0x130
+priv const SIGNAL_OUT: u32 = BASE + 0x530
+
+/// Fields of `pin[n]`.
+priv const PIN_OPEN_DRAIN: u32 = 1 << 2
+priv const PIN_INTR_SHIFT: u32 = 7
+priv const PIN_INTR: u32 = 7 << 7
+priv const PIN_WAKEUP: u32 = 1 << 10
+
+/// Fields of `func_out_sel_cfg[n]`, and the signal that means "the GPIO's own output".
+priv const OUT_SIGNAL: u32 = 0x1FF
+priv const OUT_ENABLE_BY_GPIO: u32 = 1 << 10
+priv const OUT_ENABLE_INVERTED: u32 = 1 << 11
+priv const SIMPLE_OUTPUT: u32 = 256
+
+/// `func_in_sel_cfg[n]`: the pad routed to input signal `n`, and whether the matrix routes it at all.
+priv const IN_PAD: u32 = 0x3F
+priv const IN_BY_MATRIX: u32 = 1 << 7
+
+/// The IO MUX register of each pad.
+priv const MUX_BASE: u32 = 0x3FF4_9000
+priv const SLEEP_OUTPUT: u32 = 1 << 0
+priv const SLEEP_SELECT: u32 = 1 << 1
+priv const SLEEP_PULLDOWN: u32 = 1 << 2
+priv const SLEEP_PULLUP: u32 = 1 << 3
+priv const SLEEP_INPUT: u32 = 1 << 4
+priv const PULLDOWN: u32 = 1 << 7
+priv const PULLUP: u32 = 1 << 8
+priv const INPUT: u32 = 1 << 9
+priv const DRIVE_SHIFT: u32 = 10
+priv const DRIVE: u32 = 3 << 10
+priv const FUNCTION_SHIFT: u32 = 12
+priv const FUNCTION: u32 = 7 << 12
+priv const FUNCTION_GPIO: u32 = 2
+
+priv const DEEP_SLEEP_HOLD: u32 = 0x3FF4_8088
+priv const FORCE_UNHOLD: u32 = 1 << 14
+priv const AUTO_HOLD: u32 = 1 << 11
+priv const PAD_HOLD: u32 = 0x3FF4_8474
+
+priv const PADS: u32 = 40
+priv const VALID: u64 = 0xFF_0EFF_FFFF
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+
+priv const MODE_INPUT: u32 = 1
+priv const MODE_OUTPUT: u32 = 2
+priv const MODE_OPEN_DRAIN: u32 = 4
+
+priv const INTR_ANYEDGE: u32 = 3
+priv const INTR_LOW: u32 = 4
+priv const INTR_HIGH: u32 = 5
+priv const INTR_MAX: u32 = 6
+
+priv const PULL_UP: u32 = 0
+priv const PULL_DOWN: u32 = 1
+priv const PULL_BOTH: u32 = 2
+priv const PULL_FLOATING: u32 = 3
+
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+priv const CAP_INTERNAL: u32 = 1 << 11
+priv const INTR_SOURCE: u32 = 22
+
+/// `gpio_context`, by byte offset: the driver's one static, followed by the `gpio_hal_context_t` IDF's
+/// own HAL functions take.
+priv const MUX: u32 = 0
+priv const CORE: u32 = 8
+priv const HANDLERS: u32 = 12
+priv const HANDLE: u32 = 16
+priv const HAL: u32 = 20
+priv const CLEAR_FIRST: u32 = 24
+priv const CORE_UNSET: u32 = 3
+
+priv extern service Data {
+    @c_static("blood_gpio_context", init: [0xB33FFFFF, 0, 3, 0, 0, 0x3FF44000, 0, 0]) fn context() -> std.ffi.MutPtr<u32>;
+    /// `GPIO_PIN_MUX_REG_OFFSET[pad]`, which IDF keeps in RAM for the functions that run with the cache off.
+    @c_symbol("GPIO_PIN_MUX_REG_OFFSET") fn mux_offsets() -> std.ffi.Ptr<u8>;
+    @c_symbol("GPIO_HOLD_MASK") fn hold_masks() -> std.ffi.Ptr<u32>;
+    @c_symbol("rtc_io_desc") fn rtc_pads() -> std.ffi.Ptr<u32>;
+    @c_symbol("gpio_intr_service") fn service() -> std.ffi.CFn<u64>;
+    @c_symbol("gpio_isr_register_on_core_static") fn register_here() -> std.ffi.CFn<u64>;
+}
+
+/// `esp_driver_gpio/src/rtc_io.c`: the pads that are also RTC pads have their pulls and holds there.
+priv extern service Rtc {
+    fn is_rtc(pad: u32) -> bool = "rtc_gpio_is_valid_gpio";
+    fn number(pad: u32) -> i32 = "rtc_io_number_get";
+    fn deinit(pad: u32) -> i32 = "rtc_gpio_deinit";
+    fn pullup_en(pad: u32) -> i32 = "rtc_gpio_pullup_en";
+    fn pullup_dis(pad: u32) -> i32 = "rtc_gpio_pullup_dis";
+    fn pulldown_en(pad: u32) -> i32 = "rtc_gpio_pulldown_en";
+    fn pulldown_dis(pad: u32) -> i32 = "rtc_gpio_pulldown_dis";
+    fn set_drive(pad: u32, strength: u32) -> i32 = "rtc_gpio_set_drive_capability";
+    fn get_drive(pad: u32, strength: u32) -> i32 = "rtc_gpio_get_drive_capability";
+    fn hold_en(pad: u32) -> i32 = "rtc_gpio_hold_en";
+    fn hold_dis(pad: u32) -> i32 = "rtc_gpio_hold_dis";
+    fn wakeup_enable(pad: u32, kind: u32) -> i32 = "rtc_gpio_wakeup_enable";
+    fn wakeup_disable(pad: u32) -> i32 = "rtc_gpio_wakeup_disable";
+}
+
+priv extern service Hal {
+    fn intr_enable_on_core(hal: u32, pad: u32, core: u32) = "gpio_hal_intr_enable_on_core";
+    fn intr_disable(hal: u32, pad: u32) = "gpio_hal_intr_disable";
+    fn sleep_pull_apply(hal: u32, pad: u32) = "gpio_hal_sleep_pupd_config_apply";
+    fn sleep_pull_unapply(hal: u32, pad: u32) = "gpio_hal_sleep_pupd_config_unapply";
+}
+
+priv extern service System {
+    fn revoke(pads: u64) -> u64 = "esp_gpio_revoke";
+    fn is_reserved(pads: u64) -> bool = "esp_gpio_is_reserved";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn intr_core(handle: u32) -> i32 = "esp_intr_get_cpu";
+    fn call_on_core(core: u32, func: u32, mut request: Registration) -> i32 = "esp_ipc_call_blocking";
+}
+
+priv extern service Handler { @indirect fn call(handler: u64, arg: u32); }
+
+priv extern service Out {
+    fn text(text: std.ffi.CStr, stream: u32) -> i32 = "fputs";
+    fn pad(stream: u32, format: std.ffi.CStr, ...n: u32, note: std.ffi.CStr) -> i32 = "fprintf";
+    fn three(stream: u32, format: std.ffi.CStr, ...a: u32, b: u32, c: u32) -> i32 = "fprintf";
+    fn enables(stream: u32, format: std.ffi.CStr, ...input: u32, output: std.ffi.CStr, inverted: std.ffi.CStr, open_drain: u32) -> i32 = "fprintf";
+    fn one(stream: u32, format: std.ffi.CStr, ...a: u32) -> i32 = "fprintf";
+    fn logged(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, pad: u32, input: u32, output: u32, open_drain: u32, up: u32, down: u32, intr: u32) = "esp_log_write";
+}
+
+/// `gpio_isr_alloc_t`: one registration, handed to the core that takes it.
+@repr(C) @derive(Copy)
+pub struct Registration { source: u32, flags: u32, handler: u32, arg: u32, handle: u32, answer: i32 }
+
+priv const BAD_PAD: std.ffi.CStr = c"GPIO number error"
+priv const BAD_OUTPUT: std.ffi.CStr = c"GPIO output gpio_num error"
+
+@inline(always)
+priv fn valid(pad: u32) -> bool { pad < PADS && VALID >> pad.to_u64() & 1 != 0 }
+@inline(always)
+priv fn valid_output(pad: u32) -> bool { pad < PADS && VALID_OUTPUT >> pad.to_u64() & 1 != 0 }
+
+/// `ESP_RETURN_ON_FALSE(false, code, "gpio", "%s", text)`, as an expression.
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"gpio", func, line, text)
+    code
+}
+
+@inline(always)
+priv fn context() -> u32 needs { Data } { Data.context().raw().to_u32() }
+
+@inline(always) @overflow(wrap)
+priv fn mux(pad: u32) -> u32 needs { std.Unsafe, Data } {
+    MUX_BASE + std.ffi.Ptr<u8>.from_raw(Data.mux_offsets().raw() + pad.to_u64()).read_unchecked().to_u32()
+}
+@inline(always) @overflow(wrap)
+priv fn pin_field(pad: u32, mask: u32, value: u32) needs { std.Unsafe } { idf.reg_field(PIN + 4 * pad, mask, value) }
+@inline(always) @overflow(wrap)
+priv fn hold_mask(pad: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.hold_masks().raw().to_u32() + 4 * pad) }
+
+/// Sets or clears bits of a pad's IO MUX register, inside the driver's critical section when `lock` says so.
+@overflow(wrap)
+priv fn pad_bits(pad: u32, bits: u32, on: bool, lock: bool) needs { std.Unsafe, Data, idf.Rtos } {
+    if lock { idf.enter(context() + MUX) }
+    if on { idf.reg_set(mux(pad), bits) } else { idf.reg_clear(mux(pad), bits) }
+    if lock { idf.exit(context() + MUX) }
+}
+
+@export("gpio_pullup_en")
+pub fn pullup_en(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_pullup_en", 78, c"GPIO number error (input-only pad has no internal PU)") }
+        if Rtc.is_rtc(pad) { let _ = Rtc.pullup_en(pad) } else { pad_bits(pad, PULLUP, true, true) }
+        idf.OK
+    }
+}
+
+@export("gpio_pullup_dis")
+pub fn pullup_dis(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_pullup_dis", 97, BAD_PAD) }
+        if Rtc.is_rtc(pad) { let _ = Rtc.pullup_dis(pad) } else { pad_bits(pad, PULLUP, false, true) }
+        idf.OK
+    }
+}
+
+@export("gpio_pulldown_en")
+pub fn pulldown_en(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_pulldown_en", 116, c"GPIO number error (input-only pad has no internal PD)") }
+        if Rtc.is_rtc(pad) { let _ = Rtc.pulldown_en(pad) } else { pad_bits(pad, PULLDOWN, true, true) }
+        idf.OK
+    }
+}
+
+@export("gpio_pulldown_dis")
+pub fn pulldown_dis(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_pulldown_dis", 135, BAD_PAD) }
+        if Rtc.is_rtc(pad) { let _ = Rtc.pulldown_dis(pad) } else { pad_bits(pad, PULLDOWN, false, true) }
+        idf.OK
+    }
+}
+
+/// Adds or removes a pad from the ones whose status is cleared before their handler runs: an edge that
+/// comes while the handler works is then kept. The mask is two words, changed inside the critical section.
+@inline @overflow(wrap)
+priv fn clear_first(pad: u32, on: bool) needs { std.Unsafe, Data } {
+    let at = context() + CLEAR_FIRST + 4 * (pad >> 5)
+    let bit = 1u32 << (pad & 31)
+    idf.store(at, if on { idf.load(at) | bit } else { idf.load(at) & ~bit })
+}
+
+@export("gpio_set_intr_type")
+@overflow(wrap)
+pub fn set_intr_type(pad: u32, kind: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_set_intr_type", 154, BAD_PAD) }
+        if kind >= INTR_MAX { return refuse(idf.INVALID_ARG, c"gpio_set_intr_type", 155, c"GPIO interrupt type error") }
+        idf.enter(context() + MUX)
+        pin_field(pad, PIN_INTR, kind << PIN_INTR_SHIFT)
+        clear_first(pad, kind != 0 && kind <= INTR_ANYEDGE)
+        idf.exit(context() + MUX)
+        idf.OK
+    }
+}
+
+/// The core that takes this driver's interrupts: the first to enable one.
+@overflow(wrap)
+priv fn choose_core() -> u32 needs { std.Unsafe, Data, idf.Rtos, idf.Cpu } {
+    idf.enter(context() + MUX)
+    if idf.load(context() + CORE) == CORE_UNSET { idf.store(context() + CORE, idf.core_id()) }
+    idf.exit(context() + MUX)
+    idf.load(context() + CORE)
+}
+
+@export("gpio_intr_enable")
+@overflow(wrap)
+pub fn intr_enable(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Cpu, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_intr_enable", 176, BAD_PAD) }
+        Hal.intr_enable_on_core(context() + HAL, pad, choose_core())
+        idf.OK
+    }
+}
+
+@export("gpio_intr_disable")
+@overflow(wrap)
+pub fn intr_disable(pad: u32) -> i32 {
+    provide { Data, Hal, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_intr_disable", 187, BAD_PAD) }
+        Hal.intr_disable(context() + HAL, pad)
+        idf.OK
+    }
+}
+
+/// Writes one pad's bit to the low or the high register of a pair.
+@inline(always) @overflow(wrap)
+priv fn pad_bit(low: u32, high: u32, pad: u32) needs { std.Unsafe } {
+    if pad < 32 { idf.reg_write(low, 1u32 << pad) } else { idf.reg_write(high, 1u32 << (pad - 32)) }
+}
+
+/// A pad's input buffer, output driver and open drain, on pads already checked. The exports below and
+/// [[apply_mode]] share them.
+@inline
+priv fn switch_input(pad: u32, on: bool) needs { std.Unsafe, Data } { if on { idf.reg_set(mux(pad), INPUT) } else { idf.reg_clear(mux(pad), INPUT) } }
+@inline
+priv fn switch_open_drain(pad: u32, on: bool) needs { std.Unsafe } { pin_field(pad, PIN_OPEN_DRAIN, if on { PIN_OPEN_DRAIN } else { 0 }) }
+@overflow(wrap)
+priv fn switch_output(pad: u32, on: bool) needs { std.Unsafe } {
+    if on {
+        idf.reg_write(SIGNAL_OUT + 4 * pad, SIMPLE_OUTPUT)
+        pad_bit(ENABLE_SET, ENABLE1_SET, pad)
+    } else {
+        pad_bit(ENABLE_CLEAR, ENABLE1_CLEAR, pad)
+        // The pad's enable follows the GPIO register, not a peripheral, so that the write above counts.
+        idf.reg_clear(SIGNAL_OUT + 4 * pad, OUT_ENABLE_INVERTED)
+        idf.reg_set(SIGNAL_OUT + 4 * pad, OUT_ENABLE_BY_GPIO)
+    }
+}
+
+@export("gpio_input_enable")
+pub fn input_enable(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_input_enable", 201, BAD_PAD) }
+        switch_input(pad, true)
+        idf.OK
+    }
+}
+
+@export("gpio_output_disable")
+pub fn output_disable(pad: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_output_disable", 208, BAD_PAD) }
+        switch_output(pad, false)
+        idf.OK
+    }
+}
+
+@export("gpio_output_enable")
+pub fn output_enable(pad: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_output_enable", 216, BAD_OUTPUT) }
+        switch_output(pad, true)
+        idf.OK
+    }
+}
+
+@export("gpio_od_disable")
+pub fn od_disable(pad: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_od_disable", 224, BAD_PAD) }
+        switch_open_drain(pad, false)
+        idf.OK
+    }
+}
+
+@export("gpio_od_enable")
+pub fn od_enable(pad: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_od_enable", 231, BAD_PAD) }
+        switch_open_drain(pad, true)
+        idf.OK
+    }
+}
+
+@export("gpio_set_level")
+pub fn set_level(pad: u32, level: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_set_level", 238, BAD_OUTPUT) }
+        if level != 0 { pad_bit(OUT_SET, OUT1_SET, pad) } else { pad_bit(OUT_CLEAR, OUT1_CLEAR, pad) }
+        idf.OK
+    }
+}
+
+@export("gpio_get_level")
+@overflow(wrap)
+pub fn get_level(pad: u32) -> i32 {
+    provide { std.Unsafe } {
+        // C shifts by the pad number unchecked, and the machine takes the shift's low five bits.
+        ((if pad < 32 { idf.reg_read(IN) } else { idf.reg_read(IN1) & 0xFF }) >> (pad & 31) & 1).to_i32()
+    }
+}
+
+@export("gpio_set_pull_mode")
+pub fn set_pull_mode(pad: u32, pull: u32) -> i32 {
+    provide { idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_set_pull_mode", 272, BAD_PAD) }
+        if pull > PULL_FLOATING { return refuse(idf.INVALID_ARG, c"gpio_set_pull_mode", 273, c"GPIO pull mode error") }
+    }
+    let _ = if pull == PULL_DOWN || pull == PULL_BOTH { pulldown_en(pad) } else { pulldown_dis(pad) }
+    let _ = if pull == PULL_UP || pull == PULL_BOTH { pullup_en(pad) } else { pullup_dis(pad) }
+    idf.OK
+}
+
+/// Applies a mode's input, output and open-drain bits to a pad already checked.
+priv fn apply_mode(pad: u32, mode: u32) needs { std.Unsafe, Data } {
+    switch_input(pad, mode & MODE_INPUT != 0)
+    switch_output(pad, mode & MODE_OUTPUT != 0)
+    switch_open_drain(pad, mode & MODE_OPEN_DRAIN != 0)
+}
+
+@cold
+priv fn input_only(pad: u32) -> i32 needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.number(idf.ERROR, c"gpio", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: io_num=%d can only be input\u{1b}[0m\n" } else { c"E (%lu) %s: io_num=%d can only be input\n" }, idf.Log.timestamp(), c"gpio", pad)
+    }
+    idf.INVALID_ARG
+}
+
+@export("gpio_set_direction")
+pub fn set_direction(pad: u32, mode: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_set_direction", 308, BAD_PAD) }
+        if !valid_output(pad) && mode & MODE_OUTPUT != 0 { return input_only(pad) }
+        apply_mode(pad, mode)
+        idf.OK
+    }
+}
+
+/// `gpio_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { pads: u64, mode: u32, up: u32, down: u32, intr: u32 }
+
+@export("gpio_config")
+pub fn config(c: Config) -> i32 {
+    provide { std.Unsafe, Data, Rtc, Out, idf.Log } {
+        if c.pads == 0 || c.pads & ~VALID != 0 {
+            idf.log_error(c"gpio", c"GPIO_PIN mask error ")
+            return idf.INVALID_ARG
+        }
+        if c.mode & MODE_OUTPUT != 0 && c.pads & ~VALID_OUTPUT != 0 {
+            idf.log_error(c"gpio", c"GPIO can only be used as input mode")
+            return idf.INVALID_ARG
+        }
+        for pad in 0..PADS {
+            if c.pads >> pad.to_u64() & 1 == 0 { continue }
+            if Rtc.is_rtc(pad) { let _ = Rtc.deinit(pad) }
+            switch_input(pad, c.mode & MODE_INPUT != 0)
+            switch_open_drain(pad, c.mode & MODE_OPEN_DRAIN != 0)
+            switch_output(pad, c.mode & MODE_OUTPUT != 0)
+            let _ = if c.up != 0 { pullup_en(pad) } else { pullup_dis(pad) }
+            let _ = if c.down != 0 { pulldown_en(pad) } else { pulldown_dis(pad) }
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+                Out.logged(idf.INFO, c"gpio", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: GPIO[%lu]| InputEn: %d| OutputEn: %d| OpenDrain: %d| Pullup: %d| Pulldown: %d| Intr:%d \u{1b}[0m\n" } else { c"I (%lu) %s: GPIO[%lu]| InputEn: %d| OutputEn: %d| OpenDrain: %d| Pullup: %d| Pulldown: %d| Intr:%d \n" },
+                    idf.Log.timestamp(), c"gpio", pad, c.mode & MODE_INPUT, c.mode >> 1 & 1, c.mode >> 2 & 1, if c.up != 0 { 1 } else { 0 }, if c.down != 0 { 1 } else { 0 }, c.intr)
+            }
+            let _ = set_intr_type(pad, c.intr)
+            let _ = if c.intr != 0 { intr_enable(pad) } else { intr_disable(pad) }
+            // Every pad starts out in its reset function: hand it to the GPIO matrix.
+            idf.reg_field(mux(pad), FUNCTION, FUNCTION_GPIO << FUNCTION_SHIFT)
+        }
+        idf.OK
+    }
+}
+
+@export("gpio_reset_pin")
+pub fn reset_pin(pad: u32) -> i32 {
+    provide { System, idf.Libc } {
+        if !valid(pad) { idf.Libc.assert_failed(c"gpio.blood", 438, c"gpio_reset_pin", c"GPIO_IS_VALID_GPIO(gpio_num)") }
+        // Pulled up, because a floating pad wastes power.
+        let _ = config(Config { pads: 1u64 << pad.to_u64(), mode: 0, up: 1, down: 0, intr: 0 })
+        let _ = System.revoke(1u64 << pad.to_u64())
+        idf.OK
+    }
+}
+
+@inline(always)
+priv fn clear_status(pad: u32) needs { std.Unsafe } { pad_bit(STATUS_CLEAR, STATUS1_CLEAR, pad) }
+
+/// Runs the handler of every pad in `status`, whose bit 0 is pad `first`.
+@inline(always) @overflow(wrap)
+priv fn serve(status: u32, first: u32) needs { std.Unsafe, Data, Handler } {
+    let left = status
+    while left != 0 {
+        // The lowest set bit, found with the core's own count of leading zeros.
+        let bit = 31 - (left & (0 - left)).leading_zeros()
+        left = left & (left - 1)
+        let pad = first + bit
+        let edge = idf.load(context() + CLEAR_FIRST + 4 * (pad >> 5)) >> (pad & 31) & 1 != 0
+        if edge { clear_status(pad) }
+        let at = idf.load(context() + HANDLERS) + 8 * pad
+        let handler = idf.load(at)
+        if handler != 0 { Handler.call(handler.to_u64(), idf.load(at + 4)) }
+        if !edge { clear_status(pad) }
+    }
+}
+
+/// The interrupt handler of the per-pad service. It runs with the flash cache off when the service was
+/// installed for that, so it and all it calls here are in IRAM (`linker.lf`) and read only RAM.
+@export("gpio_intr_service")
+@overflow(wrap)
+pub fn intr_service(_arg: u32) {
+    provide { std.Unsafe, Data } { provide { Handler } {
+        if idf.load(context() + HANDLERS) == 0 { return }
+        let pro = idf.load(context() + CORE) == 0
+        serve(idf.reg_read(if pro { PRO_STATUS } else { APP_STATUS }), 0)
+        serve(idf.reg_read(if pro { PRO_STATUS1 } else { APP_STATUS1 }) & 0xFF, 32)
+    } }
+}
+
+@export("gpio_install_isr_service")
+@overflow(wrap)
+pub fn install_isr_service(flags: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } {
+        if idf.load(context() + HANDLERS) != 0 { return refuse(idf.INVALID_STATE, c"gpio_install_isr_service", 503, c"GPIO isr service already installed") }
+        let handlers = idf.Libc.calloc(PADS, 8, if flags & INTR_FLAG_IRAM != 0 { CAP_INTERNAL } else { idf.CAP_DEFAULT })
+        if handlers == 0 { return idf.NO_MEM }
+        idf.enter(context() + MUX)
+        let first = idf.load(context() + HANDLERS) == 0
+        if first { idf.store(context() + HANDLERS, handlers) }
+        idf.exit(context() + MUX)
+        if !first {
+            idf.Libc.free(handlers)
+            return idf.INVALID_STATE
+        }
+        let answer = isr_register(std.ffi.CFn.raw(Data.service()).to_u32(), 0, flags, context() + HANDLE)
+        if answer != idf.OK { uninstall_isr_service() }
+        answer
+    }
+}
+
+/// Gives a pad its handler, or takes it away, with the pad's interrupt off while it changes.
+@overflow(wrap)
+priv fn set_handler(pad: u32, handler: u32, arg: u32) needs { std.Unsafe, Data, Hal } {
+    Hal.intr_disable(context() + HAL, pad)
+    let handlers = idf.load(context() + HANDLERS)
+    if handlers != 0 {
+        idf.store(handlers + 8 * pad, handler)
+        idf.store(handlers + 8 * pad + 4, arg)
+    }
+}
+
+@export("gpio_isr_handler_add")
+@overflow(wrap)
+pub fn isr_handler_add(pad: u32, handler: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, System, idf.Rtos, idf.Log } {
+        if idf.load(context() + HANDLERS) == 0 { return refuse(idf.INVALID_STATE, c"gpio_isr_handler_add", 530, c"GPIO isr service is not installed, call gpio_install_isr_service() first") }
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_isr_handler_add", 531, BAD_PAD) }
+        idf.enter(context() + MUX)
+        set_handler(pad, handler, arg)
+        Hal.intr_enable_on_core(context() + HAL, pad, System.intr_core(idf.load(context() + HANDLE)).to_u32())
+        idf.exit(context() + MUX)
+        idf.OK
+    }
+}
+
+@export("gpio_isr_handler_remove")
+@overflow(wrap)
+pub fn isr_handler_remove(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if idf.load(context() + HANDLERS) == 0 { return refuse(idf.INVALID_STATE, c"gpio_isr_handler_remove", 545, c"GPIO isr service is not installed, call gpio_install_isr_service() first") }
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_isr_handler_remove", 546, BAD_PAD) }
+        idf.enter(context() + MUX)
+        set_handler(pad, 0, 0)
+        idf.exit(context() + MUX)
+        idf.OK
+    }
+}
+
+@export("gpio_uninstall_isr_service")
+@overflow(wrap)
+pub fn uninstall_isr_service() {
+    provide { std.Unsafe, Data, System, idf.Rtos, idf.Libc } {
+        idf.enter(context() + MUX)
+        let handlers = idf.load(context() + HANDLERS)
+        let handle = idf.load(context() + HANDLE)
+        if handlers != 0 {
+            idf.store(context() + HANDLERS, 0)
+            idf.store(context() + HANDLE, 0)
+            idf.store(context() + CORE, CORE_UNSET)
+        }
+        idf.exit(context() + MUX)
+        if handlers == 0 { return }
+        let _ = System.intr_free(handle)
+        idf.Libc.free(handlers)
+    }
+}
+
+/// Registers on the core this runs on: IDF ties an interrupt to the core that allocates it.
+@export("gpio_isr_register_on_core_static")
+pub fn register_on_core(mut request: Registration) {
+    provide { System } { request.answer = System.intr_alloc(request.source, request.flags, request.handler, request.arg, request.handle) }
+}
+
+@cold
+priv fn register_failed(format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) -> i32 needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.number(idf.ERROR, c"gpio", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"gpio", code.to_u32()) }
+    idf.NOT_FOUND
+}
+
+@export("gpio_isr_register")
+@overflow(wrap)
+pub fn isr_register(handler: u32, arg: u32, flags: u32, handle: u32) -> i32 {
+    provide { std.Unsafe, Data, System, idf.Rtos, idf.Cpu, idf.Log } {
+        if handler == 0 { return refuse(idf.INVALID_ARG, c"gpio_isr_register", 586, c"GPIO ISR null") }
+        let request = Registration { source: INTR_SOURCE, flags, handler, arg, handle, answer: 0 }
+        let core = choose_core()
+        if sdkconfig.FREERTOS_UNICORE != 0 { register_on_core(mut request) } else {
+            let called = System.call_on_core(core, std.ffi.CFn.raw(Data.register_here()).to_u32(), mut request)
+            if called != idf.OK { return register_failed(c"E (%lu) %s: esp_ipc_call_blocking failed (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: esp_ipc_call_blocking failed (0x%x)\u{1b}[0m\n", called) }
+        }
+        if request.answer != idf.OK { return register_failed(c"E (%lu) %s: esp_intr_alloc failed (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: esp_intr_alloc failed (0x%x)\u{1b}[0m\n", request.answer) }
+        idf.OK
+    }
+}
+
+/// Whether the build works around pads that lose their state in sleep, as these two options ask.
+priv const SLEEP_WORKAROUND: bool = sdkconfig.ESP_SLEEP_GPIO_RESET_WORKAROUND != 0 || sdkconfig.PM_SLP_DISABLE_GPIO != 0
+
+@export("gpio_wakeup_enable")
+@overflow(wrap)
+pub fn wakeup_enable(pad: u32, kind: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_wakeup_enable", 625, BAD_PAD) }
+        if kind != INTR_LOW && kind != INTR_HIGH {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                idf.Log.number(idf.ERROR, c"gpio", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: GPIO wakeup only supports level mode, but edge mode set. gpio_num:%u\u{1b}[0m\n" } else { c"E (%lu) %s: GPIO wakeup only supports level mode, but edge mode set. gpio_num:%u\n" }, idf.Log.timestamp(), c"gpio", pad)
+            }
+            return idf.INVALID_ARG
+        }
+        let answer = if Rtc.is_rtc(pad) { Rtc.wakeup_enable(pad, kind) } else { idf.OK }
+        idf.enter(context() + MUX)
+        pin_field(pad, PIN_INTR, kind << PIN_INTR_SHIFT)
+        pin_field(pad, PIN_WAKEUP, PIN_WAKEUP)
+        if SLEEP_WORKAROUND { idf.reg_clear(mux(pad), SLEEP_SELECT) }
+        idf.exit(context() + MUX)
+        answer
+    }
+}
+
+@export("gpio_wakeup_disable")
+@overflow(wrap)
+pub fn wakeup_disable(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_wakeup_disable", 656, BAD_PAD) }
+        let answer = if Rtc.is_rtc(pad) { Rtc.wakeup_disable(pad) } else { idf.OK }
+        idf.enter(context() + MUX)
+        pin_field(pad, PIN_WAKEUP, 0)
+        if SLEEP_WORKAROUND { idf.reg_set(mux(pad), SLEEP_SELECT) }
+        idf.exit(context() + MUX)
+        answer
+    }
+}
+
+@export("gpio_set_drive_capability")
+@overflow(wrap)
+pub fn set_drive_capability(pad: u32, strength: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_set_drive_capability", 677, BAD_PAD) }
+        if strength > 3 { return refuse(idf.INVALID_ARG, c"gpio_set_drive_capability", 678, c"GPIO drive capability error") }
+        if Rtc.is_rtc(pad) { return Rtc.set_drive(pad, strength) }
+        idf.enter(context() + MUX)
+        idf.reg_field(mux(pad), DRIVE, strength << DRIVE_SHIFT)
+        idf.exit(context() + MUX)
+        idf.OK
+    }
+}
+
+@export("gpio_get_drive_capability")
+@overflow(wrap)
+pub fn get_drive_capability(pad: u32, strength: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"gpio_get_drive_capability", 698, BAD_PAD) }
+        if strength == 0 { return refuse(idf.INVALID_ARG, c"gpio_get_drive_capability", 699, c"GPIO drive capability pointer error") }
+        if Rtc.is_rtc(pad) { return Rtc.get_drive(pad, strength) }
+        idf.enter(context() + MUX)
+        idf.store(strength, idf.reg_read(mux(pad)) >> DRIVE_SHIFT & 3)
+        idf.exit(context() + MUX)
+        idf.OK
+    }
+}
+
+/// Holds a digital pad's state, or lets it go. A pad with no hold bit can do neither.
+@overflow(wrap)
+priv fn digital_hold(pad: u32, on: bool) -> i32 needs { std.Unsafe, Data, idf.Rtos } {
+    let bit = hold_mask(pad)
+    if bit == 0 { return idf.NOT_SUPPORTED }
+    idf.enter(context() + MUX)
+    if on { idf.reg_set(PAD_HOLD, bit) } else { idf.reg_clear(PAD_HOLD, bit) }
+    idf.exit(context() + MUX)
+    idf.OK
+}
+
+@export("gpio_hold_en")
+pub fn hold_en(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.NOT_SUPPORTED, c"gpio_hold_en", 719, c"Only output-capable GPIO support this function") }
+        if Rtc.is_rtc(pad) { Rtc.hold_en(pad) } else { digital_hold(pad, true) }
+    }
+}
+
+@export("gpio_hold_dis")
+pub fn hold_dis(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos, idf.Log } {
+        if !valid_output(pad) { return refuse(idf.NOT_SUPPORTED, c"gpio_hold_dis", 739, c"Only output-capable GPIO support this function") }
+        if Rtc.is_rtc(pad) { Rtc.hold_dis(pad) } else { digital_hold(pad, false) }
+    }
+}
+
+@export("gpio_deep_sleep_hold_en")
+@overflow(wrap)
+pub fn deep_sleep_hold_en() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(context() + MUX)
+        idf.reg_clear(DEEP_SLEEP_HOLD, FORCE_UNHOLD)
+        idf.reg_set(DEEP_SLEEP_HOLD, AUTO_HOLD)
+        idf.exit(context() + MUX)
+    }
+}
+
+@export("gpio_deep_sleep_hold_dis")
+@overflow(wrap)
+pub fn deep_sleep_hold_dis() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(context() + MUX)
+        idf.reg_clear(DEEP_SLEEP_HOLD, AUTO_HOLD)
+        idf.exit(context() + MUX)
+    }
+}
+
+@export("gpio_iomux_in")
+@overflow(wrap)
+pub fn iomux_in(pad: u32, signal: u32) {
+    provide { std.Unsafe, Data } {
+        idf.reg_clear(SIGNAL_IN + 4 * signal, IN_BY_MATRIX)
+        idf.reg_set(mux(pad), INPUT)
+    }
+}
+
+@export("gpio_iomux_out")
+@overflow(wrap)
+pub fn iomux_out(pad: u8, func: i32, _inverted: bool) {
+    provide { std.Unsafe, Data } {
+        let at = SIGNAL_OUT + 4 * pad.to_u32()
+        idf.reg_clear(at, OUT_ENABLE_INVERTED)
+        idf.reg_clear(at, OUT_ENABLE_BY_GPIO)
+        idf.reg_field(mux(pad.to_u32()), FUNCTION, func.to_u32() << FUNCTION_SHIFT)
+    }
+}
+
+@export("gpio_sleep_set_direction")
+pub fn sleep_set_direction(pad: u32, mode: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_sleep_set_direction", 882, BAD_PAD) }
+        if !valid_output(pad) && mode & MODE_OUTPUT != 0 { return input_only(pad) }
+        pad_bits(pad, SLEEP_INPUT, mode & MODE_INPUT != 0, false)
+        pad_bits(pad, SLEEP_OUTPUT, mode & MODE_OUTPUT != 0, false)
+        idf.OK
+    }
+}
+
+@export("gpio_sleep_set_pull_mode")
+pub fn sleep_set_pull_mode(pad: u32, pull: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_sleep_set_pull_mode", 908, BAD_PAD) }
+        if pull > PULL_FLOATING { return refuse(idf.INVALID_ARG, c"gpio_sleep_set_pull_mode", 909, c"GPIO pull mode error") }
+        pad_bits(pad, SLEEP_PULLDOWN, pull == PULL_DOWN || pull == PULL_BOTH, true)
+        pad_bits(pad, SLEEP_PULLUP, pull == PULL_UP || pull == PULL_BOTH, true)
+        idf.OK
+    }
+}
+
+@export("gpio_sleep_sel_en")
+pub fn sleep_sel_en(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_sleep_sel_en", 944, BAD_PAD) }
+        pad_bits(pad, SLEEP_SELECT, true, true)
+        idf.OK
+    }
+}
+
+@export("gpio_sleep_sel_dis")
+pub fn sleep_sel_dis(pad: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_sleep_sel_dis", 955, BAD_PAD) }
+        pad_bits(pad, SLEEP_SELECT, false, true)
+        idf.OK
+    }
+}
+
+@overflow(wrap)
+priv fn rtc_word(pad: u32, field: u32) -> u32 needs { std.Unsafe, Data, Rtc } { idf.load(Data.rtc_pads().raw().to_u32() + 56 * Rtc.number(pad).to_u32() + field) }
+
+/// Whether an RTC pad's pull, whose mask is the descriptor's word at `field`, is on.
+priv fn rtc_pull(pad: u32, field: u32) -> u32 needs { std.Unsafe, Data, Rtc } {
+    let bit = rtc_word(pad, field)
+    if bit != 0 && idf.reg_read(rtc_word(pad, 0)) & bit != 0 { 1 } else { 0 }
+}
+
+@overflow(wrap)
+priv fn dump_pad(stream: u32, pad: u32) needs { std.Unsafe, Data, Rtc, System, Out } {
+    let bits = idf.reg_read(mux(pad))
+    let enables = if pad < 32 { idf.reg_read(ENABLE) } else { idf.reg_read(ENABLE1) }
+    let route = idf.reg_read(SIGNAL_OUT + 4 * pad)
+    let open_drain = idf.reg_read(PIN + 4 * pad) >> 2 & 1
+    let (up, down, drive) = (bits >> 8 & 1, bits >> 7 & 1, bits >> DRIVE_SHIFT & 3)
+    if Rtc.is_rtc(pad) {
+        up = rtc_pull(pad, 16)
+        down = rtc_pull(pad, 20)
+        drive = idf.reg_read(rtc_word(pad, 0)) >> rtc_word(pad, 48) & rtc_word(pad, 44)
+    }
+    let input = bits >> 9 & 1
+    let function = bits >> FUNCTION_SHIFT & 7
+    let signal = route & OUT_SIGNAL
+    let output: std.ffi.CStr = if signal != SIMPLE_OUTPUT && route & OUT_ENABLE_BY_GPIO == 0 { c"[periph_sig_ctrl]" } else if enables >> (pad & 31) & 1 != 0 { c"1" } else { c"0" }
+    let _ = Out.pad(stream, c"IO[%lu]%s -\n", pad, if System.is_reserved(1u64 << pad.to_u64()) { c" **RESERVED**" } else { c"" })
+    let _ = Out.three(stream, c"  Pullup: %d, Pulldown: %d, DriveCap: %lu\n", up, down, drive)
+    let _ = Out.enables(stream, c"  InputEn: %d, OutputEn: %s%s, OpenDrain: %d\n", input, output, if function == FUNCTION_GPIO && route & OUT_ENABLE_INVERTED != 0 { c" (inversed)" } else { c"" }, open_drain)
+    let _ = Out.pad(stream, c"  FuncSel: %lu (%s)\n", function, if function == FUNCTION_GPIO { c"GPIO" } else { c"IOMUX" })
+    if function == FUNCTION_GPIO {
+        let _ = Out.pad(stream, c"  GPIO Matrix SigOut ID: %lu%s\n", signal, if signal == SIMPLE_OUTPUT { c" (simple GPIO output)" } else { c"" })
+        if input != 0 {
+            let routed = false
+            let _ = Out.text(c"  GPIO Matrix SigIn ID:", stream)
+            for i in 0..256u32 {
+                let route_in = idf.reg_read(SIGNAL_IN + 4 * i)
+                if route_in & IN_BY_MATRIX != 0 && route_in & IN_PAD == pad {
+                    routed = true
+                    let _ = Out.one(stream, c" %d", i)
+                }
+            }
+            if !routed { let _ = Out.text(c" (simple GPIO input)", stream) }
+            let _ = Out.text(c"\n", stream)
+        }
+    }
+    let _ = Out.one(stream, c"  SleepSelEn: %d\n\n", bits >> 1 & 1)
+}
+
+@export("gpio_dump_io_configuration")
+pub fn dump_io_configuration(stream: u32, pads: u64) -> i32 {
+    provide { std.Unsafe, Data, Rtc, System, Out, idf.Log } {
+        if stream == 0 { return refuse(idf.INVALID_ARG, c"gpio_dump_io_configuration", 1024, c"out_stream error") }
+        if pads & ~VALID != 0 { return refuse(idf.INVALID_ARG, c"gpio_dump_io_configuration", 1025, c"io_bit_mask error") }
+        let _ = Out.text(c"================IO DUMP Start================\n", stream)
+        for pad in 0..PADS { if pads >> pad.to_u64() & 1 != 0 { dump_pad(stream, pad) } }
+        let _ = Out.text(c"=================IO DUMP End=================\n", stream)
+        idf.OK
+    }
+}
+
+@export("gpio_func_sel")
+@overflow(wrap)
+pub fn func_sel(pad: u32, func: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if !valid(pad) { return refuse(idf.INVALID_ARG, c"gpio_func_sel", 1090, BAD_PAD) }
+        idf.reg_field(mux(pad), FUNCTION, func << FUNCTION_SHIFT)
+        idf.OK
+    }
+}
+
+pub fn root() {}

@@ -1,0 +1,26 @@
+# The functions esp_adapter.c marks IRAM_ATTR: the library may call them with the flash cache off.
+[mapping:blood_esp_adapter]
+archive: libesp_wifi.a
+entries:
+    esp_adapter: s_esp_dport_access_stall_other_cpu_start (noflash)
+    esp_adapter: s_esp_dport_access_stall_other_cpu_end (noflash)
+    esp_adapter: wifi_malloc (noflash)
+    esp_adapter: wifi_realloc (noflash)
+    esp_adapter: wifi_calloc (noflash)
+    esp_adapter: wifi_zalloc_wrapper (noflash)
+    esp_adapter: is_from_isr_wrapper (noflash)
+    esp_adapter: mutex_lock_wrapper (noflash)
+    esp_adapter: mutex_unlock_wrapper (noflash)
+    esp_adapter: queue_send_from_isr_wrapper (noflash)
+    esp_adapter: task_ms_to_tick_wrapper (noflash)
+    esp_adapter: wifi_apb80m_request_wrapper (noflash)
+    esp_adapter: wifi_apb80m_release_wrapper (noflash)
+    esp_adapter: timer_arm_wrapper (noflash)
+    esp_adapter: realloc_internal_wrapper (noflash)
+    esp_adapter: calloc_internal_wrapper (noflash)
+    esp_adapter: zalloc_internal_wrapper (noflash)
+    esp_adapter: coex_status_get_wrapper (noflash)
+    esp_adapter: coex_wifi_release_wrapper (noflash)
+    esp_adapter: coex_event_duration_get_wrapper (noflash)
+    esp_adapter: coex_schm_interval_set_wrapper (noflash)
+    esp_adapter: esp_empty_wrapper (noflash)

@@ -525,19 +525,25 @@ pub fn ffi_csig_symbol(symbol: str) -> str {
 /// symbol and no C compiler writes this word, so the pair stays one `@c_symbol` name end to end.
 pub const C_STATIC_MARK: str = "$$storage$$"
 
-/// The `@c_symbol` name behind `@c_static("name", ..)`: `name$storage$<w0>_<w1>..`, each initial
-/// 32-bit word in hexadecimal, or `name$storage$z<count>` when every word is zero. Taking its address
-/// defines the object instead of only naming it.
-pub fn ffi_static_symbol(name: str, words: Vec<u32>) -> str {
-    let zero: bool = for w in words { if w != 0u32 { break false } } else { true }
-    if zero { return "$name${C_STATIC_MARK}z${words.len()}" }
+/// One item of an `@c_static` object: a 32-bit word, or the address of a C symbol.
+pub enum StaticItem { Word { value: u32 }, Symbol { name: str } }
+
+/// The `@c_symbol` name behind `@c_static("name", ..)`: `name$storage$<item>.<item>..`, each item a word
+/// in hexadecimal or `$` and the symbol it points at, or `name$storage$z<count>` when every item is a zero
+/// word. Taking its address defines the object instead of only naming it.
+pub fn ffi_static_symbol(name: str, items: Vec<StaticItem>) -> str {
+    let zero: bool = for i in items { if !(i is StaticItem.Word { value: 0u32 }) { break false } } else { true }
+    if zero { return "$name${C_STATIC_MARK}z${items.len()}" }
     let hex: str = "0123456789abcdef"
     let out: str = "$name$C_STATIC_MARK"
-    for i in 0..words.len() {
-        if i > 0 { out.push("_") }
-        for n in 0..8u32 {
-            let d = ((words[i] >> (28u32 - 4u32 * n)) & 15u32).to_u64()
-            out.push(hex[d..d + 1])
+    for i in 0..items.len() {
+        if i > 0 { out.push(".") }
+        match items[i] {
+            StaticItem.Word { value } => for n in 0..8u32 {
+                let d = ((value >> (28u32 - 4u32 * n)) & 15u32).to_u64()
+                out.push(hex[d..d + 1])
+            }
+            StaticItem.Symbol { name: target } => { out.push("$$"); out.push(target) }
         }
     }
     out
