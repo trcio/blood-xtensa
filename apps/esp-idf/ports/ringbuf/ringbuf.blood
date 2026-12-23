@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: 2023-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_ringbuf/ringbuf.c.
+
 /// FreeRTOS ring buffers: every function `components/esp_ringbuf/ringbuf.c` exports, with its behaviour.
 ///
 /// Three kinds share one control block. No-split and allow-split buffers hold items behind 8-byte

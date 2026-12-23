@@ -1,3 +1,9 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_wifi/esp32/esp_adapter.c.
+
 /// The Wi-Fi library's way into IDF: every function `components/esp_wifi/esp32/esp_adapter.c` defines, and
 /// `g_wifi_osi_funcs`, the table of 121 words through which Espressif's closed library calls them.
 ///

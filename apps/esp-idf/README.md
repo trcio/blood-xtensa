@@ -64,3 +64,7 @@ The test board is an ESP32-D0WD-V3, revision v3.1. Of the 33 entries in [Espress
 | WDT-3.15 | a level 4 or 5 interrupt that breaks a cache live lock | IDF's `.S` files, which stay as they are |
 
 CPU-3.9, CPU-3.10 and RES-3.8 are fixed in v3.0. The others that list v3.1 concern CAN, the ULP coprocessor, LEDC fades, the PHY clock, RTC reads after light sleep and GPIO36/39.
+
+## Licence
+
+The ports are rewrites of Espressif's C, so `ports/` is under ESP-IDF's Apache License 2.0 (`ports/LICENSE`), and each file names the C it came from. Everything else here is under Blood's MIT licence.
