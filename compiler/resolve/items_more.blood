@@ -76,6 +76,7 @@ priv fn item_export_link(c: Ctx, a: blood.SurfaceAttr) -> blood.CLink fails { bl
         }
         if blood.c_link_read("export", key, blood.c_link_option(c.s, a.args[i]), mut link) is Option.Some(why) { fail word_reject(blood.Code.ExternSignature, a.span, why) }
     }
+    if blood.c_section_valueless(link.section) { fail word_reject(blood.Code.ExternSignature, a.span, "@export's section `${link.section}` is bss or noinit memory, which the image holds no bytes for, so the function's code would not be in it") }
     link
 }
 

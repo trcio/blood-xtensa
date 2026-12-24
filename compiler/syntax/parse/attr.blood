@@ -77,7 +77,8 @@ pub fn c_link_read(attr: str, key: str, written: Option<str>, mut link: CLink) -
         if link.section != "" { return Option.Some("@$attr names its `section` once") }
         let name: str = if is_plain_quoted(text) { text[1u64..text.len - 1].clone() } else { "" }
         if !c_section_ok(name) { return Option.Some("@$attr's `section` is a linker section in quotes, such as \".rtc.data\"") }
-        return Option.Some("@$attr's `section` isn't built yet")
+        link.section = name
+        return Option.None
     }
     if text != "true" { return Option.Some("@$attr's `$key` takes only `true`; leave it out otherwise") }
     if key == "const" { return Option.Some("@$attr's `const` isn't built yet") }
@@ -110,6 +111,10 @@ priv fn parse_c_static(tree: Surface, a: SurfaceAttr) -> str fails { Rejected } 
         let key = a.args[i].key
         if key != "section" && key != "const" { fail parse_gap(at, "@c_static takes `section` and `const` after its words") }
         if c_link_read("c_static", key, c_link_option(tree, a.args[i]), mut link) is Option.Some(why) { fail parse_gap(at, why) }
+    }
+    if c_section_valueless(link.section) {
+        let zero: bool = for i in items { if !(i is StaticItem.Word { value: 0u32 }) { break false } } else { true }
+        if !zero || link.constant { fail parse_gap(at, "@c_static's section `${link.section}` is bss or noinit memory, which the image holds no bytes for: write `init: [0; n]` for its size, without `const`") }
     }
     ffi_binding_spell(FfiBinding.Address, ffi_static_symbol(c_link_spell(raw, link), items))
 }

@@ -1528,6 +1528,21 @@ test "items more: @derive on refined type gives DeriveAttr and format_show spans
     assert spans.len() == 2u64 && spans[0] == "$$p" && spans[1] == "q"
 }
 
+/// Whether `@c_static("s", <args>)` is accepted.
+priv fn c_static_accepts(args: str) -> bool fails { blood.Unsupported } {
+    try { let _ = spec_resolve("namespace app; extern service C { @c_static(\"s\", $args) fn s() -> u64; }", spec_names([]))?; true } catch { blood.Rejected { .. } => false, _ => ? }
+}
+
+test "items more bss and noinit sections take only zeros, and every section one plain name" {
+    for good in ["init: [1, \"f\"], section: \".rtc.data\"", "init: [0; 4], section: \".rtc.data\"", "init: [0; 4], section: \".rtc.bss\"", "init: [0], section: \".rtc_noinit.7\"", "init: [1], section: \".bssy\""] {
+        assert c_static_accepts(good)?
+    }
+    for bad in ["init: [1], section: \".rtc.bss\"", "init: [0, \"f\"], section: \".noinit\"", "init: [2; 4], section: \".ext_ram_noinit.1\"", "init: [0], section: \"\"", "init: [0], section: \"a,b\"", "init: [0], section: rtc", "init: [0], section: \".a\", section: \".b\"", "init: [0], weak: true"] {
+        assert !c_static_accepts(bad)?
+    }
+    let _ = spec_resolve("namespace app; @export(\"f\", section: \".rtc.text\") pub fn f() {}", spec_names([]))?
+}
+
 /// The options `@export` and `@c_static` share are read in one place ([[blood.c_link_read]]).
 test "items more @export refuses unknown, malformed and repeated link options" {
     for bad in [
@@ -1535,6 +1550,8 @@ test "items more @export refuses unknown, malformed and repeated link options" {
         "namespace app; @export(\"f\", weak: false) pub fn f() {}",
         "namespace app; @export(\"f\", section: rtc) pub fn f() {}",
         "namespace app; @export(\"f\", section: \"a b\") pub fn f() {}",
+        "namespace app; @export(\"f\", section: \".a\", section: \".b\") pub fn f() {}",
+        "namespace app; @export(\"f\", section: \".rtc.bss\") pub fn f() {}",
         "namespace app; @export(\"f\", const: true) pub fn f() {}",
         "namespace app; @c_fn(\"f\", weak: true) fn f() {}",
         "namespace app; @export(\"K\", weak: true) pub const K: u32 = 1",

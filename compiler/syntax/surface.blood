@@ -572,6 +572,13 @@ pub fn c_section_ok(text: str) -> bool {
     text.len > 0 && (for i in 0..text.len { let b = text.byte(i); if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.') { break false } } else { true })
 }
 
+/// Whether section `name` is memory an image reserves and never fills: a `bss` that start-up code clears
+/// (`.rtc.bss`, `.ext_ram.bss.1`), or a `noinit` nobody does (`.noinit`, `.rtc_noinit.1`). IDF's names all
+/// say so in one of their parts.
+pub fn c_section_valueless(name: str) -> bool {
+    for part in name.split(".") { if part == "bss" || part == "sbss" || part.ends_with("noinit") { break true } } else { false }
+}
+
 /// What separates a C symbol from the storage [[ffi_static_symbol]] gives it. `$` is legal in a C
 /// symbol and no C compiler writes this word, so the pair stays one `@c_symbol` name end to end.
 pub const C_STATIC_MARK: str = "$$storage$$"

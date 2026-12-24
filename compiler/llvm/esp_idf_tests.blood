@@ -51,6 +51,44 @@ test "an archive defines each static it is given once, before what they point at
     assert refused.contains("@c_static(\"b\") is declared twice")
 }
 
+/// `name` as `@c_static(name, init: [0; 2], section: section)` spells it.
+priv fn placed_zero(name: str, section: str) -> str {
+    blood.ffi_static_symbol(blood.c_link_spell(name, blood.CLink { section: section.clone() }), [blood.StaticItem.Word { value: 0u32 }, blood.StaticItem.Word { value: 0u32 }])
+}
+
+test "a section places a C static with gcc's alignment, once per link" {
+    let .Some(data) = c_static_row(placed_zero("s", ".rtc.data")) else { assert false; return }
+    assert data.key == "@s" && data.text.contains("@s = weak global [2 x i32] zeroinitializer, section \".rtc.data\", comdat, align 4")
+    // LLVM leaves the bytes out only for a section named this way, as gcc does for `.noinit` and no other.
+    for section in [".noinit", ".noinit.3"] {
+        let .Some(row) = c_static_row(placed_zero("n", section)) else { assert false; return }
+        assert row.text.contains("zeroinitializer, comdat, align 4 \"bss-section\"=\"$section\"") && !row.text.contains(" section \"")
+    }
+    for section in [".rtc_noinit.3", ".noinitial", ".rtc.bss"] {
+        let .Some(row) = c_static_row(placed_zero("n", section)) else { assert false; return }
+        assert row.text.contains("section \"$section\", comdat, align 4")
+    }
+    let record = blood.ffi_static_symbol(blood.c_link_spell("r", blood.CLink { section: ".esp_system_init_fn.101" }), [blood.StaticItem.Symbol { name: "init" }, blood.StaticItem.Word { value: 1u32 }])
+    let ir: str = ""
+    push_c_statics_ir(mut ir, .XtensaEsp32, [record])?
+    assert ir.contains("[i32 ptrtoint (ptr @init to i32), i32 1], section \".esp_system_init_fn.101\", comdat, align 4")
+    assert ir.contains("$$r = comdat any") && ir.contains("@init = external global i8")
+}
+
+test "only esp32 takes a section, and the refusal names what asked" {
+    let symbol = placed_zero("s", ".rtc.data")
+    assert c_static_refusal(.XtensaEsp32, symbol) is .None
+    for target in [LlvmTarget.Wasm32Unknown, .Aarch64Linux, .Aarch64MacOs, .X86_64Windows] {
+        let .Some(why) = c_static_refusal(target, symbol) else { assert false; return }
+        assert why.contains("@c_static(\"s\", section: \".rtc.data\") is built for esp32 only")
+        let ir: str = ""
+        assert try { push_c_statics_ir(mut ir, target, [symbol.clone()])?; false } catch { BodyGap { .. } => true }
+        assert c_section_refusal(target, "export", blood.c_link_spell("f", blood.CLink { section: ".rtc.text" })) is .Some(_)
+        assert c_static_refusal(target, blood.ffi_static_symbol("s", [blood.StaticItem.Word { value: 0u32 }])) is .None
+        assert c_section_refusal(target, "export", "f") is .None
+    }
+}
+
 test "an asm template names only its own operands and can't end its string" {
     assert blood.asm_template_ok("rsr.prid %0", 1u64)
     assert blood.asm_template_ok("memw ; mov %0, %3 ; s32c1i %0, %1, 0", 4u64)
@@ -102,6 +140,17 @@ test "an ESP32 C entry takes its body in line, and no other target's does" {
         let abi = for_function(m, mut e.memo.abi, f)
         let ir = emit_export_wrapper_at(m, mut e, target, f, abi, "@body", "u", "on_timer", StepCount.Off, [], RtMode.Library)?
         assert ir.contains("@body(i32 %p0)$ESP_ENTRY_CALL_ATTRS\n") == target_is_esp_idf(target)
+        assert !ir.contains("section") && !ir.contains("no-jump-tables")
+        // A placed entry has no tables, which would be in flash, and its body is beside it.
+        let placed = f.clone()
+        placed.export_name = Option.Some(blood.c_link_spell("on_timer", blood.CLink { section: ".rtc.text.t" }))
+        let there = emit_export_wrapper_at(m, mut e, target, placed, abi, "@body", "u", "on_timer", StepCount.Off, [], RtMode.Library)?
+        assert there.contains("\"no-jump-tables\"=\"true\" section \".rtc.text.t\" {")
+        let label = "${FN_SYMBOL_PREFIX}app.on_timer$$0"
+        if target_is_esp_idf(target) {
+            assert esp_idf_section(target, placed, label) == " \"no-jump-tables\"=\"true\" section \".rtc.text.t.on_timer\""
+        }
+        assert esp_idf_section(target, f, label) == ""
         assert ir.contains("@body(i32 %p0)") && ir.contains("alwaysinline") == target_is_esp_idf(target)
     }
 }

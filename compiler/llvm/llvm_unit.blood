@@ -284,6 +284,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     body_def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
     if input.function.export_name is .Some(spelled) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
+        if c_section_refusal(target, "export", spelled) is .Some(reason) { fail BodyGap { reason } }
         let c_name = blood.c_link_name(spelled)
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?

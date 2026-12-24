@@ -150,11 +150,13 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
 /// Where ESP-IDF's linker fragments find a function: ldgen places code by the `.text.<name>` section
 /// `-ffunction-sections` gives a C function, so a package's own function gets that section under the
 /// Blood leaf name instead of one spelled with its content hash. An `@export`'s C entry has that section already.
+/// With a `section`, the body Blood calls goes beside the entry in a section of its own, `<section>.<name>`,
+/// which linker scripts gather with it and `--gc-sections` drops when nothing calls it.
 /// The standard library's functions keep their own. `""` on every other target.
 priv fn esp_idf_section(target: LlvmTarget, f: BirFunction, fn_sym: str) -> str {
     if !target_is_esp_idf(target) { return "" }
     // The C entry has its symbol's own section and takes this body in line ([[export_emit_call_and_ret]]).
-    if f.export_name is Option.Some { return "" }
+    if f.export_name is Option.Some(spelled) { return export_section(f, ".${blood.c_link_name(spelled)}") }
     let label = fn_sym[(FN_SYMBOL_PREFIX.len)..fn_sym.len()]
     let end = label.find("$$") ?? return ""
     if label.starts_with("std.") { return "" }
