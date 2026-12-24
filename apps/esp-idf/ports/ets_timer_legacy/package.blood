@@ -1,0 +1,2 @@
+/// `components/esp_timer/src/ets_timer_legacy.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "ets_timer_legacy", entry: "ets_timer_legacy.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,12 @@
+# The functions ets_timer_legacy.c marks IRAM_ATTR, and the os_timer_* names, which in C are aliases of them.
+# blood_ets_timer_arm is the body both arming functions share.
+[mapping:blood_ets_timer_legacy]
+archive: libesp_timer.a
+entries:
+    ets_timer_legacy: blood_ets_timer_arm (noflash)
+    ets_timer_legacy: ets_timer_arm (noflash)
+    ets_timer_legacy: ets_timer_arm_us (noflash)
+    ets_timer_legacy: ets_timer_disarm (noflash)
+    ets_timer_legacy: os_timer_arm (noflash)
+    ets_timer_legacy: os_timer_arm_us (noflash)
+    ets_timer_legacy: os_timer_disarm (noflash)

@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: 2010-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/ets_timer_legacy.c.
+
+/// The timers the Wi-Fi and Bluetooth libraries use, on top of esp_timer: every function
+/// `components/esp_timer/src/ets_timer_legacy.c` exports. Each has a second name, `os_timer_*`, which C
+/// makes an alias; here it is a function that does the same.
+///
+/// Arming and disarming run with the flash cache off: `linker.lf` puts them in IRAM.
+namespace ets_timer_legacy;
+
+/// `ETSTimer`, by byte offset. As in C, `timer_arg` holds the esp_timer, and `timer_expire` a mark that
+/// says the structure has been set up.
+priv const MARK: u32 = 4
+priv const TIMER: u32 = 16
+priv const WORDS: u32 = 5
+priv const MARKED: u32 = 0x1212_1212
+
+/// `esp_timer_create_args_t`; the last word is `skip_unhandled_events` and its padding.
+@repr(C) @derive(Copy)
+pub struct Create { callback: u32, arg: u32, dispatch: u32, name: u32, skip: u32 }
+
+priv extern service Timer {
+    fn create(args: Create, out: u32) -> i32 = "esp_timer_create";
+    fn start_once(timer: u32, us: u64) -> i32 = "esp_timer_start_once";
+    fn start_periodic(timer: u32, us: u64) -> i32 = "esp_timer_start_periodic";
+    fn stop(timer: u32) -> i32 = "esp_timer_stop";
+    fn delete(timer: u32) -> i32 = "esp_timer_delete";
+    /// `"ETSTimer"`. A `CStr` in a `@repr(C)` struct takes 16 bytes here, where C's pointer takes 4.
+    @c_static("blood_ets_timer_name", init: [0x54535445, 0x72656D69, 0], const: true) fn name() -> std.ffi.Ptr<u32>;
+}
+
+/// This file's own functions, called by name: whatever the compiler inlines, `linker.lf` finds each one.
+priv extern service Own {
+    fn setfn(timer: u32, callback: u32, arg: u32) = "ets_timer_setfn";
+    fn arm(timer: u32, us: u64, repeat: bool, line: i32) = "blood_ets_timer_arm";
+    fn done(timer: u32) = "ets_timer_done";
+    fn disarm(timer: u32) = "ets_timer_disarm";
+}
+
+@inline @overflow(wrap)
+priv fn get(timer: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(timer + field) }
+@inline @overflow(wrap)
+priv fn set(timer: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(timer + field, value) }
+
+@export("ets_timer_setfn")
+@overflow(wrap)
+pub fn ets_setfn(timer: u32, callback: u32, arg: u32) {
+    provide { std.Unsafe, Timer, idf.Libc } {
+        if get(timer, MARK) != MARKED {
+            for i in 0..WORDS { set(timer, 4 * i, 0) }
+            set(timer, MARK, MARKED)
+        }
+        if get(timer, TIMER) == 0 {
+            let args = Create { callback, arg, dispatch: 0, name: Timer.name().raw().to_u32(), skip: 0 }
+            idf.check_error(Timer.create(args, timer + TIMER), c"/IDF/components/esp_timer/src/ets_timer_legacy.c", 78, c"ets_timer_setfn",
+                c"esp_timer_create(&create_args, (esp_timer_handle_t*) & (ptimer->timer_arg))")
+        }
+    }
+}
+
+/// `line` is where C's `assert` is, in one of two functions that differ in the unit of time; the check of
+/// what starting the timer returned is 3 or 5 lines below it.
+priv const MS: i32 = 96
+priv const US: i32 = 84
+@inline
+priv fn in_function(line: i32) -> std.ffi.CStr { if line == MS { c"ets_timer_arm" } else { c"ets_timer_arm_us" } }
+
+@export("blood_ets_timer_arm")
+@overflow(wrap)
+pub fn arm(timer: u32, us: u64, repeat: bool, line: i32) {
+    provide { std.Unsafe, Timer, idf.Libc } {
+        idf.check(get(timer, MARK) == MARKED, c"ets_timer_legacy.c", line, in_function(line), c"timer_initialized(ptimer)")
+        let _ = Timer.stop(get(timer, TIMER))
+        if repeat {
+            idf.check_error(Timer.start_periodic(get(timer, TIMER), us), c"/IDF/components/esp_timer/src/ets_timer_legacy.c", line + 5, in_function(line), c"esp_timer_start_periodic(ESP_TIMER(ptimer), time_us)")
+        } else {
+            idf.check_error(Timer.start_once(get(timer, TIMER), us), c"/IDF/components/esp_timer/src/ets_timer_legacy.c", line + 3, in_function(line), c"esp_timer_start_once(ESP_TIMER(ptimer), time_us)")
+        }
+    }
+}
+
+@export("ets_timer_arm_us")
+pub fn ets_arm_us(timer: u32, us: u32, repeat: bool) { provide { Own } { Own.arm(timer, us.to_u64(), repeat, US) } }
+@export("ets_timer_arm")
+@overflow(wrap)
+pub fn ets_arm(timer: u32, ms: u32, repeat: bool) { provide { Own } { Own.arm(timer, 1000 * ms.to_u64(), repeat, MS) } }
+
+@export("ets_timer_done")
+pub fn ets_done(timer: u32) {
+    provide { std.Unsafe, Timer } {
+        if get(timer, MARK) == MARKED {
+            let _ = Timer.delete(get(timer, TIMER))
+            set(timer, TIMER, 0)
+            set(timer, MARK, 0)
+        }
+    }
+}
+
+@export("ets_timer_disarm")
+pub fn ets_disarm(timer: u32) {
+    provide { std.Unsafe, Timer } {
+        if get(timer, MARK) == MARKED { let _ = Timer.stop(get(timer, TIMER)) }
+    }
+}
+
+@export("ets_timer_init")
+pub fn ets_init() {}
+@export("ets_timer_deinit")
+pub fn ets_deinit() {}
+
+@export("os_timer_setfn")
+pub fn os_setfn(timer: u32, callback: u32, arg: u32) { provide { Own } { Own.setfn(timer, callback, arg) } }
+@export("os_timer_arm_us")
+pub fn os_arm_us(timer: u32, us: u32, repeat: bool) { provide { Own } { Own.arm(timer, us.to_u64(), repeat, US) } }
+@export("os_timer_arm")
+@overflow(wrap)
+pub fn os_arm(timer: u32, ms: u32, repeat: bool) { provide { Own } { Own.arm(timer, 1000 * ms.to_u64(), repeat, MS) } }
+@export("os_timer_done")
+pub fn os_done(timer: u32) { provide { Own } { Own.done(timer) } }
+@export("os_timer_disarm")
+pub fn os_disarm(timer: u32) { provide { Own } { Own.disarm(timer) } }
+
+pub fn root() {}
