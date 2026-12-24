@@ -1,0 +1,2 @@
+/// `components/esp_event/esp_event.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_event", entry: "esp_event.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

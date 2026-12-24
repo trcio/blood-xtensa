@@ -1,0 +1,935 @@
+// SPDX-FileCopyrightText: 2018-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_event/esp_event.c.
+
+/// Event loops: every function `components/esp_event/esp_event.c` exports.
+///
+/// A loop is a queue of posts and three levels of singly linked lists. Each loop node holds handlers of
+/// every event and a list of bases; each base holds handlers of every event with that base and a list of
+/// ids; each id holds its handlers. A handler of a wider kind that is registered after narrower ones opens
+/// a new node behind them, so walking the lists front to back runs the handlers in the order they came.
+///
+/// A handler may unregister itself or another while the loop walks these lists. It is then only marked, and
+/// a post to the loop itself, of the base [[Os.cleanup]], takes it out before the next walk.
+///
+/// `esp_event`'s tests read these structs, so `layout.c` holds gcc to every offset. `esp_event_isr_post_to`
+/// runs with the flash cache off: `esp_event`'s own `linker.lf` puts it in IRAM by its name, and what it
+/// calls from this file is inlined into it.
+namespace esp_event;
+
+priv const PROFILING: bool = sdkconfig.ESP_EVENT_LOOP_PROFILING != 0
+priv const FROM_ISR: bool = sdkconfig.ESP_EVENT_POST_FROM_ISR != 0
+
+/// `esp_event_loop_instance_t`, by byte offset. The last three are there for profiling only.
+priv const LOOP_NAME: u32 = 0
+priv const LOOP_QUEUE: u32 = 4
+priv const LOOP_TASK: u32 = 8
+priv const LOOP_RUNNING: u32 = 12
+priv const LOOP_MUTEX: u32 = 16
+priv const LOOP_NODES: u32 = 20
+priv const LOOP_RECEIVED: u32 = 24
+priv const LOOP_DROPPED: u32 = 28
+priv const LOOP_NEXT: u32 = 32
+priv const LOOP_BYTES: u32 = if sdkconfig.ESP_EVENT_LOOP_PROFILING != 0 { 36 } else { 24 }
+
+/// `esp_event_loop_node_t`.
+priv const NODE_HANDLERS: u32 = 0
+priv const NODE_BASES: u32 = 4
+priv const NODE_NEXT: u32 = 8
+priv const NODE_BYTES: u32 = 12
+
+/// `esp_event_base_node_t`.
+priv const BASE: u32 = 0
+priv const BASE_HANDLERS: u32 = 4
+priv const BASE_IDS: u32 = 8
+priv const BASE_NEXT: u32 = 12
+priv const BASE_BYTES: u32 = 16
+
+/// `esp_event_id_node_t`.
+priv const ID: u32 = 0
+priv const ID_HANDLERS: u32 = 4
+priv const ID_NEXT: u32 = 8
+priv const ID_BYTES: u32 = 12
+
+/// `esp_event_handler_node_t`, whose count and time are there for profiling only.
+priv const HANDLER_CONTEXT: u32 = 0
+priv const HANDLER_INVOKED: u32 = 4
+priv const HANDLER_TIME: u32 = 8
+priv const HANDLER_NEXT: u32 = if sdkconfig.ESP_EVENT_LOOP_PROFILING != 0 { 16 } else { 4 }
+priv const HANDLER_GONE: u32 = HANDLER_NEXT + 4
+priv const HANDLER_BYTES: u32 = if sdkconfig.ESP_EVENT_LOOP_PROFILING != 0 { 24 } else { 12 }
+
+/// `esp_event_handler_instance_context_t`: the function and its argument.
+priv const FUNCTION: u32 = 0
+priv const ARGUMENT: u32 = 4
+priv const CONTEXT_BYTES: u32 = 8
+
+/// `esp_event_loop_args_t`.
+priv const ARGS_QUEUE: u32 = 0
+priv const ARGS_NAME: u32 = 4
+priv const ARGS_PRIORITY: u32 = 8
+priv const ARGS_STACK: u32 = 12
+priv const ARGS_CORE: u32 = 16
+
+/// `esp_event_remove_handler_context_t`: which handler to take out, the data of a clean-up post. `context`
+/// belongs to the request itself when `legacy`: it names a function, not a registration.
+@repr(C) @derive(Copy)
+pub struct Removal { event_loop: u32, base: u32, id: i32, context: u32, legacy: bool }
+priv const REMOVAL_LOOP: u32 = 0
+priv const REMOVAL_BASE: u32 = 4
+priv const REMOVAL_ID: u32 = 8
+priv const REMOVAL_CONTEXT: u32 = 12
+priv const REMOVAL_LEGACY: u32 = 16
+priv const REMOVAL_BYTES: u32 = 20
+
+/// `esp_event_post_instance_t` with `CONFIG_ESP_EVENT_POST_FROM_ISR`: `data` is the address of a copy on
+/// the heap when [[ALLOCATED]], the data itself when only [[SET]]. Those are C's two `bool`s, in one word.
+@repr(C) @derive(Copy)
+pub struct Post { flags: u32, base: u32, id: i32, data: u32 }
+priv const ALLOCATED: u32 = 1
+priv const SET: u32 = 1 << 8
+/// The same without that option, where `data` is always an address.
+@repr(C) @derive(Copy)
+pub struct ShortPost { base: u32, id: i32, data: u32 }
+priv const POST_BYTES: u32 = if sdkconfig.ESP_EVENT_POST_FROM_ISR != 0 { 16 } else { 12 }
+
+/// `ESP_EVENT_ANY_BASE` and `ESP_EVENT_ANY_ID`.
+priv const ANY_BASE: u32 = 0
+priv const ANY_ID: i32 = -1
+/// `ESP_FAIL` and `ESP_ERR_TIMEOUT`.
+priv const FAILED: i32 = -1
+priv const TIMEOUT: i32 = 0x107
+
+priv extern service Os {
+    /// `esp_event_any_base` and `esp_event_handler_cleanup`, the strings "any" and "cleanup". Bases are
+    /// told apart by address, so each has one.
+    @c_static("blood_event_any_base", init: [0x0079_6E61], const: true) fn any() -> std.ffi.Ptr<u32>;
+    @c_static("blood_event_cleanup", init: [0x6165_6C63, 0x0070_756E], const: true) fn cleanup() -> std.ffi.Ptr<u32>;
+    /// The names "" and "none", which a loop without a task has and is listed under. Statics and no literals,
+    /// because asking a `CStr` for its address brings in the runtime's arena checks.
+    @c_static("blood_event_no_name", init: [0], const: true) fn nameless() -> std.ffi.Ptr<u32>;
+    @c_static("blood_event_no_task", init: [0x656E_6F6E, 0], const: true) fn taskless() -> std.ffi.Ptr<u32>;
+    /// Every loop there is, the newest first, and the spinlock over the list. For profiling only.
+    @c_static("blood_event_loops", init: [0]) fn loops() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_event_loops_lock", init: [0xB33F_FFFF, 0]) fn loops_lock() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_event_loop_task") fn run_task() -> std.ffi.CFn<u64>;
+    fn run(event_loop: u32, ticks: u32) -> i32 = "esp_event_loop_run";
+    fn queue_create(length: u32, item: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn queue_delete(queue: u32) = "vQueueDelete";
+    fn receive(queue: u32, mut post: Post, ticks: u32) -> i32 = "xQueueReceive";
+    fn receive_short(queue: u32, mut post: ShortPost, ticks: u32) -> i32 = "xQueueReceive";
+    fn send(queue: u32, post: Post, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn send_short(queue: u32, post: ShortPost, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn send_isr(queue: u32, post: Post, woken: u32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn task_create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 = "xTaskCreatePinnedToCore";
+    fn task_delete(task: u32) = "vTaskDelete";
+    fn task_suspend(task: u32) = "vTaskSuspend";
+    fn task() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn ticks() -> u32 = "xTaskGetTickCount";
+    fn microseconds() -> i64 = "esp_timer_get_time";
+    fn copy_removal(to: u32, from: Removal, bytes: u32) -> u32 = "memcpy";
+    fn copy_word(mut to: u32, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn trace_run(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, base: u32, id: i32, function: u32, context: u32, event_loop: u32) = "esp_log_write";
+    fn trace_unhandled(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, base: u32, id: i32, event_loop: u32) = "esp_log_write";
+}
+
+/// What `esp_event_dump` prints with: its text goes to a buffer first, then to the file as its format.
+priv extern service Print {
+    fn loop_line(to: u32, room: u32, format: std.ffi.CStr, ...event_loop: u32, name: u32, received: u32, dropped: u32) -> i32 = "snprintf";
+    fn any_line(to: u32, room: u32, format: std.ffi.CStr, ...function: u32, invoked: u32, time: i64) -> i32 = "snprintf";
+    fn base_line(to: u32, room: u32, format: std.ffi.CStr, ...function: u32, base: u32, invoked: u32, time: i64) -> i32 = "snprintf";
+    fn id_line(to: u32, room: u32, format: std.ffi.CStr, ...function: u32, base: u32, id: i32, invoked: u32, time: i64) -> i32 = "snprintf";
+    fn plain_line(to: u32, room: u32, format: std.ffi.CStr) -> i32 = "snprintf";
+    fn out(file: u32, format: u32) -> i32 = "fprintf";
+}
+
+priv extern service Callback {
+    @indirect fn run(function: u64, arg: u32, base: u32, id: i32, data: u32);
+    /// The same, with the address of the event's one word of data.
+    @indirect fn run_word(function: u64, arg: u32, base: u32, id: i32, mut data: u32);
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"esp_event.c", line, func, expr) }
+
+/// `ESP_LOGE(TAG, text)`. In line, unlike [[idf.log_error]]: a function that is handed a `CStr` checks it, and
+/// nothing else here needs the runtime that check brings.
+@inline(always)
+priv fn complain(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.text(idf.ERROR, c"event", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"event", text)
+    }
+}
+
+/// `ESP_LOGE` and `ESP_LOGD` of a line that ends in an address: `format` and `colored` are the whole line,
+/// without and with `CONFIG_LOG_COLORS`.
+@inline(always)
+priv fn log_address(level: u32, format: std.ffi.CStr, colored: std.ffi.CStr, at: u32) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= level { idf.Log.number(level, c"event", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"event", at) }
+}
+
+@inline
+priv fn any_base() -> u32 needs { Os } { Os.any().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn take(event_loop: u32) needs { std.Unsafe, idf.Semaphore } { let _ = idf.Semaphore.take_recursive(idf.load(event_loop + LOOP_MUTEX), idf.FOREVER) }
+@inline @overflow(wrap)
+priv fn give(event_loop: u32) needs { std.Unsafe, idf.Semaphore } { let _ = idf.Semaphore.give_recursive(idf.load(event_loop + LOOP_MUTEX)) }
+
+/// Whether the handler at `node` is the one `context` names: by its function when `legacy`, else as the
+/// registration itself.
+@inline @overflow(wrap)
+priv fn is_handler(node: u32, context: u32, legacy: bool) -> bool needs { std.Unsafe } {
+    let own = idf.load(node + HANDLER_CONTEXT)
+    if legacy { idf.load(own + FUNCTION) == idf.load(context + FUNCTION) } else { own == context }
+}
+
+/// `atomic_fetch_add(at, 1)`.
+@inline
+priv fn count(at: u32) needs { std.Unsafe, idf.Cpu } {
+    let seen = idf.load(at)
+    while !idf.exchange(at, seen, seen.wrapping_add(1)) { seen = idf.load(at) }
+}
+
+// Registering
+
+/// Adds a handler to the list at `head`. The same function twice on one list only changes its argument,
+/// when `legacy`. The registration's address goes to `out`, unless that is 0.
+@overflow(wrap)
+priv fn add_handler(head: u32, function: u32, arg: u32, out: u32, legacy: bool) -> i32 needs { std.Unsafe, idf.Libc, idf.Log } {
+    let node = idf.Libc.calloc_r(0, 1, HANDLER_BYTES)
+    if node == 0 { return idf.NO_MEM }
+    let context = idf.Libc.calloc_r(0, 1, CONTEXT_BYTES)
+    if context == 0 {
+        idf.Libc.free(node)
+        return idf.NO_MEM
+    }
+    idf.store(context + FUNCTION, function)
+    idf.store(context + ARGUMENT, arg)
+    idf.store(node + HANDLER_CONTEXT, context)
+    let link = head
+    while idf.load(link) != 0 {
+        let at = idf.load(link)
+        let own = idf.load(at + HANDLER_CONTEXT)
+        if legacy && idf.load(own + FUNCTION) == function {
+            idf.store(own + ARGUMENT, arg)
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+                idf.Log.text(idf.WARN, c"event", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"event", c"handler already registered, overwriting")
+            }
+            idf.Libc.free(node)
+            idf.Libc.free(context)
+            return idf.OK
+        }
+        link = at + HANDLER_NEXT
+    }
+    idf.store(link, node)
+    if out != 0 { idf.store(out, context) }
+    idf.OK
+}
+
+/// Adds one to the base at `at`.
+@overflow(wrap)
+priv fn add_to_base(at: u32, id: i32, function: u32, arg: u32, out: u32, legacy: bool) -> i32 needs { std.Unsafe, idf.Libc, idf.Log } {
+    if id == ANY_ID { return add_handler(at + BASE_HANDLERS, function, arg, out, legacy) }
+    let link = at + BASE_IDS
+    let found: u32 = 0
+    while idf.load(link) != 0 {
+        let event = idf.load(link)
+        if idf.load_i32(event + ID) == id { found = event }
+        link = event + ID_NEXT
+    }
+    if found != 0 { return add_handler(found + ID_HANDLERS, function, arg, out, legacy) }
+    let event = idf.Libc.calloc_r(0, 1, ID_BYTES)
+    if event == 0 {
+        complain(c"alloc for new id node failed")
+        return idf.NO_MEM
+    }
+    idf.store_i32(event + ID, id)
+    let e = add_handler(event + ID_HANDLERS, function, arg, out, legacy)
+    if e == idf.OK { idf.store(link, event) } else { idf.Libc.free(event) }
+    e
+}
+
+/// Adds one to the loop node at `node`.
+@overflow(wrap)
+priv fn add_to_node(node: u32, base: u32, id: i32, function: u32, arg: u32, out: u32, legacy: bool) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    if base == any_base() && id == ANY_ID { return add_handler(node + NODE_HANDLERS, function, arg, out, legacy) }
+    let link = node + NODE_BASES
+    let (found, last): (u32, u32) = (0, 0)
+    while idf.load(link) != 0 {
+        last = idf.load(link)
+        if idf.load(last + BASE) == base { found = last }
+        link = last + BASE_NEXT
+    }
+    // A handler of every id goes behind the ids there already, in a node of its own, so that it runs after
+    // their handlers. As in C, ids under the last base count too, whichever base that is.
+    let behind = id == ANY_ID && found != 0 && (idf.load(found + BASE_IDS) != 0 || idf.load(last + BASE) != base && idf.load(last + BASE_IDS) != 0)
+    if found != 0 && !behind { return add_to_base(found, id, function, arg, out, legacy) }
+    let made = idf.Libc.calloc_r(0, 1, BASE_BYTES)
+    if made == 0 {
+        complain(c"alloc mem for new base node failed")
+        return idf.NO_MEM
+    }
+    idf.store(made + BASE, base)
+    let e = add_to_base(made, id, function, arg, out, legacy)
+    if e == idf.OK { idf.store(link, made) } else { idf.Libc.free(made) }
+    e
+}
+
+/// C declares this one and [[unregister_internal]] in no header, but exports them.
+@export("esp_event_handler_register_with_internal")
+@overflow(wrap)
+pub fn register_internal(event_loop: u32, given: u32, id: i32, function: u32, arg: u32, out: u32, legacy: bool) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Semaphore, idf.Log } {
+        check(event_loop != 0, 787, c"esp_event_handler_register_with_internal", c"event_loop")
+        check(function != 0, 788, c"esp_event_handler_register_with_internal", c"event_handler")
+        if given == ANY_BASE && id != ANY_ID {
+            complain(c"registering to any event base with specific id unsupported")
+            return idf.INVALID_ARG
+        }
+        let base = if given == ANY_BASE { any_base() } else { given }
+        take(event_loop)
+        let last: u32 = 0
+        let link = event_loop + LOOP_NODES
+        while idf.load(link) != 0 {
+            last = idf.load(link)
+            link = last + NODE_NEXT
+        }
+        let e: i32 = idf.OK
+        if last == 0 || idf.load(last + NODE_BASES) != 0 && base == any_base() && id == ANY_ID {
+            let node = idf.Libc.calloc_r(0, 1, NODE_BYTES)
+            if node == 0 {
+                complain(c"alloc for new loop node failed")
+                e = idf.NO_MEM
+            } else {
+                e = add_to_node(node, base, id, function, arg, out, legacy)
+                if e == idf.OK { idf.store(link, node) } else { idf.Libc.free(node) }
+            }
+        } else {
+            e = add_to_node(last, base, id, function, arg, out, legacy)
+        }
+        give(event_loop)
+        e
+    }
+}
+
+priv extern service Internal {
+    fn register(event_loop: u32, base: u32, id: i32, function: u32, arg: u32, out: u32, legacy: bool) -> i32 = "esp_event_handler_register_with_internal";
+    fn unregister(event_loop: u32, base: u32, id: i32, context: u32, legacy: bool) -> i32 = "esp_event_handler_unregister_with_internal";
+    /// The same, with the address of a context in the caller's frame.
+    fn unregister_function(event_loop: u32, base: u32, id: i32, context: Context, legacy: bool) -> i32 = "esp_event_handler_unregister_with_internal";
+}
+
+/// `esp_event_handler_instance_context_t`.
+@repr(C) @derive(Copy)
+pub struct Context { function: u32, arg: u32 }
+
+@export("esp_event_handler_register_with")
+pub fn register(event_loop: u32, base: u32, id: i32, function: u32, arg: u32) -> i32 { provide { Internal } { Internal.register(event_loop, base, id, function, arg, 0, true) } }
+
+@export("esp_event_handler_instance_register_with")
+pub fn register_instance(event_loop: u32, base: u32, id: i32, function: u32, arg: u32, out: u32) -> i32 {
+    provide { Internal } { Internal.register(event_loop, base, id, function, arg, out, false) }
+}
+
+// Unregistering. A node whose lists are both empty goes with its last handler.
+
+/// Takes the handler `context` names out of the list at `head` and frees it. Whether it was there.
+@overflow(wrap)
+priv fn remove_handler(head: u32, context: u32, legacy: bool) -> bool needs { std.Unsafe, idf.Libc } {
+    let link = head
+    while idf.load(link) != 0 {
+        let at = idf.load(link)
+        if is_handler(at, context, legacy) {
+            idf.store(link, idf.load(at + HANDLER_NEXT))
+            idf.Libc.free(idf.load(at + HANDLER_CONTEXT))
+            idf.Libc.free(at)
+            return true
+        }
+        link = at + HANDLER_NEXT
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn remove_from_base(at: u32, id: i32, context: u32, legacy: bool) -> bool needs { std.Unsafe, idf.Libc } {
+    if id == ANY_ID { return remove_handler(at + BASE_HANDLERS, context, legacy) }
+    let link = at + BASE_IDS
+    while idf.load(link) != 0 {
+        let event = idf.load(link)
+        if idf.load_i32(event + ID) == id && remove_handler(event + ID_HANDLERS, context, legacy) {
+            if idf.load(event + ID_HANDLERS) == 0 {
+                idf.store(link, idf.load(event + ID_NEXT))
+                idf.Libc.free(event)
+            }
+            return true
+        }
+        link = event + ID_NEXT
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn remove_from_node(node: u32, base: u32, id: i32, context: u32, legacy: bool) -> bool needs { std.Unsafe, Os, idf.Libc } {
+    if base == any_base() && id == ANY_ID { return remove_handler(node + NODE_HANDLERS, context, legacy) }
+    let link = node + NODE_BASES
+    while idf.load(link) != 0 {
+        let at = idf.load(link)
+        if idf.load(at + BASE) == base && remove_from_base(at, id, context, legacy) {
+            if idf.load(at + BASE_HANDLERS) == 0 && idf.load(at + BASE_IDS) == 0 {
+                idf.store(link, idf.load(at + BASE_NEXT))
+                idf.Libc.free(at)
+            }
+            return true
+        }
+        link = at + BASE_NEXT
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn remove(r: Removal) -> i32 needs { std.Unsafe, Os, idf.Libc } {
+    let link = r.event_loop + LOOP_NODES
+    while idf.load(link) != 0 {
+        let node = idf.load(link)
+        if remove_from_node(node, r.base, r.id, r.context, r.legacy) {
+            if idf.load(node + NODE_BASES) == 0 && idf.load(node + NODE_HANDLERS) == 0 {
+                idf.store(link, idf.load(node + NODE_NEXT))
+                idf.Libc.free(node)
+            }
+            return idf.OK
+        }
+        link = node + NODE_NEXT
+    }
+    idf.NOT_FOUND
+}
+
+/// Frees every handler on the list at `head`.
+@overflow(wrap)
+priv fn remove_handlers(head: u32) needs { std.Unsafe, idf.Libc } {
+    while idf.load(head) != 0 {
+        let at = idf.load(head)
+        idf.store(head, idf.load(at + HANDLER_NEXT))
+        idf.Libc.free(idf.load(at + HANDLER_CONTEXT))
+        idf.Libc.free(at)
+    }
+}
+
+/// Frees every node of the loop, and every handler.
+@overflow(wrap)
+priv fn remove_all(event_loop: u32) needs { std.Unsafe, idf.Libc } {
+    while idf.load(event_loop + LOOP_NODES) != 0 {
+        let node = idf.load(event_loop + LOOP_NODES)
+        remove_handlers(node + NODE_HANDLERS)
+        while idf.load(node + NODE_BASES) != 0 {
+            let at = idf.load(node + NODE_BASES)
+            remove_handlers(at + BASE_HANDLERS)
+            while idf.load(at + BASE_IDS) != 0 {
+                let event = idf.load(at + BASE_IDS)
+                remove_handlers(event + ID_HANDLERS)
+                idf.store(at + BASE_IDS, idf.load(event + ID_NEXT))
+                idf.Libc.free(event)
+            }
+            idf.store(node + NODE_BASES, idf.load(at + BASE_NEXT))
+            idf.Libc.free(at)
+        }
+        idf.store(event_loop + LOOP_NODES, idf.load(node + NODE_NEXT))
+        idf.Libc.free(node)
+    }
+}
+
+/// The handler `context` names on the list at `head`, or `otherwise`.
+@overflow(wrap)
+priv fn find_handler(head: u32, context: u32, legacy: bool, otherwise: u32) -> u32 needs { std.Unsafe } {
+    let at = idf.load(head)
+    while at != 0 {
+        if is_handler(at, context, legacy) { return at }
+        at = idf.load(at + HANDLER_NEXT)
+    }
+    otherwise
+}
+
+/// The handler a removal names, or 0. As in C it looks at the wider lists too, whatever the id, and a
+/// handler found under an id gives way to one found after it.
+@overflow(wrap)
+priv fn find(r: Removal) -> u32 needs { std.Unsafe } {
+    let found: u32 = 0
+    let node = idf.load(r.event_loop + LOOP_NODES)
+    while node != 0 {
+        found = find_handler(node + NODE_HANDLERS, r.context, r.legacy, found)
+        if found != 0 { return found }
+        let at = idf.load(node + NODE_BASES)
+        while at != 0 {
+            if idf.load(at + BASE) == r.base {
+                found = find_handler(at + BASE_HANDLERS, r.context, r.legacy, found)
+                if found != 0 { break }
+                let event = idf.load(at + BASE_IDS)
+                while event != 0 {
+                    if idf.load_i32(event + ID) == r.id { found = find_handler(event + ID_HANDLERS, r.context, r.legacy, found) }
+                    event = idf.load(event + ID_NEXT)
+                }
+            }
+            at = idf.load(at + BASE_NEXT)
+        }
+        node = idf.load(node + NODE_NEXT)
+    }
+    found
+}
+
+/// Marks the handler as gone and posts the removal to the loop. The caller holds the mutex, and the loop is
+/// running: this is a handler, or something it called.
+@overflow(wrap)
+priv fn remove_later(r: Removal) -> i32 needs { std.Unsafe, Os, Later, idf.Libc } {
+    let handler = find(r)
+    if handler == 0 { return idf.NOT_FOUND }
+    if idf.load_u8(handler + HANDLER_GONE) != 0 { return idf.OK }
+    idf.store_u8(handler + HANDLER_GONE, 1)
+    let request = r
+    if r.legacy {
+        let own = idf.Libc.calloc_r(0, 1, CONTEXT_BYTES)
+        if own == 0 { return idf.NO_MEM }
+        idf.store(own + ARGUMENT, idf.load(r.context + ARGUMENT))
+        idf.store(own + FUNCTION, idf.load(r.context + FUNCTION))
+        request = Removal { event_loop: r.event_loop, base: r.base, id: r.id, context: own, legacy: true }
+    }
+    Later.post(r.event_loop, Os.cleanup().raw().to_u32(), 0, request, REMOVAL_BYTES, idf.FOREVER)
+}
+
+priv extern service Later { fn post(event_loop: u32, base: u32, id: i32, data: Removal, bytes: u32, ticks: u32) -> i32 = "esp_event_post_to"; }
+
+@export("esp_event_handler_unregister_with_internal")
+@overflow(wrap)
+pub fn unregister_internal(event_loop: u32, given: u32, id: i32, context: u32, legacy: bool) -> i32 {
+    provide { std.Unsafe, Os, Later, idf.Libc, idf.Semaphore, idf.Log } {
+        check(event_loop != 0, 862, c"esp_event_handler_unregister_with_internal", c"event_loop")
+        check(context != 0, 863, c"esp_event_handler_unregister_with_internal", c"handler_ctx")
+        if given == ANY_BASE && id != ANY_ID {
+            complain(c"unregistering to any event base with specific id unsupported")
+            return idf.INVALID_ARG
+        }
+        let r = Removal { event_loop: event_loop, base: if given == ANY_BASE { any_base() } else { given }, id: id, context: context, legacy: legacy }
+        // Not the recursive call: it fails when this task holds the mutex already, which means the loop is
+        // walking its lists further up the stack.
+        if idf.Semaphore.take(idf.load(event_loop + LOOP_MUTEX), 0) == idf.TRUE {
+            let e = remove(r)
+            let _ = idf.give(idf.load(event_loop + LOOP_MUTEX))
+            e
+        } else {
+            take(event_loop)
+            let e = remove_later(r)
+            give(event_loop)
+            e
+        }
+    }
+}
+
+@export("esp_event_handler_unregister_with")
+pub fn unregister(event_loop: u32, base: u32, id: i32, function: u32) -> i32 {
+    provide { Internal } { Internal.unregister_function(event_loop, base, id, Context { function: function, arg: 0 }, true) }
+}
+
+@export("esp_event_handler_instance_unregister_with")
+pub fn unregister_instance(event_loop: u32, base: u32, id: i32, context: u32) -> i32 {
+    provide { Internal } { if context == 0 { idf.INVALID_ARG } else { Internal.unregister(event_loop, base, id, context, false) } }
+}
+
+// Posting and running
+
+@inline @overflow(wrap)
+priv fn receive(event_loop: u32, mut post: Post, ticks: u32) -> bool needs { std.Unsafe, Os } {
+    let queue = idf.load(event_loop + LOOP_QUEUE)
+    if FROM_ISR { return Os.receive(queue, mut post, ticks) == idf.TRUE }
+    let short = ShortPost { base: 0, id: 0, data: 0 }
+    let got = Os.receive_short(queue, mut short, ticks) == idf.TRUE
+    post = Post { flags: if short.data != 0 { ALLOCATED | SET } else { 0 }, base: short.base, id: short.id, data: short.data }
+    got
+}
+
+@inline @overflow(wrap)
+priv fn send(event_loop: u32, post: Post, ticks: u32) -> bool needs { std.Unsafe, Os } {
+    let queue = idf.load(event_loop + LOOP_QUEUE)
+    if FROM_ISR { return Os.send(queue, post, ticks, 0) == idf.TRUE }
+    Os.send_short(queue, ShortPost { base: post.base, id: post.id, data: post.data }, ticks, 0) == idf.TRUE
+}
+
+/// Runs one handler. Data that is a word in the post is copied for each, so no handler sees what another
+/// made of it.
+@overflow(wrap)
+priv fn execute(event_loop: u32, handler: u32, post: Post) needs { std.Unsafe, Os, Callback, idf.Libc, idf.Log } {
+    let context = idf.load(handler + HANDLER_CONTEXT)
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+        Os.trace_run(idf.DEBUG, c"event", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: running post %s:%ld with handler %p and context %p on loop %p\u{1b}[0m\n" } else { c"D (%lu) %s: running post %s:%ld with handler %p and context %p on loop %p\n" },
+            idf.Log.timestamp(), c"event", post.base, post.id, idf.load(context + FUNCTION), handler + HANDLER_CONTEXT, event_loop)
+    }
+    let start: i64 = if PROFILING { Os.microseconds() } else { 0 }
+    let function = idf.load(context + FUNCTION)
+    // Calling address 0 is the end of the program in C too, and registering it an assertion failure.
+    if function == 0 { idf.Libc.abort() }
+    let arg = idf.load(context + ARGUMENT)
+    if post.flags == SET {
+        let word = post.data
+        Callback.run_word(function.to_u64(), arg, post.base, post.id, mut word)
+    } else {
+        Callback.run(function.to_u64(), arg, post.base, post.id, if post.flags & SET != 0 { post.data } else { 0 })
+    }
+    if PROFILING {
+        let spent = Os.microseconds() - start
+        idf.store(handler + HANDLER_INVOKED, idf.load(handler + HANDLER_INVOKED) + 1)
+        idf.store_i64(handler + HANDLER_TIME, idf.load_i64(handler + HANDLER_TIME) + spent)
+    }
+}
+
+/// Runs the handlers on the list at `head`. Whether there were any.
+@overflow(wrap)
+priv fn execute_all(event_loop: u32, head: u32, post: Post) -> bool needs { std.Unsafe, Os, Callback, idf.Libc, idf.Log } {
+    let ran = false
+    let at = idf.load(head)
+    while at != 0 {
+        let next = idf.load(at + HANDLER_NEXT)
+        if idf.load_u8(at + HANDLER_GONE) == 0 {
+            execute(event_loop, at, post)
+            ran = true
+        }
+        at = next
+    }
+    ran
+}
+
+/// Runs every handler of the post, in the order they were registered. Whether there were any.
+@overflow(wrap)
+priv fn dispatch(event_loop: u32, post: Post) -> bool needs { std.Unsafe, Os, Callback, idf.Libc, idf.Log } {
+    let ran = false
+    let node = idf.load(event_loop + LOOP_NODES)
+    while node != 0 {
+        let next_node = idf.load(node + NODE_NEXT)
+        if execute_all(event_loop, node + NODE_HANDLERS, post) { ran = true }
+        let at = idf.load(node + NODE_BASES)
+        while at != 0 {
+            let next = idf.load(at + BASE_NEXT)
+            if idf.load(at + BASE) == post.base {
+                if execute_all(event_loop, at + BASE_HANDLERS, post) { ran = true }
+                let event = idf.load(at + BASE_IDS)
+                while event != 0 && idf.load_i32(event + ID) != post.id { event = idf.load(event + ID_NEXT) }
+                if event != 0 && execute_all(event_loop, event + ID_HANDLERS, post) { ran = true }
+            }
+            at = next
+        }
+        node = next_node
+    }
+    ran
+}
+
+@inline
+priv fn free_data(post: Post) needs { idf.Libc } { if post.flags & ALLOCATED != 0 { idf.Libc.free(post.data) } }
+
+@export("esp_event_loop_run")
+@overflow(wrap)
+pub fn run(event_loop: u32, ticks_to_run: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Semaphore, idf.Log } {
+        check(event_loop != 0, 631, c"esp_event_loop_run", c"event_loop")
+        let marker = Os.ticks()
+        let remaining = ticks_to_run.to_i64()
+        let post = Post { flags: 0, base: 0, id: 0, data: 0 }
+        while receive(event_loop, mut post, remaining.to_u32()) {
+            take(event_loop)
+            if post.base == Os.cleanup().raw().to_u32() {
+                let at = post.data
+                check(at != 0, 651, c"esp_event_loop_run", c"post.data.ptr != NULL")
+                let r = Removal { event_loop: idf.load(at + REMOVAL_LOOP), base: idf.load(at + REMOVAL_BASE), id: idf.load_i32(at + REMOVAL_ID), context: idf.load(at + REMOVAL_CONTEXT), legacy: idf.load_u8(at + REMOVAL_LEGACY) != 0 }
+                let _ = remove(r)
+                if r.legacy { idf.Libc.free(r.context) }
+            }
+            idf.store(event_loop + LOOP_RUNNING, Os.task())
+            let ran = provide { Callback } { dispatch(event_loop, post) }
+            free_data(post)
+            if ticks_to_run != idf.FOREVER {
+                let end = Os.ticks()
+                remaining -= (end - marker).to_i64()
+                if remaining <= 0 {
+                    // As in C, `running_task` stays set here.
+                    give(event_loop)
+                    break
+                }
+                marker = end
+            }
+            idf.store(event_loop + LOOP_RUNNING, 0)
+            give(event_loop)
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG && !ran {
+                Os.trace_unhandled(idf.DEBUG, c"event", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: no handlers have been registered for event %s:%ld posted to loop %p\u{1b}[0m\n" } else { c"D (%lu) %s: no handlers have been registered for event %s:%ld posted to loop %p\n" },
+                    idf.Log.timestamp(), c"event", post.base, post.id, event_loop)
+            }
+        }
+        idf.OK
+    }
+}
+
+/// What a loop's own task runs.
+@export("blood_event_loop_task")
+pub fn run_task(event_loop: u32) {
+    provide { Os, idf.Log } {
+        log_address(idf.DEBUG, c"D (%lu) %s: running task for loop %p\n", c"D (%lu) %s: running task for loop %p\u{1b}[0m\n", event_loop)
+        while Os.run(event_loop, idf.FOREVER) == idf.OK {}
+        log_address(idf.ERROR, c"E (%lu) %s: suspended task for loop %p\n", c"\u{1b}[0;31mE (%lu) %s: suspended task for loop %p\u{1b}[0m\n", event_loop)
+        Os.task_suspend(0)
+    }
+}
+
+@export("esp_event_post_to")
+@overflow(wrap)
+pub fn post_to(event_loop: u32, base: u32, id: i32, data: u32, bytes: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check(event_loop != 0, 915, c"esp_event_post_to", c"event_loop")
+        if base == ANY_BASE || id == ANY_ID { return idf.INVALID_ARG }
+        let own: u32 = 0
+        if data != 0 && bytes != 0 {
+            own = idf.Libc.calloc_r(0, 1, bytes)
+            if own == 0 { return idf.NO_MEM }
+            let _ = idf.Libc.copy(own, data, bytes)
+        }
+        let post = Post { flags: if own != 0 { ALLOCATED | SET } else { 0 }, base: base, id: id, data: own }
+        // A handler that waited for room in its own loop's queue would wait for ever.
+        let task = idf.load(event_loop + LOOP_TASK)
+        let sent = if task == 0 {
+            // Without a task of its own, the loop belongs to whoever runs it now.
+            if idf.Semaphore.take_recursive(idf.load(event_loop + LOOP_MUTEX), ticks) == idf.TRUE {
+                let runner = idf.load(event_loop + LOOP_RUNNING)
+                give(event_loop)
+                send(event_loop, post, if runner != Os.task() { ticks } else { 0 })
+            } else { false }
+        } else { send(event_loop, post, if task != Os.task() { ticks } else { 0 }) }
+        if !sent { free_data(post) }
+        if PROFILING { count(event_loop + (if sent { LOOP_RECEIVED } else { LOOP_DROPPED })) }
+        if sent { idf.OK } else { TIMEOUT }
+    }
+}
+
+/// Left out without `CONFIG_ESP_EVENT_POST_FROM_ISR`, as in C.
+@export("esp_event_isr_post_to")
+@overflow(wrap)
+pub fn post_isr_to(event_loop: u32, base: u32, id: i32, data: u32, bytes: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Cpu } {
+        check(event_loop != 0, 990, c"esp_event_isr_post_to", c"event_loop")
+        if base == ANY_BASE || id == ANY_ID || bytes > 4 { return idf.INVALID_ARG }
+        let word: u32 = 0
+        let set = data != 0 && bytes != 0
+        if set { let _ = Os.copy_word(mut word, data, bytes) }
+        let sent = Os.send_isr(idf.load(event_loop + LOOP_QUEUE), Post { flags: if set { SET } else { 0 }, base: base, id: id, data: word }, woken, 0) == idf.TRUE
+        if PROFILING { count(event_loop + (if sent { LOOP_RECEIVED } else { LOOP_DROPPED })) }
+        if sent { idf.OK } else { FAILED }
+    }
+}
+
+// Loops
+
+/// Undoes [[create]] halfway.
+@cold @overflow(wrap)
+priv fn give_up(event_loop: u32) needs { std.Unsafe, Os, idf.Libc } {
+    if idf.load(event_loop + LOOP_QUEUE) != 0 { Os.queue_delete(idf.load(event_loop + LOOP_QUEUE)) }
+    if idf.load(event_loop + LOOP_MUTEX) != 0 { Os.queue_delete(idf.load(event_loop + LOOP_MUTEX)) }
+    idf.Libc.free(event_loop)
+}
+
+/// `ESP_LOGE(TAG, text); return code;`
+@inline(always)
+priv fn refuse(code: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    complain(text)
+    code
+}
+
+@export("esp_event_loop_create")
+@overflow(wrap)
+pub fn create(args: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore, idf.Log } {
+        if args == 0 { return refuse(idf.INVALID_ARG, c"event_loop_args was NULL") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"event_loop was NULL") }
+        let event_loop = idf.Libc.calloc_r(0, 1, LOOP_BYTES)
+        if event_loop == 0 { return refuse(idf.NO_MEM, c"alloc for event loop failed") }
+        idf.store(event_loop + LOOP_QUEUE, Os.queue_create(idf.load(args + ARGS_QUEUE), POST_BYTES, 0))
+        if idf.load(event_loop + LOOP_QUEUE) == 0 {
+            give_up(event_loop)
+            return refuse(idf.NO_MEM, c"create event loop queue failed")
+        }
+        idf.store(event_loop + LOOP_MUTEX, idf.Semaphore.create_mutex(idf.RECURSIVE_MUTEX))
+        if idf.load(event_loop + LOOP_MUTEX) == 0 {
+            give_up(event_loop)
+            return refuse(idf.NO_MEM, c"create event loop mutex failed")
+        }
+        let name = idf.load(args + ARGS_NAME)
+        if name != 0 {
+            let made = Os.task_create(std.ffi.CFn.raw(Os.run_task()).to_u32(), name, idf.load(args + ARGS_STACK), event_loop, idf.load(args + ARGS_PRIORITY), event_loop + LOOP_TASK, idf.load(args + ARGS_CORE))
+            if made != idf.TRUE {
+            give_up(event_loop)
+            return refuse(FAILED, c"create task for loop failed")
+        }
+            idf.store(event_loop + LOOP_NAME, name)
+            log_address(idf.DEBUG, c"D (%lu) %s: created task for loop %p\n", c"D (%lu) %s: created task for loop %p\u{1b}[0m\n", event_loop)
+        } else {
+            idf.store(event_loop + LOOP_NAME, Os.nameless().raw().to_u32())
+            idf.store(event_loop + LOOP_TASK, 0)
+        }
+        idf.store(event_loop + LOOP_RUNNING, 0)
+        if PROFILING {
+            idf.enter_from_task(loops_lock())
+            idf.store(event_loop + LOOP_NEXT, idf.load(loops()))
+            idf.store(loops(), event_loop)
+            idf.exit_from_task(loops_lock())
+        }
+        idf.store(out, event_loop)
+        log_address(idf.DEBUG, c"D (%lu) %s: created event loop %p\n", c"D (%lu) %s: created event loop %p\u{1b}[0m\n", event_loop)
+        idf.OK
+    }
+}
+
+@inline
+priv fn loops() -> u32 needs { Os } { Os.loops().raw().to_u32() }
+@inline
+priv fn loops_lock() -> u32 needs { Os } { Os.loops_lock().raw().to_u32() }
+
+@export("esp_event_loop_delete")
+@overflow(wrap)
+pub fn delete(event_loop: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore, idf.Log } {
+        check(event_loop != 0, 740, c"esp_event_loop_delete", c"event_loop")
+        log_address(idf.DEBUG, c"D (%lu) %s: deleting loop %p\n", c"D (%lu) %s: deleting loop %p\u{1b}[0m\n", event_loop)
+        let mutex = idf.load(event_loop + LOOP_MUTEX)
+        take(event_loop)
+        if PROFILING {
+            idf.enter_from_task(loops_lock())
+            let link = loops()
+            while idf.load(link) != event_loop { link = idf.load(link) + LOOP_NEXT }
+            idf.store(link, idf.load(event_loop + LOOP_NEXT))
+            idf.exit_from_task(loops_lock())
+        }
+        if idf.load(event_loop + LOOP_TASK) != 0 { Os.task_delete(idf.load(event_loop + LOOP_TASK)) }
+        remove_all(event_loop)
+        let post = Post { flags: 0, base: 0, id: 0, data: 0 }
+        while receive(event_loop, mut post, 0) { free_data(post) }
+        Os.queue_delete(idf.load(event_loop + LOOP_QUEUE))
+        idf.Libc.free(event_loop)
+        let _ = idf.Semaphore.give_recursive(mutex)
+        Os.queue_delete(mutex)
+        idf.OK
+    }
+}
+
+// The dump, for profiling only
+
+@overflow(wrap)
+priv fn length(head: u32, next: u32) -> u32 needs { std.Unsafe } {
+    let (n, at): (u32, u32) = (0, idf.load(head))
+    while at != 0 {
+        n += 1
+        at = idf.load(at + next)
+    }
+    n
+}
+
+/// How much text there is to come, at most: `sizeof` C's two formats and the widest arguments, for every
+/// loop, every handler and three more of each.
+@overflow(wrap)
+priv fn dump_room() -> u32 needs { std.Unsafe, Os, idf.Rtos } {
+    let (events, handlers): (u32, u32) = (3, 3)
+    idf.enter_from_task(loops_lock())
+    let event_loop = idf.load(loops())
+    while event_loop != 0 {
+        let node = idf.load(event_loop + LOOP_NODES)
+        while node != 0 {
+            handlers += length(node + NODE_HANDLERS, HANDLER_NEXT)
+            let at = idf.load(node + NODE_BASES)
+            while at != 0 {
+                handlers += length(at + BASE_HANDLERS, HANDLER_NEXT)
+                let event = idf.load(at + BASE_IDS)
+                while event != 0 {
+                    handlers += length(event + ID_HANDLERS, HANDLER_NEXT)
+                    event = idf.load(event + ID_NEXT)
+                }
+                at = idf.load(at + BASE_NEXT)
+            }
+            node = idf.load(node + NODE_NEXT)
+        }
+        events += 1
+        event_loop = idf.load(event_loop + LOOP_NEXT)
+    }
+    idf.exit_from_task(loops_lock())
+    events * (LOOP_FORMAT_BYTES + 10 + 20 + 2 * 11) + handlers * (HANDLER_FORMAT_BYTES + 10 + 2 * 20 + 11 + 20)
+}
+/// `sizeof(LOOP_DUMP_FORMAT)` and `sizeof(HANDLER_DUMP_FORMAT)`.
+priv const LOOP_FORMAT_BYTES: u32 = 27
+priv const HANDLER_FORMAT_BYTES: u32 = 45
+
+/// Where the dump writes next, and up to where.
+@derive(Copy)
+priv struct Text { at: u32, end: u32 }
+
+/// Whose handlers a list holds: every event's, one base's, or one event's.
+@derive(Copy)
+priv enum Of { Every, Base, Event }
+
+@overflow(wrap)
+priv fn dump_handlers(text: Text, head: u32, of: Of, base: u32, id: i32) -> Text needs { std.Unsafe, Print } {
+    let to = text.at
+    let at = idf.load(head)
+    while at != 0 {
+        let function = idf.load(idf.load(at + HANDLER_CONTEXT) + FUNCTION)
+        let (invoked, time) = (idf.load(at + HANDLER_INVOKED), idf.load_i64(at + HANDLER_TIME))
+        let room = text.end - to
+        to += (match of {
+            .Every => Print.any_line(to, room, c"  HANDLER @%p ev:ESP_EVENT_ANY_BASE,ESP_EVENT_ANY_ID inv:%lu time:%lld us\n", function, invoked, time)
+            .Base => Print.base_line(to, room, c"  HANDLER @%p ev:%s,ESP_EVENT_ANY_ID inv:%lu time:%lld us\n", function, base, invoked, time)
+            .Event => Print.id_line(to, room, c"  HANDLER @%p ev:%s,%ld inv:%lu time:%lld us\n", function, base, id, invoked, time)
+        }).to_u32()
+        at = idf.load(at + HANDLER_NEXT)
+    }
+    Text { at: to, end: text.end }
+}
+
+@overflow(wrap)
+priv fn dump_loop(start: Text, event_loop: u32) -> Text needs { std.Unsafe, Os, Print, idf.Cpu } {
+    let name = if idf.load(event_loop + LOOP_TASK) != 0 { idf.load(event_loop + LOOP_NAME) } else { Os.taskless().raw().to_u32() }
+    let (received, dropped) = (idf.atomic_load(event_loop + LOOP_RECEIVED), idf.atomic_load(event_loop + LOOP_DROPPED))
+    let text = Text { at: start.at + Print.loop_line(start.at, start.end - start.at, c"LOOP @%p,%s rx:%lu dr:%lu\n", event_loop, name, received, dropped).to_u32(), end: start.end }
+    let first = text.at
+    let node = idf.load(event_loop + LOOP_NODES)
+    while node != 0 {
+        text = dump_handlers(text, node + NODE_HANDLERS, .Every, 0, 0)
+        let at = idf.load(node + NODE_BASES)
+        while at != 0 {
+            let base = idf.load(at + BASE)
+            text = dump_handlers(text, at + BASE_HANDLERS, .Base, base, 0)
+            let event = idf.load(at + BASE_IDS)
+            while event != 0 {
+                text = dump_handlers(text, event + ID_HANDLERS, .Event, base, idf.load_i32(event + ID))
+                event = idf.load(event + ID_NEXT)
+            }
+            at = idf.load(at + BASE_NEXT)
+        }
+        node = idf.load(node + NODE_NEXT)
+    }
+    if text.at != first { return text }
+    Text { at: text.at + Print.plain_line(text.at, text.end - text.at, c"  NO HANDLERS REGISTERED\n").to_u32(), end: text.end }
+}
+
+@export("esp_event_dump")
+@overflow(wrap)
+pub fn dump(file: u32) -> i32 {
+    provide { std.Unsafe, Os, Print, idf.Rtos, idf.Libc, idf.Cpu } {
+        if !PROFILING { return idf.OK }
+        check(file != 0, 1038, c"esp_event_dump", c"file")
+        let room = dump_room()
+        let buffer = idf.Libc.calloc_r(0, room, 1)
+        let text = Text { at: buffer, end: buffer + room }
+        idf.enter_from_task(loops_lock())
+        let event_loop = idf.load(loops())
+        while event_loop != 0 {
+            text = dump_loop(text, event_loop)
+            event_loop = idf.load(event_loop + LOOP_NEXT)
+        }
+        idf.exit_from_task(loops_lock())
+        let _ = Print.out(file, buffer)
+        idf.Libc.free(buffer)
+        idf.OK
+    }
+}
+
+pub fn root() {}
