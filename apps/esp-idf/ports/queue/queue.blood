@@ -1,0 +1,940 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/queue.c.
+
+/// FreeRTOS's queues: every function `components/freertos/FreeRTOS-Kernel/queue.c` exports. Semaphores,
+/// mutexes and queue sets are queues too.
+///
+/// A queue is a control block, a ring of items copied in and out, and two lists of waiting tasks. A
+/// semaphore is a queue of items of no size, whose count is the number of items in it. A mutex is one of
+/// length one with no storage, which is how it is told apart, and two words of the block hold its owner
+/// instead. A queue set holds the handles of the queues that have something in them.
+///
+/// On two cores a call holds the queue's own spinlock from looking to waiting. On one core C keeps
+/// interrupts on while it puts a task on a list: it suspends the scheduler and locks the queue, and an
+/// interrupt that finds a queue locked only counts what it did, for the unlocking task to wake the tasks
+/// that were waiting for it.
+namespace queue;
+
+/// `Queue_t`, by byte offset. A mutex has [[HOLDER]] and [[DEPTH]] in place of [[TAIL]] and [[READ]].
+priv const HEAD: u32 = 0
+priv const WRITE: u32 = 4
+priv const TAIL: u32 = 8
+priv const HOLDER: u32 = 8
+priv const READ: u32 = 12
+priv const DEPTH: u32 = 12
+priv const SENDERS: u32 = 16
+priv const RECEIVERS: u32 = SENDERS + kernel.LIST_BYTES
+priv const COUNT: u32 = RECEIVERS + kernel.LIST_BYTES
+priv const LENGTH: u32 = COUNT + 4
+priv const ITEM: u32 = COUNT + 8
+/// Four bytes hold the two locks, which only one core has, then whether the memory is the caller's.
+priv const RECEIVE_LOCK: u32 = COUNT + 12
+priv const SEND_LOCK: u32 = COUNT + 13
+priv const IS_STATIC: u32 = COUNT + (if kernel.ONE_CORE { 14 } else { 12 })
+priv const SET: u32 = COUNT + 16
+/// With `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+priv const NUMBER: u32 = COUNT + 20
+priv const KIND: u32 = COUNT + 24
+priv const MUX: u32 = COUNT + 20 + 8 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+
+/// `queueUNLOCKED`, `queueLOCKED_UNMODIFIED` and `queueINT8_MAX`, of an `int8_t`.
+priv const UNLOCKED: u8 = 255
+priv const LOCKED: u8 = 0
+priv const LOCK_MAX: u8 = 127
+
+/// `queueSEND_TO_BACK` and `queueOVERWRITE`; between them is `queueSEND_TO_FRONT`.
+priv const TO_BACK: i32 = 0
+priv const OVERWRITE: i32 = 2
+
+/// `queueQUEUE_TYPE_BASE` and `queueQUEUE_TYPE_COUNTING_SEMAPHORE`.
+priv const KIND_BASE: u8 = 0
+priv const KIND_COUNTING: u8 = 2
+
+/// `configMAX_PRIORITIES`.
+priv const PRIORITIES: u32 = 25
+
+priv const REGISTRY: u32 = sdkconfig.FREERTOS_QUEUE_REGISTRY_SIZE
+
+priv extern service Data {
+    /// Pairs of a name and a queue. Defined in `layout.c`: its size depends on the configuration, and
+    /// `@c_static` takes a literal.
+    @c_symbol("xQueueRegistry") fn registry() -> std.ffi.Ptr<u32>;
+    @c_static("blood_queue_registry_lock", init: [0xB33FFFFF, 0]) fn registry_lock() -> std.ffi.MutPtr<u32>;
+}
+
+pub extern service Tasks {
+    fn wake_one(list: u32) -> i32 = "xTaskRemoveFromEventList";
+    fn block_on(list: u32, ticks: u32) = "vTaskPlaceOnEventList";
+    fn block_on_restricted(list: u32, ticks: u32, forever: i32) = "vTaskPlaceOnEventListRestricted";
+    fn time_start(mut at: kernel.TimeOut) = "vTaskInternalSetTimeOutState";
+    fn timed_out(mut at: kernel.TimeOut, mut ticks: u32) -> i32 = "xTaskCheckForTimeOut";
+    fn missed_yield() = "vTaskMissedYield";
+    fn count() -> u32 = "uxTaskGetNumberOfTasks";
+    fn current() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn hold_mutex() -> u32 = "pvTaskIncrementMutexHeldCount";
+    fn inherit(holder: u32) -> i32 = "xTaskPriorityInherit";
+    fn disinherit(holder: u32) -> i32 = "xTaskPriorityDisinherit";
+    fn disinherit_after_timeout(holder: u32, highest_waiting: u32) = "vTaskPriorityDisinheritAfterTimeout";
+    /// A queue's handle, as an item.
+    fn copy_handle(to: u32, mut queue: u32, bytes: u32) -> u32 = "memcpy";
+}
+
+/// This file's own functions, called by their C names: a direct call would compile the body a second time.
+pub extern service Own {
+    fn create(length: u32, size: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn create_static(length: u32, size: u32, storage: u32, q: u32, kind: u8) -> u32 = "xQueueGenericCreateStatic";
+    fn take(q: u32, ticks: u32) -> i32 = "xQueueSemaphoreTake";
+    fn unregister(q: u32) = "vQueueUnregisterQueue";
+    fn reset(q: u32, is_new: i32) -> i32 = "xQueueGenericReset";
+    fn send(q: u32, item: u32, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn receive(q: u32, mut item: u32, ticks: u32) -> i32 = "xQueueReceive";
+    fn receive_isr(q: u32, mut item: u32, woken: u32) -> i32 = "xQueueReceiveFromISR";
+}
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, kernel.Port } { kernel.check(ok, c"queue.blood", func, expr) }
+
+@inline @overflow(wrap)
+priv fn get(q: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(q + field) }
+@inline @overflow(wrap)
+priv fn set(q: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(q + field, value) }
+/// The number of items, `volatile` in C.
+@inline @overflow(wrap)
+priv fn count(q: u32) -> u32 needs { std.Unsafe } { idf.reg_read(q + COUNT) }
+@inline @overflow(wrap)
+priv fn set_count(q: u32, value: u32) needs { std.Unsafe } { idf.reg_write(q + COUNT, value) }
+@inline @overflow(wrap)
+priv fn mux(q: u32) -> u32 { q + MUX }
+@inline
+priv fn is_mutex(q: u32) -> bool needs { std.Unsafe } { get(q, HEAD) == 0 }
+@inline
+priv fn answer(yes: bool) -> i32 { if yes { idf.TRUE } else { idf.FALSE } }
+
+/// A lock of one core's queue, a `volatile int8_t` in C. Only code holding off interrupts writes one.
+@inline @overflow(wrap)
+priv fn lock_of(q: u32, side: u32) -> u8 needs { std.Unsafe } { std.ffi.volatile_load_u8(std.ffi.Ptr<u8>.from_raw((q + side).to_u64())) }
+@inline @overflow(wrap)
+priv fn set_lock(q: u32, side: u32, value: u8) needs { std.Unsafe } { std.ffi.volatile_store_u8(std.ffi.MutPtr<u8>.from_raw((q + side).to_u64()), value) }
+
+/// Wakes the longest-waiting, highest-priority task on `list`, if one waits. Whether it should run now.
+@inline
+priv fn wake(list: u32) -> bool needs { std.Unsafe, Tasks } { kernel.any(list) && Tasks.wake_one(list) != idf.FALSE }
+@inline @overflow(wrap)
+priv fn wake_sender(q: u32) -> bool needs { std.Unsafe, Tasks } { wake(q + SENDERS) }
+@inline @overflow(wrap)
+priv fn wake_receiver(q: u32) -> bool needs { std.Unsafe, Tasks } { wake(q + RECEIVERS) }
+
+/// Moves the write pointer over one item, round the ring.
+@inline @overflow(wrap)
+priv fn written(q: u32) needs { std.Unsafe } {
+    let next = get(q, WRITE) + get(q, ITEM)
+    set(q, WRITE, if next >= get(q, TAIL) { get(q, HEAD) } else { next })
+}
+
+/// Puts an item in, or gives a semaphore or a mutex back: C's `prvCopyDataToQueue`. Whether giving a
+/// mutex back lowered this task's priority below one that is ready.
+@overflow(wrap)
+priv fn copy_in(q: u32, item: u32, position: i32) -> bool needs { std.Unsafe, idf.Libc, Tasks } {
+    let (n, size, lowered) = (count(q), get(q, ITEM), false)
+    if size == 0 {
+        if is_mutex(q) {
+            lowered = Tasks.disinherit(get(q, HOLDER)) != idf.FALSE
+            set(q, HOLDER, 0)
+        }
+    } else if position == TO_BACK {
+        let _ = idf.Libc.copy(get(q, WRITE), item, size)
+        written(q)
+    } else {
+        let at = get(q, READ)
+        let _ = idf.Libc.copy(at, item, size)
+        let next = at - size
+        set(q, READ, if next < get(q, HEAD) { get(q, TAIL) - size } else { next })
+        // An overwritten item is not one more.
+        if position == OVERWRITE && n > 0 { n -= 1 }
+    }
+    set_count(q, n + 1)
+    lowered
+}
+
+/// Copies the next item out: C's `prvCopyDataFromQueue`. The caller counts it.
+@overflow(wrap)
+priv fn copy_out(q: u32, buffer: u32) needs { std.Unsafe, idf.Libc } {
+    let size = get(q, ITEM)
+    if size == 0 { return }
+    let next = get(q, READ) + size
+    let at = if next >= get(q, TAIL) { get(q, HEAD) } else { next }
+    set(q, READ, at)
+    let _ = idf.Libc.copy(buffer, at, size)
+}
+
+/// `prvIncrementQueueTxLock` and `prvIncrementQueueRxLock`: counts one change for the task that locked
+/// the queue. There are never more tasks to wake than there are tasks.
+@overflow(wrap)
+priv fn count_locked(q: u32, side: u32, lock: u8) needs { std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+    if lock.to_u32() < Tasks.count() {
+        check(lock != LOCK_MAX, c"prvIncrementQueueLock", c"( cLock ) != queueINT8_MAX")
+        set_lock(q, side, lock + 1)
+    }
+}
+
+/// Whether an interrupt may wake tasks itself. On two cores nothing ever locks a queue.
+@inline
+priv fn unlocked(lock: u8) -> bool { !kernel.ONE_CORE || lock == UNLOCKED }
+@inline
+priv fn lock_or_none(q: u32, side: u32) -> u8 needs { std.Unsafe } { if kernel.ONE_CORE { lock_of(q, side) } else { UNLOCKED } }
+
+/// Tells the set `q` belongs to that `q` has an item: C's `prvNotifyQueueSetContainer`. Whether a task
+/// that waited on the set should run now.
+@overflow(wrap)
+priv fn notify_set(q: u32) -> bool needs { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+    let container = get(q, SET)
+    check(container != 0, c"prvNotifyQueueSetContainer", c"pxQueueSetContainer")
+    check(count(container) < get(container, LENGTH), c"prvNotifyQueueSetContainer", c"pxQueueSetContainer->uxMessagesWaiting < pxQueueSetContainer->uxLength")
+    let woke = false
+    kernel.enter_safe_smp(mux(container))
+    if count(container) < get(container, LENGTH) {
+        let lock = lock_or_none(container, SEND_LOCK)
+        let handle: u32 = q
+        let _ = Tasks.copy_handle(get(container, WRITE), mut handle, get(container, ITEM))
+        written(container)
+        set_count(container, count(container) + 1)
+        if unlocked(lock) { woke = wake_receiver(container) } else { count_locked(container, SEND_LOCK, lock) }
+    }
+    kernel.exit_safe_smp(mux(container))
+    woke
+}
+
+/// After an item went in: tells the queue's set or, without one, wakes a receiver. Whether a task woke
+/// that should run now. Writing over an item changes nothing for a set.
+@inline
+priv fn arrived(q: u32, overwrote: bool) -> bool needs { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+    if get(q, SET) != 0 { !overwrote && notify_set(q) } else { wake_receiver(q) }
+}
+
+/// `prvLockQueue`: from here interrupts only count what they do to the queue.
+@inline(never) @overflow(wrap)
+priv fn lock(q: u32) needs { std.Unsafe, idf.Rtos, kernel.Port } {
+    kernel.enter(mux(q))
+    if lock_of(q, RECEIVE_LOCK) == UNLOCKED { set_lock(q, RECEIVE_LOCK, LOCKED) }
+    if lock_of(q, SEND_LOCK) == UNLOCKED { set_lock(q, SEND_LOCK, LOCKED) }
+    kernel.exit(mux(q))
+}
+
+/// `prvUnlockQueue`: wakes a task for each item interrupts put in or took out meanwhile. The scheduler is
+/// suspended, so a task that should run now does when it resumes.
+@inline(never) @overflow(wrap)
+priv fn unlock(q: u32) needs { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+    kernel.enter(mux(q))
+    let sent = lock_of(q, SEND_LOCK)
+    if sent == UNLOCKED { sent = 0 }
+    while sent > 0 {
+        if get(q, SET) == 0 && !kernel.any(q + RECEIVERS) { break }
+        if arrived(q, false) { Tasks.missed_yield() }
+        sent -= 1
+    }
+    set_lock(q, SEND_LOCK, UNLOCKED)
+    kernel.exit(mux(q))
+    kernel.enter(mux(q))
+    let received = lock_of(q, RECEIVE_LOCK)
+    if received == UNLOCKED { received = 0 }
+    while received > 0 && kernel.any(q + SENDERS) {
+        if wake_sender(q) { Tasks.missed_yield() }
+        received -= 1
+    }
+    set_lock(q, RECEIVE_LOCK, UNLOCKED)
+    kernel.exit(mux(q))
+}
+
+/// What a call that may block keeps from one try to the next. A `taking` one lends its priority to the
+/// holder of a mutex, and has `lent` when it did.
+@derive(Copy)
+priv struct Wait { since: kernel.TimeOut, left: u32, timing: bool, sending: bool, taking: bool, lent: bool }
+
+priv const NEW_WAIT: Wait = Wait { since: kernel.TimeOut { overflows: 0, entered: 0 }, left: 0, timing: false, sending: false, taking: false, lent: false }
+
+/// Whether the queue is still as the caller found it, full or empty: `prvIsQueueFull` and
+/// `prvIsQueueEmpty`.
+@inline
+priv fn still_blocked(q: u32, sending: bool) -> bool needs { std.Unsafe, idf.Rtos, kernel.Port } {
+    kernel.enter(mux(q))
+    let n = count(q)
+    let blocked = if sending { n == get(q, LENGTH) } else { n == 0 }
+    kernel.exit(mux(q))
+    blocked
+}
+
+/// A task about to wait for a mutex lends its priority to the holder. The caller holds the lock.
+@inline
+priv fn lend_priority(q: u32, mut w: Wait) needs { std.Unsafe, Tasks } {
+    if w.taking && is_mutex(q) { w.lent = Tasks.inherit(get(q, HOLDER)) != idf.FALSE }
+}
+
+/// A task that gave up takes it back, down to that of the highest one still waiting, which is the first
+/// on the list.
+@inline @overflow(wrap)
+priv fn take_priority_back(q: u32) needs { std.Unsafe, Tasks } {
+    let list = q + RECEIVERS
+    let highest: u32 = if kernel.any(list) { PRIORITIES - idf.reg_read(idf.reg_read(list + kernel.LIST_END + kernel.ITEM_NEXT) + kernel.ITEM_VALUE) } else { 0 }
+    Tasks.disinherit_after_timeout(get(q, HOLDER), highest)
+}
+
+/// Waits for the queue to change. Called inside the critical section, which it leaves. Whether to try
+/// again: no means that the time is up.
+@inline(never) @overflow(wrap)
+priv fn wait(q: u32, mut w: Wait) -> bool needs { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+    if w.left == 0 {
+        kernel.exit(mux(q))
+        return false
+    }
+    if !w.timing {
+        Tasks.time_start(mut w.since)
+        w.timing = true
+    }
+    let list = if w.sending { q + SENDERS } else { q + RECEIVERS }
+    if !kernel.ONE_CORE {
+        let again = Tasks.timed_out(mut w.since, mut w.left) == idf.FALSE
+        if again {
+            lend_priority(q, mut w)
+            Tasks.block_on(list, w.left)
+            idf.yield_within_api()
+        } else if w.lent { take_priority_back(q) }
+        kernel.exit(mux(q))
+        return again
+    }
+    kernel.exit(mux(q))
+    // Interrupts and other tasks may use the queue here.
+    kernel.Port.suspend_all()
+    lock(q)
+    if Tasks.timed_out(mut w.since, mut w.left) == idf.FALSE {
+        if still_blocked(q, w.sending) {
+            if w.taking && is_mutex(q) {
+                kernel.enter(mux(q))
+                lend_priority(q, mut w)
+                kernel.exit(mux(q))
+            }
+            Tasks.block_on(list, w.left)
+            unlock(q)
+            if kernel.Port.resume_all() == idf.FALSE { idf.yield_within_api() }
+        } else {
+            unlock(q)
+            let _ = kernel.Port.resume_all()
+        }
+        return true
+    }
+    unlock(q)
+    let _ = kernel.Port.resume_all()
+    // Something may have come at the last moment. A sender does not look again, as in C.
+    if w.sending { return false }
+    if !still_blocked(q, false) { return true }
+    if w.lent {
+        kernel.enter(mux(q))
+        take_priority_back(q)
+        kernel.exit(mux(q))
+    }
+    false
+}
+
+@inline(always)
+priv fn check_scheduler(ticks: u32, func: std.ffi.CStr) needs { idf.Libc, kernel.Port } {
+    check(ticks == 0 || kernel.Port.scheduler_state() != kernel.SUSPENDED, func, c"!( ( xTaskGetSchedulerState() == taskSCHEDULER_SUSPENDED ) && ( xTicksToWait != 0 ) )")
+}
+
+/// Whether an item goes with its queue: something to copy, unless items have no size.
+@inline
+priv fn has_buffer(q: u32, item: u32) -> bool needs { std.Unsafe } { item != 0 || get(q, ITEM) == 0 }
+
+@export("xQueueGenericReset")
+@overflow(wrap)
+pub fn reset(q: u32, is_new: i32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueGenericReset", c"pxQueue")
+        if is_new == idf.TRUE { kernel.mux_init(mux(q)) }
+        let done = q != 0 && get(q, LENGTH) >= 1 && 0xFFFF_FFFFu32 / get(q, LENGTH) >= get(q, ITEM)
+        if done {
+            kernel.enter(mux(q))
+            let (head, length, size) = (get(q, HEAD), get(q, LENGTH), get(q, ITEM))
+            set(q, TAIL, head + length * size)
+            set_count(q, 0)
+            set(q, WRITE, head)
+            // Reading moves on to an item before it copies it, so this is one behind the first.
+            set(q, READ, head + (length - 1) * size)
+            if kernel.ONE_CORE {
+                set_lock(q, RECEIVE_LOCK, UNLOCKED)
+                set_lock(q, SEND_LOCK, UNLOCKED)
+            }
+            if is_new == idf.FALSE {
+                // Receivers go on waiting, since the queue is empty as before.
+                if wake_sender(q) { idf.yield_within_api() }
+            } else {
+                kernel.Port.list_init(q + SENDERS)
+                kernel.Port.list_init(q + RECEIVERS)
+            }
+            kernel.exit(mux(q))
+        }
+        check(done, c"xQueueGenericReset", c"xReturn != pdFAIL")
+        answer(done)
+    }
+}
+
+/// C's `prvInitialiseNewQueue`. Without storage the head must not be null, which would make it a mutex.
+@overflow(wrap)
+priv fn initialise(q: u32, length: u32, size: u32, storage: u32, kind: u8, is_static: u8) needs { std.Unsafe, Own } {
+    kernel.store_u8(q + IS_STATIC, is_static)
+    set(q, HEAD, if size == 0 { q } else { storage })
+    set(q, LENGTH, length)
+    set(q, ITEM, size)
+    let _ = Own.reset(q, idf.TRUE)
+    if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { kernel.store_u8(q + KIND, kind) }
+    set(q, SET, 0)
+}
+
+@export("xQueueGenericCreateStatic")
+pub fn create_static(length: u32, size: u32, storage: u32, q: u32, kind: u8) -> u32 {
+    provide { std.Unsafe, Own, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueGenericCreateStatic", c"pxStaticQueue")
+        if length > 0 && q != 0 && (storage != 0) == (size != 0) {
+            initialise(q, length, size, storage, kind, 1)
+            return q
+        }
+        check(false, c"xQueueGenericCreateStatic", c"pxNewQueue")
+        0
+    }
+}
+
+@export("xQueueGenericGetStaticBuffers")
+@overflow(wrap)
+pub fn static_buffers(q: u32, storage: u32, control: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueGenericGetStaticBuffers", c"pxQueue")
+        check(control != 0, c"xQueueGenericGetStaticBuffers", c"ppxStaticQueue")
+        if kernel.load_u8(q + IS_STATIC) != 1 { return idf.FALSE }
+        if storage != 0 { idf.store(storage, get(q, HEAD)) }
+        idf.store(control, q)
+        idf.TRUE
+    }
+}
+
+/// Makes a queue with its storage behind it in one block.
+@export("xQueueGenericCreate")
+@overflow(wrap)
+pub fn create(length: u32, size: u32, kind: u8) -> u32 {
+    provide { std.Unsafe, Own, idf.Libc, kernel.Port } {
+        if length > 0 && 0xFFFF_FFFFu32 / length >= size && 0xFFFF_FFFFu32 - kernel.QUEUE_BYTES >= length * size {
+            let q = kernel.Port.malloc(kernel.QUEUE_BYTES + length * size)
+            if q != 0 { initialise(q, length, size, q + kernel.QUEUE_BYTES, kind, 0) }
+            return q
+        }
+        check(false, c"xQueueGenericCreate", c"pxNewQueue")
+        0
+    }
+}
+
+/// Makes a queue of length one a mutex, and gives it for the first time: C's `prvInitialiseMutex`.
+@overflow(wrap)
+priv fn into_mutex(q: u32) needs { std.Unsafe, Own } {
+    if q == 0 { return }
+    set(q, HOLDER, 0)
+    set(q, HEAD, 0)
+    set(q, DEPTH, 0)
+    kernel.mux_init(mux(q))
+    let _ = Own.send(q, 0, 0, TO_BACK)
+}
+
+@export("xQueueCreateMutex")
+pub fn create_mutex(kind: u8) -> u32 {
+    provide { std.Unsafe, Own } {
+        let q = Own.create(1, 0, kind)
+        into_mutex(q)
+        q
+    }
+}
+
+@export("xQueueCreateMutexStatic")
+pub fn create_mutex_static(kind: u8, control: u32) -> u32 {
+    provide { std.Unsafe, Own } {
+        let q = Own.create_static(1, 0, 0, control, kind)
+        into_mutex(q)
+        q
+    }
+}
+
+@export("xQueueGetMutexHolder")
+pub fn mutex_holder(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueGetMutexHolder", c"xSemaphore")
+        kernel.enter(mux(q))
+        let holder = if is_mutex(q) { get(q, HOLDER) } else { 0 }
+        kernel.exit(mux(q))
+        holder
+    }
+}
+
+/// The same from an interrupt, without a lock, as in C: interrupts cannot take or give mutexes.
+@export("xQueueGetMutexHolderFromISR")
+pub fn mutex_holder_isr(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueGetMutexHolderFromISR", c"xSemaphore")
+        if is_mutex(q) { get(q, HOLDER) } else { 0 }
+    }
+}
+
+/// Undoes one take of a recursive mutex, and gives it back with the last.
+@export("xQueueGiveMutexRecursive")
+@overflow(wrap)
+pub fn give_recursive(q: u32) -> i32 {
+    provide { Own, std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueGiveMutexRecursive", c"pxMutex")
+        // Only this task can make itself the holder, or stop being it, so the answer cannot change.
+        if get(q, HOLDER) != Tasks.current() { return idf.FALSE }
+        let depth = get(q, DEPTH) - 1
+        set(q, DEPTH, depth)
+        if depth == 0 { let _ = Own.send(q, 0, 0, TO_BACK) }
+        idf.TRUE
+    }
+}
+
+@export("xQueueTakeMutexRecursive")
+@overflow(wrap)
+pub fn take_recursive(q: u32, ticks: u32) -> i32 {
+    provide { Own, std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueTakeMutexRecursive", c"pxMutex")
+        if get(q, HOLDER) != Tasks.current() && Own.take(q, ticks) == idf.FALSE { return idf.FALSE }
+        set(q, DEPTH, get(q, DEPTH) + 1)
+        idf.TRUE
+    }
+}
+
+@export("xQueueCreateCountingSemaphoreStatic")
+pub fn create_semaphore_static(most: u32, first: u32, control: u32) -> u32 {
+    provide { Own, std.Unsafe, idf.Libc, kernel.Port } {
+        if most == 0 || first > most {
+            check(false, c"xQueueCreateCountingSemaphoreStatic", c"xHandle")
+            return 0
+        }
+        let q = Own.create_static(most, 0, 0, control, KIND_COUNTING)
+        if q != 0 { set_count(q, first) }
+        q
+    }
+}
+
+@export("xQueueCreateCountingSemaphore")
+pub fn create_semaphore(most: u32, first: u32) -> u32 {
+    provide { Own, std.Unsafe, idf.Libc, kernel.Port } {
+        if most == 0 || first > most {
+            check(false, c"xQueueCreateCountingSemaphore", c"xHandle")
+            return 0
+        }
+        let q = Own.create(most, 0, KIND_COUNTING)
+        if q != 0 { set_count(q, first) }
+        q
+    }
+}
+
+/// Puts an item in, waiting up to `ticks` for room. Gives a semaphore or a mutex back, too.
+@export("xQueueGenericSend")
+@overflow(wrap)
+pub fn send(q: u32, item: u32, ticks: u32, position: i32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueGenericSend", c"pxQueue")
+        check(has_buffer(q, item), c"xQueueGenericSend", c"!( ( pvItemToQueue == NULL ) && ( pxQueue->uxItemSize != ( UBaseType_t ) 0U ) )")
+        check(position != OVERWRITE || get(q, LENGTH) == 1, c"xQueueGenericSend", c"!( ( xCopyPosition == queueOVERWRITE ) && ( pxQueue->uxLength != 1 ) )")
+        check_scheduler(ticks, c"xQueueGenericSend")
+        let w = Wait { left: ticks, sending: true, ..NEW_WAIT }
+        loop {
+            kernel.enter(mux(q))
+            let before = count(q)
+            if before < get(q, LENGTH) || position == OVERWRITE {
+                // Giving a mutex back can lower this task's priority with no task waiting for that mutex,
+                // when it held several and gave them back out of order.
+                let lowered = copy_in(q, item, position) && get(q, SET) == 0 && !kernel.any(q + RECEIVERS)
+                if arrived(q, position == OVERWRITE && before != 0) || lowered { idf.yield_within_api() }
+                kernel.exit(mux(q))
+                return idf.TRUE
+            }
+            if !wait(q, mut w) { return idf.FALSE }
+        }
+    }
+}
+
+/// After an item went in from an interrupt: wakes a task, or counts the item if the queue is locked.
+@inline
+priv fn arrived_isr(q: u32, overwrote: bool, lock: u8, woken: u32) needs { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+    if !unlocked(lock) { count_locked(q, SEND_LOCK, lock) }
+    else if arrived(q, overwrote) && woken != 0 { idf.store_i32(woken, idf.TRUE) }
+}
+
+@export("xQueueGenericSendFromISR")
+pub fn send_isr(q: u32, item: u32, woken: u32, position: i32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(q != 0, c"xQueueGenericSendFromISR", c"pxQueue")
+        check(has_buffer(q, item), c"xQueueGenericSendFromISR", c"!( ( pvItemToQueue == NULL ) && ( pxQueue->uxItemSize != ( UBaseType_t ) 0U ) )")
+        check(position != OVERWRITE || get(q, LENGTH) == 1, c"xQueueGenericSendFromISR", c"!( ( xCopyPosition == queueOVERWRITE ) && ( pxQueue->uxLength != 1 ) )")
+        let level = kernel.enter_or_mask(mux(q))
+        let before = count(q)
+        let sent = before < get(q, LENGTH) || position == OVERWRITE
+        if sent {
+            let lock = lock_or_none(q, SEND_LOCK)
+            // An interrupt has no priority to lose, so what this answers does not matter.
+            let _ = copy_in(q, item, position)
+            arrived_isr(q, position == OVERWRITE && before != 0, lock, woken)
+        }
+        kernel.exit_or_unmask(mux(q), level)
+        answer(sent)
+    }
+}
+
+/// Gives a semaphore from an interrupt: [[send_isr]] with nothing to copy.
+@export("xQueueGiveFromISR")
+@overflow(wrap)
+pub fn give_isr(q: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(q != 0, c"xQueueGiveFromISR", c"pxQueue")
+        check(get(q, ITEM) == 0, c"xQueueGiveFromISR", c"pxQueue->uxItemSize == 0")
+        check(!is_mutex(q) || get(q, HOLDER) == 0, c"xQueueGiveFromISR", c"!( ( pxQueue->uxQueueType == queueQUEUE_IS_MUTEX ) && ( pxQueue->u.xSemaphore.xMutexHolder != NULL ) )")
+        let level = kernel.enter_or_mask(mux(q))
+        let before = count(q)
+        let given = before < get(q, LENGTH)
+        if given {
+            let lock = lock_or_none(q, SEND_LOCK)
+            set_count(q, before + 1)
+            arrived_isr(q, false, lock, woken)
+        }
+        kernel.exit_or_unmask(mux(q), level)
+        answer(given)
+    }
+}
+
+@export("xQueueReceive")
+@overflow(wrap)
+pub fn receive(q: u32, buffer: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueReceive", c"( pxQueue )")
+        check(has_buffer(q, buffer), c"xQueueReceive", c"!( ( ( pvBuffer ) == NULL ) && ( ( pxQueue )->uxItemSize != ( UBaseType_t ) 0U ) )")
+        check_scheduler(ticks, c"xQueueReceive")
+        let w = Wait { left: ticks, ..NEW_WAIT }
+        loop {
+            kernel.enter(mux(q))
+            let before = count(q)
+            if before > 0 {
+                copy_out(q, buffer)
+                set_count(q, before - 1)
+                if wake_sender(q) { idf.yield_within_api() }
+                kernel.exit(mux(q))
+                return idf.TRUE
+            }
+            if !wait(q, mut w) { return idf.FALSE }
+        }
+    }
+}
+
+/// Takes a semaphore or a mutex.
+@export("xQueueSemaphoreTake")
+@overflow(wrap)
+pub fn take(q: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueueSemaphoreTake", c"( pxQueue )")
+        check(get(q, ITEM) == 0, c"xQueueSemaphoreTake", c"pxQueue->uxItemSize == 0")
+        check_scheduler(ticks, c"xQueueSemaphoreTake")
+        let w = Wait { left: ticks, taking: true, ..NEW_WAIT }
+        loop {
+            kernel.enter(mux(q))
+            let before = count(q)
+            if before > 0 {
+                set_count(q, before - 1)
+                if is_mutex(q) { set(q, HOLDER, Tasks.hold_mutex()) }
+                if wake_sender(q) { idf.yield_within_api() }
+                kernel.exit(mux(q))
+                return idf.TRUE
+            }
+            if !wait(q, mut w) { return idf.FALSE }
+        }
+    }
+}
+
+/// Copies the next item and leaves it in, so another task waiting for one may have it.
+@export("xQueuePeek")
+pub fn peek(q: u32, buffer: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(q != 0, c"xQueuePeek", c"( pxQueue )")
+        check(has_buffer(q, buffer), c"xQueuePeek", c"!( ( ( pvBuffer ) == NULL ) && ( ( pxQueue )->uxItemSize != ( UBaseType_t ) 0U ) )")
+        check_scheduler(ticks, c"xQueuePeek")
+        let w = Wait { left: ticks, ..NEW_WAIT }
+        loop {
+            kernel.enter(mux(q))
+            if count(q) > 0 {
+                let at = get(q, READ)
+                copy_out(q, buffer)
+                set(q, READ, at)
+                if wake_receiver(q) { idf.yield_within_api() }
+                kernel.exit(mux(q))
+                return idf.TRUE
+            }
+            if !wait(q, mut w) { return idf.FALSE }
+        }
+    }
+}
+
+@export("xQueueReceiveFromISR")
+@overflow(wrap)
+pub fn receive_isr(q: u32, buffer: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(q != 0, c"xQueueReceiveFromISR", c"pxQueue")
+        check(has_buffer(q, buffer), c"xQueueReceiveFromISR", c"!( ( pvBuffer == NULL ) && ( pxQueue->uxItemSize != ( UBaseType_t ) 0U ) )")
+        let level = kernel.enter_or_mask(mux(q))
+        let before = count(q)
+        if before > 0 {
+            let lock = lock_or_none(q, RECEIVE_LOCK)
+            copy_out(q, buffer)
+            set_count(q, before - 1)
+            if !unlocked(lock) { count_locked(q, RECEIVE_LOCK, lock) }
+            else if wake_sender(q) && woken != 0 { idf.store_i32(woken, idf.TRUE) }
+        }
+        kernel.exit_or_unmask(mux(q), level)
+        answer(before > 0)
+    }
+}
+
+@export("xQueuePeekFromISR")
+pub fn peek_isr(q: u32, buffer: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, kernel.Level } {
+        check(q != 0, c"xQueuePeekFromISR", c"pxQueue")
+        check(has_buffer(q, buffer), c"xQueuePeekFromISR", c"!( ( pvBuffer == NULL ) && ( pxQueue->uxItemSize != ( UBaseType_t ) 0U ) )")
+        check(get(q, ITEM) != 0, c"xQueuePeekFromISR", c"pxQueue->uxItemSize != 0")
+        let level = kernel.enter_or_mask(mux(q))
+        let any = count(q) > 0
+        if any {
+            let at = get(q, READ)
+            copy_out(q, buffer)
+            set(q, READ, at)
+        }
+        kernel.exit_or_unmask(mux(q), level)
+        answer(any)
+    }
+}
+
+@export("uxQueueMessagesWaiting")
+pub fn messages_waiting(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port } {
+        check(q != 0, c"uxQueueMessagesWaiting", c"xQueue")
+        kernel.enter(mux(q))
+        let n = count(q)
+        kernel.exit(mux(q))
+        n
+    }
+}
+
+@export("uxQueueSpacesAvailable")
+@overflow(wrap)
+pub fn spaces_available(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port } {
+        check(q != 0, c"uxQueueSpacesAvailable", c"pxQueue")
+        kernel.enter(mux(q))
+        let n = get(q, LENGTH) - count(q)
+        kernel.exit(mux(q))
+        n
+    }
+}
+
+@export("uxQueueMessagesWaitingFromISR")
+pub fn messages_waiting_isr(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"uxQueueMessagesWaitingFromISR", c"pxQueue")
+        count(q)
+    }
+}
+
+@export("xQueueIsQueueEmptyFromISR")
+pub fn is_empty_isr(q: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueIsQueueEmptyFromISR", c"pxQueue")
+        answer(count(q) == 0)
+    }
+}
+
+@export("xQueueIsQueueFullFromISR")
+pub fn is_full_isr(q: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"xQueueIsQueueFullFromISR", c"pxQueue")
+        answer(count(q) == get(q, LENGTH))
+    }
+}
+
+@export("vQueueDelete")
+@overflow(wrap)
+pub fn delete(q: u32) {
+    provide { Own, std.Unsafe, idf.Libc, kernel.Port } {
+        check(q != 0, c"vQueueDelete", c"pxQueue")
+        if REGISTRY > 0 { Own.unregister(q) }
+        if kernel.load_u8(q + IS_STATIC) == 0 { kernel.Port.free(q) }
+    }
+}
+
+// The queue registry gives a debugger names for queues. C has these three only when
+// `CONFIG_FREERTOS_QUEUE_REGISTRY_SIZE` is not 0.
+
+@inline @overflow(wrap)
+priv fn entry(i: u32) -> u32 needs { Data } { Data.registry().raw().to_u32() + 8 * i }
+@inline
+priv fn registry_lock() -> u32 needs { Data } { Data.registry_lock().raw().to_u32() }
+
+/// Names `q`, in the entry it has or the first free one. Without a free one it goes without.
+@export("vQueueAddToRegistry")
+@overflow(wrap)
+pub fn register(q: u32, name: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(q != 0, c"vQueueAddToRegistry", c"xQueue")
+        if REGISTRY == 0 { return }
+        kernel.enter_smp(registry_lock())
+        let at: u32 = 0
+        if name != 0 {
+            for i in 0..REGISTRY {
+                if idf.load(entry(i) + 4) == q {
+                    at = entry(i)
+                    break
+                }
+                if at == 0 && idf.load(entry(i)) == 0 { at = entry(i) }
+            }
+        }
+        if at != 0 {
+            idf.store(at, name)
+            idf.store(at + 4, q)
+        }
+        kernel.exit_smp(registry_lock())
+    }
+}
+
+@export("pcQueueGetName")
+@overflow(wrap)
+pub fn name(q: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(q != 0, c"pcQueueGetName", c"xQueue")
+        let found: u32 = 0
+        if REGISTRY == 0 { return found }
+        kernel.enter_smp(registry_lock())
+        for i in 0..REGISTRY {
+            if idf.load(entry(i) + 4) == q {
+                found = idf.load(entry(i))
+                break
+            }
+        }
+        kernel.exit_smp(registry_lock())
+        found
+    }
+}
+
+@export("vQueueUnregisterQueue")
+@overflow(wrap)
+pub fn unregister(q: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(q != 0, c"vQueueUnregisterQueue", c"xQueue")
+        if REGISTRY == 0 { return }
+        kernel.enter_smp(registry_lock())
+        for i in 0..REGISTRY {
+            if idf.load(entry(i) + 4) == q {
+                idf.store(entry(i), 0)
+                idf.store(entry(i) + 4, 0)
+                break
+            }
+        }
+        kernel.exit_smp(registry_lock())
+    }
+}
+
+/// For the timer task alone: puts it on the list of an empty queue without switching tasks. Its caller
+/// has the scheduler suspended, or on two cores a lock of its own, and switches afterwards.
+@export("vQueueWaitForMessageRestricted")
+@overflow(wrap)
+pub fn wait_restricted(q: u32, ticks: u32, forever: i32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        if kernel.ONE_CORE { lock(q) } else { kernel.enter(mux(q)) }
+        if count(q) == 0 { Tasks.block_on_restricted(q + RECEIVERS, ticks, forever) }
+        if kernel.ONE_CORE { unlock(q) } else { kernel.exit(mux(q)) }
+    }
+}
+
+@export("xQueueCreateSet")
+pub fn create_set(length: u32) -> u32 { provide { Own } { Own.create(length, 4, KIND_BASE) } }
+
+/// Puts an empty queue or semaphore in a set, unless it is in one.
+@export("xQueueAddToSet")
+pub fn add_to_set(q: u32, container: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, kernel.Port } {
+        kernel.enter(mux(q))
+        let ok = get(q, SET) == 0 && count(q) == 0
+        if ok { set(q, SET, container) }
+        kernel.exit(mux(q))
+        answer(ok)
+    }
+}
+
+/// Takes it out again. The set may still hold its handle for an item, so it has to be empty.
+@export("xQueueRemoveFromSet")
+pub fn remove_from_set(q: u32, container: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, kernel.Port } {
+        if get(q, SET) != container || count(q) != 0 { return idf.FALSE }
+        kernel.enter(mux(q))
+        set(q, SET, 0)
+        kernel.exit(mux(q))
+        idf.TRUE
+    }
+}
+
+/// The next queue of a set with something in it, or null.
+@export("xQueueSelectFromSet")
+pub fn select(container: u32, ticks: u32) -> u32 {
+    provide { Own } {
+        let q: u32 = 0
+        let _ = Own.receive(container, mut q, ticks)
+        q
+    }
+}
+
+@export("xQueueSelectFromSetFromISR")
+pub fn select_isr(container: u32) -> u32 {
+    provide { Own } {
+        let q: u32 = 0
+        let _ = Own.receive_isr(container, mut q, 0)
+        q
+    }
+}
+
+// For a debugger. C has these three only with `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+
+@export("uxQueueGetQueueNumber")
+pub fn number(q: u32) -> u32 { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { get(q, NUMBER) } else { 0 } } }
+@export("vQueueSetQueueNumber")
+pub fn set_number(q: u32, number: u32) { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(q, NUMBER, number) } } }
+@export("ucQueueGetQueueType")
+@overflow(wrap)
+pub fn kind(q: u32) -> u8 { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { kernel.load_u8(q + KIND) } else { 0 } } }
+
+pub fn root() {}

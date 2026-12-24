@@ -1,0 +1,12 @@
+# IDF's linker.lf keeps all of FreeRTOS in IRAM or, with this option, sends the functions no interrupt
+# calls to flash by name. These are the port's own names for such functions.
+# The helpers that move items stay in IRAM: the FromISR functions use them.
+# Each is @inline(never): a name that LLVM inlined away would fail the build.
+[mapping:blood_queue]
+archive: libfreertos.a
+entries:
+    if FREERTOS_PLACE_FUNCTIONS_INTO_FLASH = y:
+        queue:wait (default)
+        if FREERTOS_UNICORE = y:
+            queue:lock (default)
+            queue:unlock (default)
