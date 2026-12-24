@@ -244,8 +244,9 @@ pub fn aligned_alloc(heap: u32, size: u32, alignment: u32) -> u32 { provide { Ow
 @export("multi_heap_aligned_alloc_offs")
 pub fn public_aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 { provide { Own } { Own.aligned_alloc_offs(heap, size, alignment, offset) } }
 
-/// What `tlsf_check` asks of each block's memory, when poisoning has something to say about it.
-@export("tlsf_check_hook")
+/// What `tlsf_check_pool` asks of each block's memory, when poisoning has something to say about it. Weak,
+/// as `tlsf.h` declares it: a program may have its own.
+@export("tlsf_check_hook", weak: true)
 pub fn check_hook(start: u32, size: u32, is_free: bool) -> bool {
     provide { std.Unsafe, Data, Poisoning } { Poisoning.check_block(start, size, is_free, idf.load(Data.print_errors().raw().to_u32()) != 0) }
 }
