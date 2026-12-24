@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/crosscore_int.c, with
+// components/hal/esp32/include/hal/crosscore_int_ll.h.
+
+/// One core's interrupt on the other: every function `components/esp_system/crosscore_int.c` exports.
+///
+/// A sender adds its reason to the receiver's word and raises that core's interrupt, whose handler takes the
+/// whole word at once. FreeRTOS makes a core reschedule this way, its own included, so most task switches
+/// that one task causes for another go through here, with the flash cache off too: `linker.lf` puts all of it
+/// but the set-up in IRAM.
+namespace crosscore_int;
+
+/// Why a core is interrupted.
+priv const YIELD: u32 = 1 << 0
+/// The clock change itself is `xtensa_vectors.S`'s; the handler has nothing left to do for it.
+priv const FREQUENCY_SWITCH: u32 = 1 << 1
+priv const PRINT_BACKTRACE: u32 = 1 << 2
+priv const GDB_CALL: u32 = 1 << 3
+priv const WATCHDOG_ABORT: u32 = 1 << 4
+
+/// `DPORT_CPU_INTR_FROM_CPU_0_REG`; core 1's follows. Writing 1 raises the interrupt and 0 clears it.
+priv const REGISTERS: u32 = 0x3FF0_00DC
+/// `ETS_FROM_CPU_INTR0_SOURCE`; core 1's follows.
+priv const SOURCE: u32 = 24
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+
+priv extern service Os {
+    @c_static("blood_crosscore_lock", init: [0xB33F_FFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// Each core's reasons.
+    @c_static("blood_crosscore_reasons", init: [0, 0]) fn reasons() -> std.ffi.MutPtr<u32>;
+    @c_symbol("esp_crosscore_isr") fn handler() -> std.ffi.CFn<u64>;
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn update_breakpoints() = "update_breakpoints";
+    fn print_backtrace(depth: i32) -> i32 = "esp_backtrace_print";
+    fn watchdog_abort(current_core: bool) = "task_wdt_timeout_abort";
+}
+
+@inline
+priv fn lock() -> u32 needs { Os } { Os.lock().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn reasons(core: u32) -> u32 needs { Os } { Os.reasons().raw().to_u32() + 4 * core }
+
+/// The handler, whose argument is the address of its core's reasons.
+@export("esp_crosscore_isr")
+@overflow(wrap)
+pub fn handle(own: u32) {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Cpu } {
+        // Cleared before the reasons are read, so that one that arrives in between raises it again.
+        idf.reg_write(REGISTERS + 4 * idf.core_id(), 0)
+        idf.enter(lock())
+        let why = idf.reg_read(own)
+        idf.reg_write(own, 0)
+        idf.exit(lock())
+        if why & YIELD != 0 { Os.switch_after_isr() }
+        if sdkconfig.ESP_SYSTEM_GDBSTUB_RUNTIME != 0 && why & GDB_CALL != 0 { Os.update_breakpoints() }
+        if why & PRINT_BACKTRACE != 0 { let _ = Os.print_backtrace(100) }
+        if sdkconfig.ESP_TASK_WDT_EN != 0 && why & WATCHDOG_ABORT != 0 { Os.watchdog_abort(false) }
+    }
+}
+
+/// Takes the calling core's interrupt. Called once on each core at start-up.
+@export("esp_crosscore_int_init")
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu } {
+        idf.enter_from_task(lock())
+        idf.reg_write(reasons(idf.core_id()), 0)
+        idf.exit_from_task(lock())
+        let core = if sdkconfig.FREERTOS_NUMBER_OF_CORES > 1 { idf.core_id() } else { 0 }
+        let e = Os.intr_alloc(SOURCE + core, INTR_FLAG_IRAM, std.ffi.CFn.raw(Os.handler()).to_u32(), reasons(core), 0)
+        idf.check_error(e, c"crosscore_int.c", 107, c"esp_crosscore_int_init", c"err")
+    }
+}
+
+/// A symbol of its own, and called by it, so that `linker.lf` can keep it in IRAM.
+@export("esp_crosscore_int_send")
+@overflow(wrap)
+pub fn send(core: i32, why: u32) {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc } {
+        idf.check(core < sdkconfig.FREERTOS_NUMBER_OF_CORES.to_i32(), c"crosscore_int.c", 112, c"esp_crosscore_int_send", c"core_id < CONFIG_FREERTOS_NUMBER_OF_CORES")
+        idf.enter(lock())
+        idf.reg_set(reasons(core.to_u32()), why)
+        idf.exit(lock())
+        idf.reg_write(REGISTERS + (if core == 0 { 0 } else { 4 }), 1)
+    }
+}
+priv extern service Send { fn to(core: i32, why: u32) = "esp_crosscore_int_send"; }
+
+@export("esp_crosscore_int_send_yield")
+pub fn send_yield(core: i32) { provide { Send } { Send.to(core, YIELD) } }
+
+@export("esp_crosscore_int_send_freq_switch")
+pub fn send_frequency_switch(core: i32) { provide { Send } { Send.to(core, FREQUENCY_SWITCH) } }
+
+@export("esp_crosscore_int_send_gdb_call")
+pub fn send_gdb_call(core: i32) { provide { Send } { Send.to(core, GDB_CALL) } }
+
+@export("esp_crosscore_int_send_print_backtrace")
+pub fn send_print_backtrace(core: i32) { provide { Send } { Send.to(core, PRINT_BACKTRACE) } }
+
+/// Left out without `CONFIG_ESP_TASK_WDT_EN`, as in C.
+@export("esp_crosscore_int_send_twdt_abort")
+pub fn send_watchdog_abort(core: i32) { provide { Send } { Send.to(core, WATCHDOG_ABORT) } }
+
+pub fn root() {}

@@ -1,0 +1,12 @@
+# The functions crosscore_int.c marks IRAM_ATTR: a task switch goes through them with the flash cache off.
+[mapping:blood_crosscore_int]
+archive: libesp_system.a
+entries:
+    crosscore_int: esp_crosscore_isr (noflash)
+    crosscore_int: esp_crosscore_int_send (noflash)
+    crosscore_int: esp_crosscore_int_send_yield (noflash)
+    crosscore_int: esp_crosscore_int_send_freq_switch (noflash)
+    crosscore_int: esp_crosscore_int_send_gdb_call (noflash)
+    crosscore_int: esp_crosscore_int_send_print_backtrace (noflash)
+    if ESP_TASK_WDT_EN = y:
+        crosscore_int: esp_crosscore_int_send_twdt_abort (noflash)
