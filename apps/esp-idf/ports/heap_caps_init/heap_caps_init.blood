@@ -34,7 +34,7 @@ priv const INVALID_SIZE: i32 = 0x104
 /// heap that field holds the heap's handle. `startup_stack` is a C `bool`: its low byte.
 @repr(C) @derive(Copy)
 pub struct Region { start: u32, size: u32, kind: u32, heap: u32, startup_stack: u32 }
-/// The ESP32 has 45 regions at most, and each reservation can split one more.
+/// The ESP32 has 45 regions at most, and each reservation can split one more: 52 to 56 in every app of IDF's.
 priv const MOST: u64 = 80
 @repr(C)
 pub struct Regions { all: [Region; 80] }
@@ -154,6 +154,8 @@ pub fn init() {
         let regions = Regions { all: [Region { start: 0, size: 0, kind: 0, heap: 0, startup_stack: 0 }; 80] }
         if Layout.max_count().to_u64() > MOST {
             check(false, 63, c"heap_caps_init", c"soc_get_available_memory_region_max_count() <= 80")
+            // With asserts compiled out too: there is no going on without a heap.
+            idf.Libc.abort()
             return
         }
         let found = Layout.available(mut regions).to_u64()
