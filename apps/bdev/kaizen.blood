@@ -31,15 +31,16 @@ pub struct KaizenTally {
     reported: u64,
 }
 
-/// The pathspecs the leak scan skips: policy definitions, the license fixture and the release
+/// The pathspecs the leak scan skips: policy definitions, the unfilled Apache license texts and the release
 /// scripts' public known_hosts pins.
-pub const KAIZEN_LEAK_EXCLUDES: [str; 8] = [
+pub const KAIZEN_LEAK_EXCLUDES: [str; 9] = [
     ":(exclude)tools/kaizen-check",
     ":(exclude)apps/bdev/release/check.blood",
     ":(exclude)apps/bdev/release_check_tests.blood",
     ":(exclude)tools/check-release-tarball.sh",
     ":(exclude)tools/release-readme-test.sh",
     ":(exclude)apps/blood-image/fixtures/jpeg/LICENSE-JPEG-DECODER-APACHE",
+    ":(exclude)apps/esp-idf/ports/LICENSE",
     ":(exclude).github/release/push-aur.sh",
     ":(exclude).github/release/push-homebrew.sh",
 ]

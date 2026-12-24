@@ -90,8 +90,8 @@ pub fn std.rt.atomic_load_at<T: std.Copy>(addr: u64, order: Ordering) -> T = @in
 pub fn std.rt.atomic_store_at<T: std.Copy>(addr: u64, val: T, order: Ordering) = @intrinsic("atomic_store_at");
 /// C's `volatile` access at a raw address, for device registers: exactly one load or store of `T`'s
 /// width that is never removed, merged, split or reordered against another volatile access. It orders
-/// nothing else and is not atomic beyond what the machine gives an access of that width. `order` is
-/// unused; pass `.Relaxed`.
+/// nothing else and is not atomic beyond what the machine gives an access of that width. The
+/// ESP32 has no 8-byte access, so a `u64` there is refused. `order` is unused; pass `.Relaxed`.
 pub fn std.rt.volatile_load_at<T: std.Copy>(addr: u64, order: Ordering) -> T = @intrinsic("volatile_load_at");
 pub fn std.rt.volatile_store_at<T: std.Copy>(addr: u64, val: T, order: Ordering) = @intrinsic("volatile_store_at");
 pub fn std.rt.atomic_swap_at<T: std.Copy>(addr: u64, val: T, order: Ordering) -> T = @intrinsic("atomic_swap_at");

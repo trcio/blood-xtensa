@@ -49,6 +49,8 @@ priv fn esp_idf_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     push_esp_idf_stderr(mut out, link)
     push_esp_idf_allocs(mut out, link)
     push_esp_idf_clock(mut out, link)
+    // The ESP32's libgcc has no half-float conversions, and LLVM calls them as WebAssembly does.
+    push_freestanding_f16_libcalls(mut out, link)
     push_esp_idf_parking(mut out, link)
     push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
     out.push("\n")

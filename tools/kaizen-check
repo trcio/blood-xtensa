@@ -197,6 +197,7 @@ git grep --untracked -nI -E "$leak_re" -- . \
     ':(exclude)apps/bdev/release/check.blood' ':(exclude)apps/bdev/release_check_tests.blood' \
     ':(exclude)tools/check-release-tarball.sh' ':(exclude)tools/release-readme-test.sh' \
     ':(exclude)apps/blood-image/fixtures/jpeg/LICENSE-JPEG-DECODER-APACHE' \
+    ':(exclude)apps/esp-idf/ports/LICENSE' \
     ':(exclude).github/release/push-aur.sh' ':(exclude).github/release/push-homebrew.sh' \
     > "$tmp/leaks" || [ "$?" -eq 1 ] || exit 2
 # Published prose also forbids generic home paths;

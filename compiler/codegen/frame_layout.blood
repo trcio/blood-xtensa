@@ -469,7 +469,7 @@ priv fn fl_op_reads_raw_mem(op: BirOp) -> bool {
         | BirOp.CCall => true,
         BirOp.AtomicLoad { target, .. }
         | BirOp.AtomicRmw { target, .. }
-        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,
+        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr | AtomTarget.Device,
         BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Load || kind is LaneOpKind.LoadSlice,
         _ => false,
     }
@@ -487,7 +487,7 @@ priv fn fl_op_writes_raw_mem(op: BirOp) -> bool {
         | BirOp.RtStateSet => true,
         BirOp.AtomicStore { target, .. }
         | BirOp.AtomicRmw { target, .. }
-        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr,
+        | BirOp.AtomicCmpXchg { target, .. } => target is AtomTarget.Addr | AtomTarget.Device,
         BirOp.LaneOp { kind, .. } => kind is LaneOpKind.Store || kind is LaneOpKind.StoreSlice,
         _ => false,
     }
@@ -1151,7 +1151,7 @@ priv fn fl_step_forward_inst(
         },
         _ => {
             // Mutating ops (`BufPush`, `BufSet`, `BufCopyBytes`, `StrPush`, `TakeRec`) write slots;
-            // raw-memory stores (`RtStore*`, `CellStore`, `RtStateSet`, `AtomTarget.Addr`, `RtMemcpy`,
+            // raw-memory stores (`RtStore*`, `CellStore`, `RtStateSet`, `AtomTarget.Addr` or `.Device`, `RtMemcpy`,
             // `LaneOp.Store*`) have empty `lo.writes` and taint `mem_taint` directly.
             let write_t: u8 = 0u8
             for r in lo.reads { write_t = fl_combine_taint(write_t, reg_taint[r.to_u64()]) }

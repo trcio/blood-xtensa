@@ -58,6 +58,9 @@ test "the ESP-IDF runtime unit calls IDF and defines no private function" {
     assert target_c_symbol_alias(.XtensaEsp32, "__wasi_clock_time_get") == .Some("__blood_esp_clock_time_get")
     assert ir.contains("i32 @__blood_esp_clock_time_get(i32 %clock, i32 %gap, i64 %precision, ptr %out)")
     assert ir.contains("@__blood_rt_tls = ") && ir.contains("global [256 x i8] zeroinitializer")
+    // Its libgcc has no half-float conversions; LLVM passes a `half` to them in the low 16 bits of a word.
+    assert ir.contains("i32 @__truncsfhf2(float %a)") && ir.contains("float @__extendhfsf2(i32 %a)")
+    assert ir.contains("i32 @__truncdfhf2(double %a)") && ir.contains("double @__extendhfdf2(i32 %a)")
     // Espressif's LLVM calls a `private` function by a name no object defines.
     assert !ir.contains("define private")
     // The Xtensa ELF ABI has no PC-relative data relocation.
@@ -101,4 +104,10 @@ test "a libc call with u64 pointers and sizes goes to the ESP32 as words, with n
     sig.symbol = "driver_write"
     let wide = c_sig_abi(m, mut memo, LlvmTarget.XtensaEsp32, sig)?
     assert wide.pads == [0u64, 1u64, 0u64]
+}
+
+test "the ESP32 refuses a volatile access of 8 bytes, which would be two" {
+    for w in [AtomWidth.U8, .U16, .U32] { device_width_ok(.XtensaEsp32, w)? }
+    assert try { device_width_ok(.XtensaEsp32, .U64)?; false } catch { BodyGap { .. } => true }
+    for target in [LlvmTarget.Wasm32Unknown, .Aarch64Linux, .X86_64Linux] { device_width_ok(target, .U64)? }
 }

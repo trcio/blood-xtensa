@@ -65,7 +65,7 @@ priv fn ts_all_fixtures() -> Vec<TargetSpecFixture> {
         ts_posix_fixture(TargetId.Aarch64Watchos, LlvmTarget.Aarch64Watchos, ParsedEnv.Darwin, "arm64-apple-watchos26.0", PosixLibc.Darwin, TlsDialect.Default, ErrnoKind.DarwinError, "__error"),
         ts_posix_fixture(TargetId.Aarch64WatchosSimulator, LlvmTarget.Aarch64WatchosSimulator, ParsedEnv.Darwin, "arm64-apple-watchos10.0-simulator", PosixLibc.Darwin, TlsDialect.Default, ErrnoKind.DarwinError, "__error"),
         ts_posix_fixture(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, ParsedEnv.Android, "aarch64-unknown-linux-android28", PosixLibc.Bionic, TlsDialect.Default, ErrnoKind.BionicErrno, "__errno"),
-        TargetSpecFixture { id: TargetId.XtensaEsp32, llvm: LlvmTarget.XtensaEsp32, env: ParsedEnv.EspIdf, triple: "xtensa-esp-unknown-elf", runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.Toolchain, stderr: StderrSink.PosixWrite, errno: ErrnoProvider.Host(ErrnoKind.NewlibErrno), errno_sym: "__errno" },
+        TargetSpecFixture { id: TargetId.XtensaEsp32, llvm: LlvmTarget.XtensaEsp32, env: ParsedEnv.EspIdf, triple: "xtensa-esp-unknown-elf", runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.FreestandingI32, stderr: StderrSink.PosixWrite, errno: ErrnoProvider.Host(ErrnoKind.NewlibErrno), errno_sym: "__errno" },
     ]
 }
 

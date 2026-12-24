@@ -175,7 +175,7 @@ pub const TARGET_SPECS: [TargetSpec; 21] = [
     posix_spec(TargetId.Aarch64Watchos, LlvmTarget.Aarch64Watchos, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64WatchosSimulator, LlvmTarget.Aarch64WatchosSimulator, PosixLibc.Darwin, TlsDialect.Default),
     posix_spec(TargetId.Aarch64Android, LlvmTarget.Aarch64Android, PosixLibc.Bionic, TlsDialect.Default),
-    TargetSpec { id: TargetId.XtensaEsp32, layout: target_profile(LlvmTarget.XtensaEsp32), runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.Toolchain },
+    TargetSpec { id: TargetId.XtensaEsp32, layout: target_profile(LlvmTarget.XtensaEsp32), runtime: TargetRuntime.EspIdf, fp16: Fp16Mode.FreestandingI32 },
 ]
 
 @budget(max_heap_allocs: 0)

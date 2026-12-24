@@ -355,6 +355,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                 let p = atom_target_ptr(mut out, mut fe, c, m, mut memo, target)?
                 let (ity, al) = atom_width_ty(width)
                 if target is AtomTarget.Device {
+                    device_width_ok(c.target, width)?
                     if m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Bool { fail BodyGap { reason: "a volatile load takes an integer, not a bool" } }
                     emit_ir3(mut out, fe, "  ~0 = load volatile ~1, ptr ~2, align ~n\n", al, reg_ssa(fe, dst), ity, p)
                     return
@@ -371,6 +372,7 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             let (ity, al) = atom_width_ty(width)
             let v = atom_in_val(mut out, mut fe, m.types[body_reg_ty(c, val).to_u64()] is BirTypeNode.Bool, val)
             if target is AtomTarget.Device {
+                device_width_ok(c.target, width)?
                 emit_ir3(mut out, fe, "  store volatile ~0 ~1, ptr ~2, align ~n\n", al, ity, v, p)
                 return
             }
@@ -510,6 +512,11 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         }
         _ => fail BodyGap { reason: "runtime primitive emitter received a foreign op" }
     }
+}
+
+/// Refuse the one device access no ESP32 instruction makes: 8 bytes, which LLVM would split in two.
+priv fn device_width_ok(target: LlvmTarget, w: AtomWidth) fails { BodyGap } {
+    if w is AtomWidth.U64 && target_is_esp_idf(target) { fail BodyGap { reason: "a 64-bit volatile access is not one instruction on the ESP32" } }
 }
 
 priv fn atom_width_ty(w: AtomWidth) -> (str, u64) {
