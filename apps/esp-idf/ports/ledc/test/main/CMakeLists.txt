@@ -1,0 +1,1 @@
+idf_component_register(SRCS test_pwm.c REQUIRES esp_driver_ledc esp_driver_mcpwm esp_driver_gpio esp_timer unity test_utils WHOLE_ARCHIVE)
