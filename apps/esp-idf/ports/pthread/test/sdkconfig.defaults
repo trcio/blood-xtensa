@@ -1,0 +1,4 @@
+# Some of the cases starve the watchdog, and the timing ones need a fine tick.
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=2000
+CONFIG_FREERTOS_HZ=1000
