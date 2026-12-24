@@ -1,0 +1,346 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_timer.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's timers: every function `components/esp_driver_mcpwm/src/mcpwm_timer.c` exports on
+/// the ESP32, and its interrupt handler. A timer counts to its peak and back to zero, or up and down between
+/// them; operators turn the count into a waveform. `mcpwm.blood` has what the driver's files share.
+///
+/// With `CONFIG_MCPWM_ISR_IRAM_SAFE` the handler runs while the flash cache is off. With
+/// `CONFIG_MCPWM_CTRL_FUNC_IN_IRAM` so does `mcpwm_timer_set_period`, which IDF's `linker.lf` places.
+namespace mcpwm_timer;
+
+/// Fields of a timer's registers.
+priv const PERIOD: u32 = 0xFFFF
+priv const PERIOD_SHIFT: u32 = 8
+priv const PERIOD_ON_ZERO: u32 = 1 << 24
+priv const PERIOD_ON_SYNC: u32 = 1 << 25
+priv const START: u32 = 7
+priv const COUNT_MODE: u32 = 3
+priv const COUNT_MODE_SHIFT: u32 = 3
+priv const PHASE: u32 = 0xFFFF
+priv const PHASE_SHIFT: u32 = 4
+priv const PHASE_DOWN_SHIFT: u32 = 20
+
+/// `timer_synci_cfg`'s three bits for each timer: a timer's sync out is its number plus 1, a pad's plus 4.
+priv const SYNC_FROM_TIMER: u32 = 1
+priv const SYNC_FROM_PAD: u32 = 4
+
+priv const CLOCK_PLL_160M: u32 = 6
+priv const PRESCALE_MAX: u32 = 256
+priv const COMMANDS: u32 = 5
+
+/// `mcpwm_timer_config_t`, its flags, and `mcpwm_timer_sync_phase_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { group: u32, clock: u32, resolution: u32, mode: u32, period: u32, priority: u32, flags: u32 }
+priv const UPDATE_ON_EMPTY: u32 = 1
+priv const UPDATE_ON_SYNC: u32 = 2
+priv const ALLOW_POWER_DOWN: u32 = 4
+@repr(C) @derive(Copy)
+pub struct SyncPhase { source: u32, count: u32, direction: u32 }
+
+priv extern service C {
+    fn hal_reset(hal: u32, timer: u32) = "mcpwm_hal_timer_reset";
+    @c_symbol("mcpwm_timer_default_isr") fn handler() -> std.ffi.CFn<u64>;
+}
+
+/// Every event of a timer.
+@inline(always)
+priv fn events(id: u32) -> u32 { mcpwm.event(mcpwm.EVENT_STOP, id) | mcpwm.event(mcpwm.EVENT_EMPTY, id) | mcpwm.event(mcpwm.EVENT_FULL, id) }
+
+/// The highest count in a period: half of it when the timer counts up and down.
+@inline(always)
+priv fn peak_of(mode: u32, period: u32) -> u32 { if mode == mcpwm.MODE_UP_DOWN { period / 2 } else { period } }
+@inline(always)
+priv fn valid_peak(peak: u32) -> bool { peak > 0 && peak < mcpwm.COUNT_MAX }
+/// Counting one way, the hardware's period runs from 0 to the peak less 1.
+@inline(always) @overflow(wrap)
+priv fn set_peak(timer: u32, peak: u32) needs { std.Unsafe } {
+    mcpwm.reg_put(mcpwm.timer_reg(timer, mcpwm.TIMER_CONFIG0), PERIOD, PERIOD_SHIFT, if mcpwm.get(timer, mcpwm.TIMER_MODE) == mcpwm.MODE_UP_DOWN { peak } else { peak - 1 })
+    mcpwm.set(timer, mcpwm.TIMER_PEAK, peak)
+}
+
+@overflow(wrap)
+priv fn destroy(timer: u32) -> i32 needs { std.Unsafe, mcpwm.Group, mcpwm.Intr, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+    if mcpwm.get(timer, mcpwm.TIMER_INTR) != 0 {
+        let e = mcpwm.Intr.free(mcpwm.get(timer, mcpwm.TIMER_INTR))
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_destroy", 75, c"uninstall interrupt service failed") }
+    }
+    if mcpwm.get(timer, mcpwm.TIMER_GROUP) != 0 { mcpwm.leave_group(mcpwm.get(timer, mcpwm.TIMER_GROUP), mcpwm.GROUP_TIMERS, mcpwm.get(timer, mcpwm.TIMER_ID)) }
+    idf.Libc.free(timer)
+    idf.OK
+}
+
+/// Finds a new timer its group, clock and prescaler, and sets its registers.
+@inline @overflow(wrap)
+priv fn set_up(timer: u32, c: Config, peak: u32) -> i32 needs { std.Unsafe, C, mcpwm.Group, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+    let joined = mcpwm.join_group(c.group, timer, mcpwm.TIMER_GROUP, mcpwm.TIMER_ID, mcpwm.GROUP_TIMERS, mcpwm.TIMERS, c"mcpwm_timer_register_to_group", 36, 55, c"%sE (%lu) %s: %s(%d): no free timer in group (%d)%s\n")
+    if joined != idf.OK { return mcpwm.refuse(joined, c"mcpwm_new_timer", 112, c"register timer failed") }
+    let group = mcpwm.get(timer, mcpwm.TIMER_GROUP)
+    let agreed = mcpwm.Group.check_priority(group, c.priority)
+    if agreed != idf.OK { return mcpwm.refuse(agreed, c"mcpwm_new_timer", 120, c"set group interrupt priority failed") }
+    let clocked = mcpwm.Group.select_clock(group, if c.clock != 0 { c.clock } else { CLOCK_PLL_160M })
+    if clocked != idf.OK { return mcpwm.refuse(clocked, c"mcpwm_new_timer", 124, c"set group clock failed") }
+    C.hal_reset(group + mcpwm.GROUP_HAL, mcpwm.get(timer, mcpwm.TIMER_ID))
+    let prescale: u32 = 0
+    let divided = mcpwm.Group.set_prescale(group, c.resolution, PRESCALE_MAX, mut prescale)
+    if divided != idf.OK { return mcpwm.refuse(divided, c"mcpwm_new_timer", 129, c"set prescale failed") }
+    let config = mcpwm.timer_reg(timer, mcpwm.TIMER_CONFIG0)
+    idf.reg_field(config, 0xFF, prescale - 1)
+    let resolution = mcpwm.get(group, mcpwm.GROUP_RESOLUTION) / prescale
+    mcpwm.set(timer, mcpwm.TIMER_RESOLUTION, resolution)
+    if resolution != c.resolution { mcpwm.warn_number(c"%sW (%lu) %s: adjust timer resolution to %luHz%s\n", resolution) }
+
+    mcpwm.set(timer, mcpwm.TIMER_MODE, c.mode)
+    set_peak(timer, peak)
+    // `mcpwm_ll_timer_set_count_mode` numbers the modes as the register does.
+    if c.mode <= mcpwm.MODE_UP_DOWN { mcpwm.reg_put(mcpwm.timer_reg(timer, mcpwm.TIMER_CONFIG1), COUNT_MODE, COUNT_MODE_SHIFT, c.mode) } else { mcpwm.hal_unreachable(332, c"mcpwm_ll_timer_set_count_mode") }
+    mcpwm.reg_switch(config, PERIOD_ON_SYNC, c.flags & UPDATE_ON_SYNC != 0)
+    mcpwm.reg_switch(config, PERIOD_ON_ZERO, c.flags & UPDATE_ON_EMPTY != 0)
+    mcpwm.make_mux(timer + mcpwm.TIMER_MUX)
+    mcpwm.set(timer, mcpwm.TIMER_STATE, mcpwm.INIT)
+    idf.OK
+}
+
+@export("mcpwm_new_timer")
+pub fn new_timer(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Intr, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        mcpwm.show_debug()
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_timer", 91, c"invalid argument") }
+        if out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_timer", 91, c"invalid argument") }
+        let c = given.read()
+        let grouped = mcpwm.check_group(c.group, c"mcpwm_new_timer", 92)
+        if grouped != idf.OK { return grouped }
+        let ranked = mcpwm.check_priority(c.priority, c"mcpwm_new_timer", 95)
+        if ranked != idf.OK { return ranked }
+        let peak = peak_of(c.mode, c.period)
+        if !valid_peak(peak) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_timer", 103, c"invalid period ticks") }
+        // The ESP32 cannot save these registers through light sleep.
+        if c.flags & ALLOW_POWER_DOWN != 0 { return mcpwm.refuse(idf.NOT_SUPPORTED, c"mcpwm_new_timer", 106, c"register back up is not supported") }
+        let timer = mcpwm.make(mcpwm.TIMER_BYTES)
+        if timer == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_timer", 110, c"no mem for timer") }
+        let e = set_up(timer, c, peak)
+        if e != idf.OK {
+            let _ = destroy(timer)
+            return e
+        }
+        idf.store(out, timer)
+        mcpwm.debug(c"D (%lu) %s: new timer(%d,%d) at %p, resolution:%luHz, peak:%lu, count_mod:%c\n", c.group, mcpwm.get(timer, mcpwm.TIMER_ID), timer, mcpwm.get(timer, mcpwm.TIMER_RESOLUTION), peak,
+            if c.mode == mcpwm.MODE_PAUSE { 'S' } else if c.mode == mcpwm.MODE_UP { 'U' } else if c.mode == mcpwm.MODE_DOWN { 'D' } else { 'B' })
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_timer")
+pub fn del_timer(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Intr, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_timer", 170, c"invalid argument") }
+        if mcpwm.get(timer, mcpwm.TIMER_SYNC) != 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_del_timer", 172, c"timer sync_src still in working") }
+        if mcpwm.get(timer, mcpwm.TIMER_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_del_timer", 173, c"timer not in init state") }
+        let group = mcpwm.get(timer, mcpwm.TIMER_GROUP)
+        let id = mcpwm.get(timer, mcpwm.TIMER_ID)
+        mcpwm.drop_events(group, events(id))
+        mcpwm.debug(c"D (%lu) %s: del timer (%d,%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), id, 0, 0, 0, 0)
+        let e = destroy(timer)
+        if e != idf.OK { mcpwm.refuse(e, c"mcpwm_del_timer", 186, c"destroy timer failed") } else { idf.OK }
+    }
+}
+
+@export("mcpwm_timer_set_period")
+pub fn set_period(timer: u32, period: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse_early(idf.INVALID_ARG, c"mcpwm_timer_set_period", 192, c"invalid argument") }
+        let peak = peak_of(mcpwm.get(timer, mcpwm.TIMER_MODE), period)
+        if !valid_peak(peak) { return mcpwm.refuse_early(idf.INVALID_ARG, c"mcpwm_timer_set_period", 200, c"invalid period ticks") }
+        set_peak(timer, peak)
+        idf.OK
+    }
+}
+
+/// `mcpwm_timer_event_callbacks_t`.
+@repr(C) @derive(Copy)
+pub struct Callbacks { on_full: u32, on_empty: u32, on_stop: u32 }
+
+@export("mcpwm_timer_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(timer: u32, callbacks: Option<std.ffi.Ptr<Callbacks>>, user: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, idf.Rtos, mcpwm.Say, idf.Log } {
+        let Option.Some(given) = callbacks else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 208, c"invalid argument") }
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 208, c"invalid argument") }
+        let c = given.read()
+        if !mcpwm.callable(c.on_empty) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 216, c"on_empty callback not in IRAM") }
+        if !mcpwm.callable(c.on_full) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 219, c"on_full callback not in IRAM") }
+        if !mcpwm.callable(c.on_stop) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 222, c"on_stop callback not in IRAM") }
+        if !mcpwm.reachable(user) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_register_event_callbacks", 225, c"user context not in internal RAM") }
+        let group = mcpwm.get(timer, mcpwm.TIMER_GROUP)
+        let id = mcpwm.get(timer, mcpwm.TIMER_ID)
+        if mcpwm.get(timer, mcpwm.TIMER_INTR) == 0 {
+            if mcpwm.get(timer, mcpwm.TIMER_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_timer_register_event_callbacks", 231, c"timer not in init state") }
+            let e = mcpwm.install(group, mcpwm.INTR_DISABLED, events(id), C.handler(), timer, timer + mcpwm.TIMER_INTR)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_register_event_callbacks", 234, c"install interrupt service for timer failed") }
+        }
+        idf.enter(group + mcpwm.GROUP_MUX)
+        mcpwm.switch_events(group, mcpwm.event(mcpwm.EVENT_FULL, id), c.on_full != 0)
+        mcpwm.switch_events(group, mcpwm.event(mcpwm.EVENT_EMPTY, id), c.on_empty != 0)
+        mcpwm.switch_events(group, mcpwm.event(mcpwm.EVENT_STOP, id), c.on_stop != 0)
+        idf.exit(group + mcpwm.GROUP_MUX)
+        mcpwm.set(timer, mcpwm.TIMER_ON_STOP, c.on_stop)
+        mcpwm.set(timer, mcpwm.TIMER_ON_FULL, c.on_full)
+        mcpwm.set(timer, mcpwm.TIMER_ON_EMPTY, c.on_empty)
+        mcpwm.set(timer, mcpwm.TIMER_USER, user)
+        idf.OK
+    }
+}
+
+/// The count and which way it goes, from one read of the register that holds both.
+@inline(always)
+priv fn phase(timer: u32) -> mcpwm.Event needs { std.Unsafe } {
+    let status = idf.reg_read(mcpwm.timer_reg(timer, mcpwm.TIMER_STATUS))
+    mcpwm.Event { value: status & mcpwm.STATUS_COUNT, detail: status >> mcpwm.STATUS_DOWN_SHIFT & 1 }
+}
+
+@export("mcpwm_timer_get_phase")
+@overflow(wrap)
+pub fn get_phase(timer: u32, count: u32, direction: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, mcpwm.Say, idf.Log } {
+        if timer == 0 || count == 0 || direction == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_get_phase", 255, c"invalid argument") }
+        idf.enter(timer + mcpwm.TIMER_MUX)
+        let now = phase(timer)
+        idf.store(count, now.value)
+        idf.store(direction, now.detail)
+        idf.exit(timer + mcpwm.TIMER_MUX)
+        idf.OK
+    }
+}
+
+@export("mcpwm_timer_enable")
+pub fn enable(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Intr, mcpwm.Power, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_enable", 269, c"invalid argument") }
+        if mcpwm.get(timer, mcpwm.TIMER_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_timer_enable", 270, c"timer not in init state") }
+        if mcpwm.get(timer, mcpwm.TIMER_INTR) != 0 {
+            let e = mcpwm.Intr.enable(mcpwm.get(timer, mcpwm.TIMER_INTR))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_enable", 273, c"enable interrupt failed") }
+        }
+        let lock = mcpwm.get(mcpwm.get(timer, mcpwm.TIMER_GROUP), mcpwm.GROUP_PM_LOCK)
+        if lock != 0 {
+            let e = mcpwm.Power.acquire(lock)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_enable", 276, c"acquire pm lock failed") }
+        }
+        mcpwm.set(timer, mcpwm.TIMER_STATE, mcpwm.ENABLED)
+        idf.OK
+    }
+}
+
+@export("mcpwm_timer_disable")
+pub fn disable(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Intr, mcpwm.Power, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_disable", 284, c"invalid argument") }
+        if mcpwm.get(timer, mcpwm.TIMER_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_timer_disable", 285, c"timer not in enable state") }
+        if mcpwm.get(timer, mcpwm.TIMER_INTR) != 0 {
+            let e = mcpwm.Intr.disable(mcpwm.get(timer, mcpwm.TIMER_INTR))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_disable", 288, c"disable interrupt failed") }
+        }
+        let lock = mcpwm.get(mcpwm.get(timer, mcpwm.TIMER_GROUP), mcpwm.GROUP_PM_LOCK)
+        if lock != 0 {
+            let e = mcpwm.Power.release(lock)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_timer_disable", 291, c"acquire pm lock failed") }
+        }
+        mcpwm.set(timer, mcpwm.TIMER_STATE, mcpwm.INIT)
+        idf.OK
+    }
+}
+
+@export("mcpwm_timer_start_stop")
+@overflow(wrap)
+pub fn start_stop(timer: u32, command: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_start_stop", 299, c"invalid argument") }
+        if mcpwm.get(timer, mcpwm.TIMER_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_timer_start_stop", 300, c"timer not in enable state") }
+        idf.enter(timer + mcpwm.TIMER_MUX)
+        // `mcpwm_ll_timer_set_start_stop_command` numbers the commands as the register does.
+        if command < COMMANDS { idf.reg_field(mcpwm.timer_reg(timer, mcpwm.TIMER_CONFIG1), START, command) } else { mcpwm.hal_unreachable(363, c"mcpwm_ll_timer_set_start_stop_command") }
+        idf.exit(timer + mcpwm.TIMER_MUX)
+        idf.OK
+    }
+}
+
+/// Whether a timer that counts in `mode` can take a phase that counts in `direction`.
+@inline
+priv fn can_go(mode: u32, direction: u32) -> bool {
+    if mode == mcpwm.MODE_UP { return direction == mcpwm.UP }
+    if mode == mcpwm.MODE_DOWN { return direction == mcpwm.DOWN }
+    mode != mcpwm.MODE_PAUSE
+}
+
+/// Takes a sync source as the timer's: one of its own group, or a software one no other timer has.
+@overflow(wrap)
+priv fn follow(timer: u32, source: u32) -> i32 needs { std.Unsafe, mcpwm.Say, idf.Log } {
+    let group = mcpwm.get(timer, mcpwm.TIMER_GROUP)
+    let id = mcpwm.get(timer, mcpwm.TIMER_ID)
+    let kind = mcpwm.get(source, mcpwm.BASE_TYPE)
+    if kind == mcpwm.SYNC_SOFT {
+        if mcpwm.get(source, mcpwm.SOFT_SYNC_FROM) == mcpwm.FROM_TIMER && mcpwm.get(source, mcpwm.SOFT_SYNC_OWNER) != timer {
+            return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_timer_set_phase_on_sync", 353, c"soft sync already used by another timer")
+        }
+        mcpwm.set(source, mcpwm.SOFT_SYNC_FROM, mcpwm.FROM_TIMER)
+        mcpwm.set(source, mcpwm.SOFT_SYNC_OWNER, timer)
+        mcpwm.set(source, mcpwm.BASE_GROUP, group)
+        return idf.OK
+    }
+    if group != mcpwm.get(source, mcpwm.BASE_GROUP) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_set_phase_on_sync", if kind == mcpwm.SYNC_TIMER { 335 } else { 343 }, c"timer and sync source are not in the same group") }
+    let group_id = mcpwm.get(group, mcpwm.GROUP_ID)
+    let select = mcpwm.registers(group) + mcpwm.TIMER_SYNC_SELECT
+    if kind == mcpwm.SYNC_TIMER {
+        let from = mcpwm.get(mcpwm.get(source, mcpwm.TIMER_SYNC_TIMER), mcpwm.TIMER_ID)
+        mcpwm.reg_put(select, 7, 3 * id, from + SYNC_FROM_TIMER)
+        mcpwm.debug(c"D (%lu) %s: enable sync to timer (%d,%d) for timer (%d,%d)\n", group_id, from, group_id, id, 0, 0)
+    } else {
+        mcpwm.reg_put(select, 7, 3 * id, mcpwm.get(source, mcpwm.SYNC_ID) + SYNC_FROM_PAD)
+        mcpwm.debug(c"D (%lu) %s: enable sync to gpio (%d) for timer (%d,%d)\n", mcpwm.get(source, mcpwm.SYNC_PAD), group_id, id, 0, 0, 0)
+    }
+    idf.OK
+}
+
+@export("mcpwm_timer_set_phase_on_sync")
+pub fn set_phase_on_sync(timer: u32, config: Option<std.ffi.Ptr<SyncPhase>>) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_set_phase_on_sync", 311, c"invalid argument") }
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_set_phase_on_sync", 311, c"invalid argument") }
+        let c = given.read()
+        if !can_go(mcpwm.get(timer, mcpwm.TIMER_MODE), c.direction) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_set_phase_on_sync", 328, c"invalid sync direction") }
+        let sync = mcpwm.timer_reg(timer, mcpwm.TIMER_SYNC_CONFIG)
+        if c.source == 0 {
+            idf.reg_clear(sync, mcpwm.SYNC_IN)
+            mcpwm.debug(c"D (%lu) %s: disable sync for timer (%d,%d)\n", mcpwm.get(mcpwm.get(timer, mcpwm.TIMER_GROUP), mcpwm.GROUP_ID), mcpwm.get(timer, mcpwm.TIMER_ID), 0, 0, 0, 0)
+            return idf.OK
+        }
+        if c.count >= mcpwm.COUNT_MAX { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_timer_set_phase_on_sync", 332, c"invalid sync count value") }
+        let e = follow(timer, c.source)
+        if e != idf.OK { return e }
+        mcpwm.reg_put(sync, 1, PHASE_DOWN_SHIFT, c.direction)
+        mcpwm.reg_put(sync, PHASE, PHASE_SHIFT, c.count)
+        idf.reg_set(sync, mcpwm.SYNC_IN)
+        idf.OK
+    }
+}
+
+@export("mcpwm_timer_default_isr")
+@overflow(wrap)
+pub fn default_isr(timer: u32) {
+    provide { std.Unsafe, mcpwm.Intr } { provide { mcpwm.Callback } {
+        let id = mcpwm.get(timer, mcpwm.TIMER_ID)
+        let due = mcpwm.take_events(mcpwm.get(timer, mcpwm.TIMER_GROUP), events(id))
+        let data = phase(timer)
+        let user = mcpwm.get(timer, mcpwm.TIMER_USER)
+        let stopped = mcpwm.call_back(due, mcpwm.event(mcpwm.EVENT_STOP, id), mcpwm.get(timer, mcpwm.TIMER_ON_STOP), timer, mut data, user)
+        let full = mcpwm.call_back(due, mcpwm.event(mcpwm.EVENT_FULL, id), mcpwm.get(timer, mcpwm.TIMER_ON_FULL), timer, mut data, user)
+        let empty = mcpwm.call_back(due, mcpwm.event(mcpwm.EVENT_EMPTY, id), mcpwm.get(timer, mcpwm.TIMER_ON_EMPTY), timer, mut data, user)
+        if stopped || full || empty { mcpwm.Intr.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}

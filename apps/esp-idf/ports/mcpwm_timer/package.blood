@@ -1,0 +1,2 @@
+/// `components/esp_driver_mcpwm/src/mcpwm_timer.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "mcpwm_timer", entry: "mcpwm_timer.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
