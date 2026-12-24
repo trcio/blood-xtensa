@@ -1,0 +1,696 @@
+// SPDX-FileCopyrightText: 2018-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/pthread/pthread.c.
+
+/// POSIX threads, mutexes and their attributes: every symbol `components/pthread/pthread.c` exports.
+///
+/// A thread is a FreeRTOS task with a record on a list, and a `pthread_t` is that record's address. A task
+/// that ends suspends itself, or tells the task that joins it, which then deletes it; a detached one
+/// deletes itself. A mutex is a FreeRTOS mutex and its type. `layout.c` holds C's compiler to the types
+/// and constants below.
+///
+/// Blood's own threads run on this, so nothing here may allocate or lock through Blood's runtime. Its
+/// compiler keeps eleven of these names for itself and refuses an `@export` of them, so they are exported
+/// with `blood_` in front and `port.cmake` has objcopy take it off.
+namespace pthread;
+
+/// `esp_pthread_t`, by byte offset: the next record, the task, the task joining it, whether it has
+/// ended, whether it is detached, what it answered, and what [[run]] was given.
+priv const NEXT: u32 = 0
+priv const TASK: u32 = 4
+priv const JOINER: u32 = 8
+priv const ENDED: u32 = 12
+priv const DETACHED: u32 = 16
+priv const ANSWER: u32 = 20
+priv const START: u32 = 24
+priv const THREAD_BYTES: u32 = 28
+
+/// `esp_pthread_task_arg_t`: the function, its argument, and the configuration the thread was made with.
+priv const ENTRY: u32 = 0
+priv const ARGUMENT: u32 = 4
+priv const START_CONFIG: u32 = 8
+priv const START_BYTES: u32 = START_CONFIG + CONFIG_BYTES
+
+/// `esp_pthread_cfg_t`, which [[Config]] is too.
+priv const STACK: u32 = 0
+priv const PRIORITY: u32 = 4
+priv const INHERIT: u32 = 8
+priv const NAME: u32 = 12
+priv const CORE: u32 = 16
+priv const CAPS: u32 = 20
+priv const CONFIG_BYTES: u32 = 24
+
+@repr(C) @derive(Copy)
+pub struct Config { stack: u32, priority: u32, inherit: bool, name: u32, core: u32, caps: u32 }
+
+/// `esp_pthread_mutex_t`.
+priv const SEMAPHORE: u32 = 0
+priv const KIND: u32 = 4
+priv const MUTEX_BYTES: u32 = 8
+
+/// `PTHREAD_MUTEX_*`, and `PTHREAD_MUTEX_INITIALIZER`: a mutex its first user makes.
+priv const NORMAL: u32 = 0
+priv const RECURSIVE: u32 = 1
+priv const ERROR_CHECK: u32 = 2
+priv const NOT_MADE: u32 = 0xFFFF_FFFF
+
+/// `pthread_mutexattr_t`, `pthread_attr_t` and `pthread_once_t`.
+priv const MUTEX_SET: u32 = 0
+priv const MUTEX_KIND: u32 = 4
+priv const MUTEX_ATTRIBUTE_BYTES: u32 = 12
+priv const THREAD_STACK: u32 = 8
+priv const THREAD_JOINABLE: u32 = 28
+priv const THREAD_ATTRIBUTE_BYTES: u32 = 32
+priv const ONCE_SET: u32 = 0
+priv const ONCE_RUN: u32 = 4
+
+/// The words of [[Os.state]]: a newlib lock over the list of threads, its first thread, and the key each
+/// thread keeps its configuration under.
+priv const LOCK: u32 = 0
+priv const THREADS: u32 = 4
+priv const CONFIG_KEY: u32 = 8
+
+priv const CAP_8BIT: u32 = 1 << 2
+priv const CAP_INTERNAL: u32 = 1 << 11
+priv const PRIORITIES: u32 = 25
+priv const ANY_CORE: u32 = 0x7FFF_FFFF
+priv const DEFAULT_CORE: u32 = if sdkconfig.PTHREAD_DEFAULT_CORE_0 != 0 { 0 } else if sdkconfig.PTHREAD_DEFAULT_CORE_1 != 0 { 1 } else { ANY_CORE }
+priv const TICK_MS: i64 = (1000 / sdkconfig.FREERTOS_HZ).to_i64()
+priv const CLOCK_REALTIME: u32 = 1
+
+/// `struct timespec`.
+@repr(C) @derive(Copy)
+pub struct Timespec { sec: i64, nsec: i32 }
+
+priv extern service Os {
+    @c_static("blood_pthread_state", init: [0; 3]) fn state() -> std.ffi.MutPtr<u32>;
+    /// The spinlock under which mutexes, condition variables and read-write locks are made on first use.
+    @c_static("pthread_lazy_init_lock", init: [0xB33F_FFFF, 0]) fn lazy_lock() -> std.ffi.MutPtr<u32>;
+    /// `CONFIG_PTHREAD_TASK_NAME_DEFAULT`, from `layout.c`.
+    @c_symbol("blood_pthread_default_name") fn default_name() -> std.ffi.Ptr<u8>;
+    @c_symbol("pthread_task_func") fn run() -> std.ffi.CFn<u64>;
+    @c_symbol("free") fn free() -> std.ffi.CFn<u64>;
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn key_create(key: u32, destructor: u32) -> i32 = "pthread_key_create";
+    fn key_get(key: u32) -> u32 = "pthread_getspecific";
+    fn key_set(key: u32, value: u32) -> i32 = "pthread_setspecific";
+    fn values_end(task: u32) = "pthread_internal_local_storage_destructor_callback";
+    fn current() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn name(task: u32) -> u32 = "pcTaskGetName";
+    fn create(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 = "xTaskCreatePinnedToCore";
+    fn create_caps(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, core: u32, caps: u32, handle: u32) -> i32 = "prvTaskCreateDynamicPinnedToCoreWithCaps";
+    fn create_caps_smp(entry: u32, name: u32, stack: u32, arg: u32, priority: u32, cores: u32, caps: u32, handle: u32) -> i32 = "prvTaskCreateDynamicAffinitySetWithCaps";
+    fn delete(task: u32) = "vTaskDelete";
+    fn suspend(task: u32) = "vTaskSuspend";
+    fn delay(ticks: u32) = "vTaskDelay";
+    fn notify(task: u32, index: u32, value: u32, action: u32, previous: u32) -> i32 = "xTaskGenericNotify";
+    fn notified(index: u32, clear_first: u32, clear_after: u32, value: u32, ticks: u32) -> i32 = "xTaskGenericNotifyWait";
+    fn stack_left(task: u32) -> u32 = "uxTaskGetStackHighWaterMark";
+    fn compare_and_set(at: u32, expected: u32, desired: u32) -> bool = "esp_cpu_compare_and_set";
+    fn now(clock: u32, mut at: Timespec) -> i32 = "clock_gettime";
+    fn abort() = "abort";
+    fn trace(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, at: u32, code: i32) = "esp_log_write";
+    fn trace_number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, n: u32) = "esp_log_write";
+}
+
+priv extern service Callback {
+    @indirect fn run(entry: u64, arg: u32) -> u32;
+    @indirect fn once(routine: u64);
+}
+
+priv const TRACED: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE
+
+/// `ESP_LOGV` of the function's name and up to two arguments: `format` and `colored` are the whole line,
+/// without and with `CONFIG_LOG_COLORS`.
+@inline(always)
+priv fn trace(format: std.ffi.CStr, colored: std.ffi.CStr, func: std.ffi.CStr, at: u32, code: i32) needs { Os, idf.Log } {
+    if TRACED { Os.trace(idf.VERBOSE, c"pthread", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"pthread", func, at, code) }
+}
+@inline(always)
+priv fn trace_at(func: std.ffi.CStr, at: u32) needs { Os, idf.Log } { trace(c"V (%lu) %s: %s %p\n", c"V (%lu) %s: %s %p\u{1b}[0m\n", func, at, 0) }
+@inline(always)
+priv fn trace_exit(func: std.ffi.CStr, at: u32, code: i32) needs { Os, idf.Log } { trace(c"V (%lu) %s: %s %p EXIT %d\n", c"V (%lu) %s: %s %p EXIT %d\u{1b}[0m\n", func, at, code) }
+
+/// `ESP_LOGE` of a line that names the function: `format` and `colored` as for [[trace]].
+@cold
+priv fn complain(format: std.ffi.CStr, colored: std.ffi.CStr, func: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"pthread", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"pthread", func) }
+}
+
+@inline @overflow(wrap)
+priv fn state(word: u32) -> u32 needs { Os } { Os.state().raw().to_u32() + word }
+@inline
+priv fn lock_threads() needs { Os } { Os.lock(state(LOCK)) }
+@inline
+priv fn unlock_threads() needs { Os } { Os.unlock(state(LOCK)) }
+
+/// Makes the key for configurations on first use. Whether there is one.
+priv fn has_config_key() -> bool needs { std.Unsafe, Os } {
+    idf.load(state(CONFIG_KEY)) != 0 || Os.key_create(state(CONFIG_KEY), std.ffi.CFn.raw(Os.free()).to_u32()) == 0
+}
+
+/// The thread that runs as `task`, or 0. The caller holds the lock.
+@inline @overflow(wrap)
+priv fn thread_by_task(task: u32) -> u32 needs { std.Unsafe, Os } {
+    let at = idf.load(state(THREADS))
+    while at != 0 && idf.load(at + TASK) != task { at = idf.load(at + NEXT) }
+    at
+}
+
+/// The task of `thread`, or 0 when no such thread is on the list.
+@inline @overflow(wrap)
+priv fn task_of(thread: u32) -> u32 needs { std.Unsafe, Os } {
+    let at = idf.load(state(THREADS))
+    while at != 0 && at != thread { at = idf.load(at + NEXT) }
+    if at == 0 { 0 } else { idf.load(at + TASK) }
+}
+
+/// Takes `thread`, which is on it, off the list and frees its record.
+@overflow(wrap)
+priv fn forget(thread: u32) needs { std.Unsafe, Os, idf.Libc } {
+    let link = state(THREADS)
+    while idf.load(link) != thread { link = idf.load(link) + NEXT }
+    idf.store(link, idf.load(thread + NEXT))
+    idf.Libc.free(thread)
+}
+
+@export("esp_pthread_init")
+pub fn start_up() -> i32 {
+    provide { std.Unsafe, Os } {
+        let _ = has_config_key()
+        idf.OK
+    }
+}
+
+/// Sets how the calling task's next threads are made. Not inlined, and neither is [[end]]: the export and
+/// [[run]] share one body.
+@inline(never) @overflow(wrap)
+priv fn configure(config: u32) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    if config == 0 || idf.load(config + STACK) < sdkconfig.PTHREAD_STACK_MIN { return idf.INVALID_ARG }
+    let caps = idf.load(config + CAPS)
+    if caps == 0 { caps = CAP_8BIT | CAP_INTERNAL } else if caps & CAP_8BIT == 0 { return idf.INVALID_ARG }
+    if !has_config_key() {
+        idf.refused(c"pthread", c"esp_pthread_set_cfg", 166, c"Failed to initialize pthread key")
+        return idf.NO_MEM
+    }
+    let own = Os.key_get(idf.load(state(CONFIG_KEY)))
+    if own == 0 {
+        own = idf.Libc.malloc(CONFIG_BYTES)
+        if own == 0 { return idf.NO_MEM }
+    }
+    let _ = idf.Libc.copy(own, config, CONFIG_BYTES)
+    idf.store(own + CAPS, caps)
+    let _ = Os.key_set(idf.load(state(CONFIG_KEY)), own)
+    idf.OK
+}
+
+@export("esp_pthread_set_cfg")
+pub fn set_config(config: u32) -> i32 { provide { std.Unsafe, Os, idf.Libc, idf.Log } { configure(config) } }
+
+@export("esp_pthread_get_cfg")
+@overflow(wrap)
+pub fn get_config(out: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        if out == 0 { return idf.INVALID_ARG }
+        if !has_config_key() {
+            idf.refused(c"pthread", c"esp_pthread_get_cfg", 191, c"Failed to initialize pthread key")
+            return idf.NO_MEM
+        }
+        let own = Os.key_get(idf.load(state(CONFIG_KEY)))
+        if own != 0 {
+            let _ = idf.Libc.copy(out, own, CONFIG_BYTES)
+            return idf.OK
+        }
+        clear(out, CONFIG_BYTES)
+        idf.NOT_FOUND
+    }
+}
+
+/// `memset(at, 0, bytes)` for a few whole words.
+@inline @overflow(wrap)
+priv fn clear(at: u32, bytes: u32) needs { std.Unsafe } {
+    let i: u32 = 0
+    while i < bytes {
+        idf.store(at + i, 0)
+        i += 4
+    }
+}
+
+@export("esp_pthread_get_default_config")
+pub fn default_config() -> Config {
+    Config { stack: sdkconfig.PTHREAD_TASK_STACK_SIZE_DEFAULT, priority: sdkconfig.PTHREAD_TASK_PRIO_DEFAULT, inherit: false, name: 0, core: DEFAULT_CORE, caps: CAP_INTERNAL | CAP_8BIT }
+}
+
+/// What every thread's task runs. It waits until [[create]] has its record on the list.
+@export("pthread_task_func")
+@overflow(wrap)
+pub fn run(start: u32) {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        trace(c"V (%lu) %s: %s ENTER %p\n", c"V (%lu) %s: %s ENTER %p\u{1b}[0m\n", c"pthread_task_func", idf.load(start + ENTRY), 0)
+        let _ = Os.notified(0, 0, 0, 0, idf.FOREVER)
+        let config = start + START_CONFIG
+        if idf.load_u8(config + INHERIT) != 0 {
+            // For the threads this one makes. Without the name, which may be gone by then: they take the
+            // name of the task instead.
+            idf.store(config + NAME, 0)
+            let _ = configure(config)
+        }
+        trace(c"V (%lu) %s: %s START %p\n", c"V (%lu) %s: %s START %p\u{1b}[0m\n", c"pthread_task_func", idf.load(start + ENTRY), 0)
+        let answer = provide { Callback } { Callback.run(idf.load(start + ENTRY).to_u64(), idf.load(start + ARGUMENT)) }
+        trace(c"V (%lu) %s: %s END %p\n", c"V (%lu) %s: %s END %p\u{1b}[0m\n", c"pthread_task_func", idf.load(start + ENTRY), 0)
+        end(answer)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn make_task(name: u32, stack: u32, start: u32, priority: u32, core: u32, caps: u32, handle: u32) -> i32 needs { Os } {
+    let entry = std.ffi.CFn.raw(Os.run()).to_u32()
+    if sdkconfig.SPIRAM == 0 { return Os.create(entry, name, stack, start, priority, handle, core) }
+    if sdkconfig.FREERTOS_SMP == 0 { return Os.create_caps(entry, name, stack, start, priority, core, caps, handle) }
+    Os.create_caps_smp(entry, name, stack, start, priority, if core == ANY_CORE { ANY_CORE } else { 1 << core }, caps, handle)
+}
+
+@export("blood_pthread_create")
+@overflow(wrap)
+pub fn create(out: u32, attributes: u32, entry: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        trace(c"V (%lu) %s: %s\n", c"V (%lu) %s: %s\u{1b}[0m\n", c"pthread_create", 0, 0)
+        if !has_config_key() {
+            idf.log_error(c"pthread", c"Failed to allocate pthread cfg key!")
+            return idf.ENOMEM
+        }
+        let start = idf.Libc.calloc_r(0, 1, START_BYTES)
+        if start == 0 {
+            idf.log_error(c"pthread", c"Failed to allocate task args!")
+            return idf.ENOMEM
+        }
+        let thread = idf.Libc.calloc_r(0, 1, THREAD_BYTES)
+        if thread == 0 {
+            idf.log_error(c"pthread", c"Failed to allocate pthread data!")
+            idf.Libc.free(start)
+            return idf.ENOMEM
+        }
+
+        let (stack, priority) = (sdkconfig.PTHREAD_TASK_STACK_SIZE_DEFAULT, sdkconfig.PTHREAD_TASK_PRIO_DEFAULT)
+        let (core, caps) = (DEFAULT_CORE, CAP_INTERNAL | CAP_8BIT)
+        let name = Os.default_name().raw().to_u32()
+        let config = Os.key_get(idf.load(state(CONFIG_KEY)))
+        if config != 0 {
+            if idf.load(config + STACK) != 0 { stack = idf.load(config + STACK) }
+            let wanted = idf.load(config + PRIORITY)
+            if wanted != 0 && wanted < PRIORITIES { priority = wanted }
+            if idf.load(config + NAME) != 0 { name = idf.load(config + NAME) } else if idf.load_u8(config + INHERIT) != 0 { name = Os.name(0) }
+            if idf.load(config + CORE) < sdkconfig.FREERTOS_NUMBER_OF_CORES { core = idf.load(config + CORE) }
+            caps = idf.load(config + CAPS)
+            let _ = idf.Libc.copy(start + START_CONFIG, config, CONFIG_BYTES)
+        }
+        if attributes != 0 {
+            stack = idf.load(attributes + THREAD_STACK)
+            if idf.load(attributes + THREAD_JOINABLE) == 0 { idf.store(thread + DETACHED, 1) }
+        }
+        idf.store(start + ENTRY, entry)
+        idf.store(start + ARGUMENT, arg)
+        idf.store(thread + START, start)
+
+        // FreeRTOS counts a stack in bytes here, as POSIX does.
+        let made = make_task(name, stack, start, priority, core, caps, thread + TASK)
+        if made != idf.TRUE {
+            idf.log_error(c"pthread", c"Failed to create task!")
+            idf.Libc.free(thread)
+            idf.Libc.free(start)
+            // `errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY`.
+            return if made == -1 { idf.ENOMEM } else { idf.EAGAIN }
+        }
+
+        let task = idf.load(thread + TASK)
+        lock_threads()
+        idf.store(thread + NEXT, idf.load(state(THREADS)))
+        idf.store(state(THREADS), thread)
+        unlock_threads()
+        let _ = Os.notify(task, 0, 0, 0, 0)
+        idf.store(out, thread)
+        if TRACED { Os.trace_number(idf.VERBOSE, c"pthread", if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: Created task %lx\u{1b}[0m\n" } else { c"V (%lu) %s: Created task %lx\n" }, idf.Log.timestamp(), c"pthread", task) }
+        0
+    }
+}
+
+@export("blood_pthread_join")
+@overflow(wrap)
+pub fn join(thread: u32, answer: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        let (failed, wait, got): (i32, bool, u32) = (0, false, 0)
+        trace_at(c"pthread_join", thread)
+        lock_threads()
+        let task = task_of(thread)
+        if task == 0 { failed = idf.ESRCH }
+        else if idf.load(thread + DETACHED) != 0 { failed = idf.EDEADLK }
+        else if idf.load(thread + JOINER) != 0 { failed = idf.EINVAL }
+        else if task == Os.current() { failed = idf.EDEADLK }
+        else {
+            let own = thread_by_task(Os.current())
+            if own != 0 && idf.load(own + JOINER) == task {
+                // Each would wait for the other.
+                failed = idf.EDEADLK
+            } else if idf.load(thread + ENDED) == 0 {
+                idf.store(thread + JOINER, Os.current())
+                wait = true
+            } else {
+                got = idf.load(thread + ANSWER)
+                forget(thread)
+            }
+        }
+        unlock_threads()
+        if failed == 0 {
+            if wait {
+                let _ = Os.notified(0, 0, 0, 0, idf.FOREVER)
+                lock_threads()
+                got = idf.load(thread + ANSWER)
+                forget(thread)
+                unlock_threads()
+            }
+            Os.values_end(task)
+            Os.delete(task)
+        }
+        if answer != 0 { idf.store(answer, got) }
+        trace_exit(c"pthread_join", thread, failed)
+        failed
+    }
+}
+
+@export("blood_pthread_detach")
+@overflow(wrap)
+pub fn detach(thread: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        let failed: i32 = 0
+        lock_threads()
+        let task = task_of(thread)
+        if task == 0 { failed = idf.ESRCH }
+        else if idf.load(thread + DETACHED) != 0 || idf.load(thread + JOINER) != 0 { failed = idf.EINVAL }
+        else if idf.load(thread + ENDED) == 0 { idf.store(thread + DETACHED, 1) }
+        else {
+            forget(thread)
+            Os.values_end(task)
+            Os.delete(task)
+        }
+        unlock_threads()
+        trace_exit(c"pthread_detach", thread, failed)
+        failed
+    }
+}
+
+/// Ends the calling thread. It never returns.
+@inline(never) @overflow(wrap)
+priv fn end(answer: u32) needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    Os.values_end(0)
+    lock_threads()
+    let thread = thread_by_task(Os.current())
+    if thread == 0 { idf.Libc.assert_failed(c"pthread.blood", 0, c"pthread_exit", c"false && \"Failed to find pthread for current task!\"") }
+    if idf.load(thread + START) != 0 { idf.Libc.free(idf.load(thread + START)) }
+    let detached = idf.load(thread + DETACHED) != 0
+    if detached { forget(thread) } else {
+        idf.store(thread + ANSWER, answer)
+        if idf.load(thread + JOINER) != 0 { let _ = Os.notify(idf.load(thread + JOINER), 0, 0, 0, 0) } else { idf.store(thread + ENDED, 1) }
+    }
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+        Os.trace_number(idf.DEBUG, c"pthread", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: Task stk_wm = %d\u{1b}[0m\n" } else { c"D (%lu) %s: Task stk_wm = %d\n" }, idf.Log.timestamp(), c"pthread", Os.stack_left(0))
+    }
+    unlock_threads()
+    // From here on a joining task may delete this one at any time: no more locks, and no logging.
+    if detached { Os.delete(0) } else { Os.suspend(0) }
+    Os.abort()
+}
+
+@export("pthread_exit")
+pub fn exit(answer: u32) { provide { std.Unsafe, Os, idf.Libc, idf.Log } { end(answer) } }
+
+@export("pthread_cancel")
+pub fn cancel(_thread: u32) -> i32 {
+    provide { idf.Log } {
+        complain(c"E (%lu) %s: %s: not supported!\n", c"\u{1b}[0;31mE (%lu) %s: %s: not supported!\u{1b}[0m\n", c"pthread_cancel")
+        idf.ENOSYS
+    }
+}
+
+@export("blood_sched_yield")
+pub fn yield_now() -> i32 {
+    provide { Os } {
+        Os.delay(0)
+        0
+    }
+}
+
+@export("pthread_self")
+pub fn self_thread() -> u32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        lock_threads()
+        let thread = thread_by_task(Os.current())
+        if thread == 0 { idf.Libc.assert_failed(c"pthread.blood", 0, c"pthread_self", c"false && \"Failed to find current thread ID!\"") }
+        unlock_threads()
+        thread
+    }
+}
+
+@export("pthread_equal")
+pub fn equal(a: u32, b: u32) -> i32 { if a == b { 1 } else { 0 } }
+
+@export("pthread_once")
+@overflow(wrap)
+pub fn once(control: u32, routine: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Log } {
+        if control == 0 || routine == 0 || idf.load(control + ONCE_SET) == 0 {
+            complain(c"E (%lu) %s: %s: Invalid args!\n", c"\u{1b}[0;31mE (%lu) %s: %s: Invalid args!\u{1b}[0m\n", c"pthread_once")
+            return idf.EINVAL
+        }
+        if Os.compare_and_set(control + ONCE_RUN, 0, 1) {
+            trace(c"V (%lu) %s: %s: call init_routine %p\n", c"V (%lu) %s: %s: call init_routine %p\u{1b}[0m\n", c"pthread_once", control, 0)
+            provide { Callback } { Callback.once(routine.to_u64()) }
+        }
+        0
+    }
+}
+
+@overflow(wrap)
+priv fn make_mutex(mutex: u32, kind: u32) -> i32 needs { std.Unsafe, idf.Libc, idf.Semaphore } {
+    let m = idf.Libc.malloc(MUTEX_BYTES)
+    if m == 0 { return idf.ENOMEM }
+    idf.store(m + KIND, kind)
+    let semaphore = idf.Semaphore.create_mutex(if kind == RECURSIVE { idf.RECURSIVE_MUTEX } else { idf.MUTEX })
+    idf.store(m + SEMAPHORE, semaphore)
+    if semaphore == 0 {
+        idf.Libc.free(m)
+        return idf.EAGAIN
+    }
+    idf.store(mutex, m)
+    0
+}
+
+/// Makes a statically initialized mutex on first use. An error number, or 0.
+priv fn made_mutex(mutex: u32) -> i32 needs { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+    if mutex == 0 { return idf.EINVAL }
+    if idf.load(mutex) != NOT_MADE { return 0 }
+    let mux = Os.lazy_lock().raw().to_u32()
+    idf.enter(mux)
+    let failed = if idf.load(mutex) == NOT_MADE { make_mutex(mutex, NORMAL) } else { 0 }
+    idf.exit(mux)
+    failed
+}
+
+/// Takes the mutex whose record is at `m`, waiting up to `ticks`: `EBUSY` when that was not enough.
+@overflow(wrap)
+priv fn take(m: u32, ticks: u32) -> i32 needs { std.Unsafe, Os, idf.Semaphore } {
+    if m == 0 { return idf.EINVAL }
+    let (semaphore, kind) = (idf.load(m + SEMAPHORE), idf.load(m + KIND))
+    if kind == ERROR_CHECK && idf.Semaphore.holder(semaphore) == Os.current() { return idf.EDEADLK }
+    let taken = if kind == RECURSIVE { idf.Semaphore.take_recursive(semaphore, ticks) } else { idf.Semaphore.take(semaphore, ticks) }
+    if taken == idf.TRUE { 0 } else { idf.EBUSY }
+}
+
+/// Gives it back. Whether FreeRTOS took it.
+@overflow(wrap)
+priv fn give(m: u32) -> bool needs { std.Unsafe, idf.Semaphore } {
+    let semaphore = idf.load(m + SEMAPHORE)
+    (if idf.load(m + KIND) == RECURSIVE { idf.Semaphore.give_recursive(semaphore) } else { idf.give(semaphore) }) == idf.TRUE
+}
+
+@export("blood_pthread_mutex_init")
+@overflow(wrap)
+pub fn mutex_init(mutex: u32, attributes: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, idf.Semaphore } {
+        if mutex == 0 { return idf.EINVAL }
+        let kind = NORMAL
+        if attributes != 0 {
+            kind = idf.load(attributes + MUTEX_KIND)
+            if idf.load(attributes + MUTEX_SET) == 0 || kind > ERROR_CHECK { return idf.EINVAL }
+        }
+        make_mutex(mutex, kind)
+    }
+}
+
+@export("blood_pthread_mutex_destroy")
+@overflow(wrap)
+pub fn mutex_destroy(mutex: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Semaphore, idf.Log } {
+        trace_at(c"pthread_mutex_destroy", mutex)
+        if mutex == 0 { return idf.EINVAL }
+        let m = idf.load(mutex)
+        if m == NOT_MADE { return 0 }
+        if m == 0 { return idf.EINVAL }
+        if take(m, 0) == idf.EBUSY { return idf.EBUSY }
+        if !give(m) { idf.Libc.assert_failed(c"pthread.blood", 0, c"pthread_mutex_destroy", c"false && \"Failed to release mutex!\"") }
+        idf.Semaphore.delete(idf.load(m + SEMAPHORE))
+        idf.Libc.free(m)
+        0
+    }
+}
+
+@export("blood_pthread_mutex_lock")
+pub fn mutex_lock(mutex: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+        let failed = made_mutex(mutex)
+        if failed != 0 { failed } else { take(idf.load(mutex), idf.FOREVER) }
+    }
+}
+
+/// As in C, a time that has already passed waits almost for ever: the ticks left go below zero, and
+/// FreeRTOS counts them unsigned.
+@export("pthread_mutex_timedlock")
+@overflow(wrap)
+pub fn mutex_timed_lock(mutex: u32, until: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+        let failed = made_mutex(mutex)
+        if failed != 0 { return failed }
+        let now = Timespec { sec: 0, nsec: 0 }
+        let _ = Os.now(CLOCK_REALTIME, mut now)
+        let left = (idf.load_i64(until) - now.sec) * 1000 + ((idf.load_i32(until + 8) - now.nsec) / 1000000).to_i64()
+        let taken = take(idf.load(mutex), (left / TICK_MS).to_u32())
+        if taken == idf.EBUSY { idf.ETIMEDOUT } else { taken }
+    }
+}
+
+@export("pthread_mutex_trylock")
+pub fn mutex_try_lock(mutex: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+        let failed = made_mutex(mutex)
+        if failed != 0 { failed } else { take(idf.load(mutex), 0) }
+    }
+}
+
+@export("blood_pthread_mutex_unlock")
+@overflow(wrap)
+pub fn mutex_unlock(mutex: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Semaphore } {
+        if mutex == 0 || idf.load(mutex) == 0 { return idf.EINVAL }
+        let m = idf.load(mutex)
+        let kind = idf.load(m + KIND)
+        if (kind == RECURSIVE || kind == ERROR_CHECK) && idf.Semaphore.holder(idf.load(m + SEMAPHORE)) != Os.current() { return idf.EPERM }
+        if !give(m) { idf.Libc.assert_failed(c"pthread.blood", 0, c"pthread_mutex_unlock", c"false && \"Failed to unlock mutex!\"") }
+        0
+    }
+}
+
+@export("pthread_mutexattr_init")
+@overflow(wrap)
+pub fn mutex_attributes_init(at: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return idf.EINVAL }
+        clear(at, MUTEX_ATTRIBUTE_BYTES)
+        idf.store(at + MUTEX_KIND, NORMAL)
+        idf.store(at + MUTEX_SET, 1)
+        0
+    }
+}
+
+@export("pthread_mutexattr_destroy")
+@overflow(wrap)
+pub fn mutex_attributes_destroy(at: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return idf.EINVAL }
+        idf.store(at + MUTEX_SET, 0)
+        0
+    }
+}
+
+@export("pthread_mutexattr_gettype")
+@overflow(wrap)
+pub fn mutex_attributes_kind(at: u32, out: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return idf.EINVAL }
+        idf.store(out, idf.load(at + MUTEX_KIND))
+        0
+    }
+}
+
+@export("pthread_mutexattr_settype")
+@overflow(wrap)
+pub fn mutex_attributes_set_kind(at: u32, kind: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 || kind > ERROR_CHECK { return idf.EINVAL }
+        idf.store(at + MUTEX_KIND, kind)
+        0
+    }
+}
+
+@inline @overflow(wrap)
+priv fn default_attributes(at: u32) -> i32 needs { std.Unsafe } {
+    if at == 0 { return idf.EINVAL }
+    clear(at, THREAD_ATTRIBUTE_BYTES)
+    idf.store(at + THREAD_STACK, sdkconfig.PTHREAD_TASK_STACK_SIZE_DEFAULT)
+    idf.store(at + THREAD_JOINABLE, 1)
+    0
+}
+
+@export("blood_pthread_attr_init")
+pub fn attributes_init(at: u32) -> i32 { provide { std.Unsafe } { default_attributes(at) } }
+
+/// There is nothing to free: the attributes go back to the defaults.
+@export("blood_pthread_attr_destroy")
+pub fn attributes_destroy(at: u32) -> i32 { provide { std.Unsafe } { default_attributes(at) } }
+
+@export("pthread_attr_getstacksize")
+@overflow(wrap)
+pub fn attributes_stack(at: u32, out: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return idf.EINVAL }
+        idf.store(out, idf.load(at + THREAD_STACK))
+        0
+    }
+}
+
+@export("blood_pthread_attr_setstacksize")
+@overflow(wrap)
+pub fn attributes_set_stack(at: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 || bytes < sdkconfig.PTHREAD_STACK_MIN { return idf.EINVAL }
+        idf.store(at + THREAD_STACK, bytes)
+        0
+    }
+}
+
+@export("pthread_attr_getdetachstate")
+@overflow(wrap)
+pub fn attributes_joinable(at: u32, out: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return idf.EINVAL }
+        idf.store(out, idf.load(at + THREAD_JOINABLE))
+        0
+    }
+}
+
+@export("pthread_attr_setdetachstate")
+@overflow(wrap)
+pub fn attributes_set_joinable(at: u32, joinable: u32) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 || joinable > 1 { return idf.EINVAL }
+        idf.store(at + THREAD_JOINABLE, joinable)
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object.
+@export("pthread_include_pthread_impl")
+pub fn include() {}
+
+pub fn root() {}
