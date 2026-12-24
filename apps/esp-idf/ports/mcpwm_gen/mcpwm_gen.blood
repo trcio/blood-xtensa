@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_gen.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h and gpio_ll.h.
+
+/// The motor-control PWM's generators: every function `components/esp_driver_mcpwm/src/mcpwm_gen.c` exports on
+/// the ESP32. A generator is one output pin of an operator, and a table of what the pin does at each event: the
+/// timer at zero or its peak, a comparator's count, a fault, a sync, a brake. `mcpwm.blood` has what the
+/// driver's files share.
+///
+/// C passes an action as a struct of three words, by value. That is three arguments here, which on this chip
+/// go in the same registers. The `_actions_` functions take more of them through `...`: see [[next_action]].
+namespace mcpwm_gen;
+
+/// The two bits of each event in a generator's register: this many places up, and 12 more for a timer that
+/// counts down.
+priv const ON_TIMER: u32 = 0
+priv const ON_COMPARE: u32 = 4
+priv const ON_TRIGGER: u32 = 8
+priv const DOWN_SHIFT: u32 = 12
+
+/// `mcpwm_timer_event_t` and `mcpwm_operator_brake_mode_t` have two values, and this one ends a list.
+priv const INVALID: u32 = 2
+priv const TIMER_FULL: u32 = 1
+priv const TIMER_EMPTY: u32 = 0
+
+/// `mcpwm_trigger_source_t`, and a trigger's three bits in `gen_cfg0`, from bit 4: a GPIO fault's number, or 3
+/// for a sync.
+priv const UNASSIGNED: u32 = 0
+priv const BY_FAULT: u32 = 1
+priv const BY_SYNC: u32 = 2
+priv const TRIGGER_SHIFT: u32 = 4
+priv const TRIGGER_SYNC: u32 = 3
+
+/// `gen_force`: the first generator's fields. The other's continuous force is 2 bits up, its other one 3.
+priv const FORCE_UPDATE: u32 = 0x3F
+priv const FORCE_HOLD_SHIFT: u32 = 6
+priv const FORCE_ONCE: u32 = 1 << 10
+priv const FORCE_ONCE_MODE_SHIFT: u32 = 11
+
+/// `dt_cfg`, by the first path's or generator's bit. The switches are the TRM's S0 to S8.
+priv const DEAD_BOTH_EDGES: u32 = 1 << 8
+priv const DEAD_SWAP_SHIFT: u32 = 9
+priv const DEAD_RISING_FROM_SHIFT: u32 = 11
+priv const DEAD_FALLING_FROM_SHIFT: u32 = 12
+priv const DEAD_INVERT_SHIFT: u32 = 13
+priv const DEAD_BYPASS_SHIFT: u32 = 15
+priv const DEAD_DELAY_MAX: u32 = 65536
+priv const RISING_PATH: u32 = 0
+priv const FALLING_PATH: u32 = 1
+
+/// The IO MUX, and `GPIO.pin[n]`, for the two flags IDF has deprecated.
+priv const PAD_MUX: u32 = 0x3FF4_9000
+priv const PAD_INPUT: u32 = 1 << 9
+priv const PAD_CONFIG: u32 = 0x3FF4_4088
+priv const PAD_OPEN_DRAIN: u32 = 1 << 2
+
+/// `mcpwm_generator_config_t`, and its flags.
+@repr(C) @derive(Copy)
+pub struct Config { pad: u32, flags: u32 }
+priv const INVERT: u32 = 1
+priv const LOOP_BACK: u32 = 2
+priv const OPEN_DRAIN: u32 = 4
+
+/// `mcpwm_dead_time_config_t`; bit 0 of `flags` is `invert_output`.
+@repr(C) @derive(Copy)
+pub struct DeadTime { rising: u32, falling: u32, flags: u32 }
+
+priv extern service C {
+    fn hal_reset(hal: u32, oper: u32, gen: u32) = "mcpwm_hal_generator_reset";
+    @c_symbol("GPIO_PIN_MUX_REG_OFFSET") fn mux_offsets() -> std.ffi.Ptr<u8>;
+}
+
+priv const NO_TIMER: std.ffi.CStr = c"no timer is connected to the operator"
+priv const UNREACHABLE: std.ffi.CStr = c"UTEP and DTEZ can't be reached under MCPWM_TIMER_COUNT_MODE_UP_DOWN mode"
+
+@inline(always)
+priv fn oper_of(gen: u32) -> u32 needs { std.Unsafe } { mcpwm.get(gen, mcpwm.GEN_OPER) }
+@inline(always)
+priv fn group_id_of(oper: u32) -> u32 needs { std.Unsafe } { mcpwm.get(mcpwm.get(oper, mcpwm.OPER_GROUP), mcpwm.GROUP_ID) }
+
+/// What the output does at one event.
+@overflow(wrap)
+priv fn set_action(gen: u32, direction: u32, first: u32, index: u32, action: u32) needs { std.Unsafe } {
+    if direction > mcpwm.DOWN { return }
+    let at = mcpwm.oper_reg(oper_of(gen), mcpwm.GENERATOR) + 4 * mcpwm.get(gen, mcpwm.GEN_ID)
+    mcpwm.reg_put(at, 3, first + 2 * index + DOWN_SHIFT * direction, action)
+}
+/// What it does under a brake: that has a register of its own, where counting up is the higher pair of bits.
+@overflow(wrap)
+priv fn set_brake_action(gen: u32, direction: u32, mode: u32, action: u32) needs { std.Unsafe } {
+    if direction > mcpwm.DOWN { return }
+    mcpwm.reg_put(mcpwm.oper_reg(oper_of(gen), mcpwm.BRAKE_CONFIG0), 3, 8 + 8 * mcpwm.get(gen, mcpwm.GEN_ID) + 4 * mode + 2 - 2 * direction, action)
+}
+
+@overflow(wrap)
+priv fn destroy(gen: u32) needs { std.Unsafe, idf.Rtos, idf.Libc } {
+    let oper = oper_of(gen)
+    if oper != 0 { mcpwm.unclaim(oper + mcpwm.OPER_MUX, oper + mcpwm.OPER_GENERATORS, mcpwm.get(gen, mcpwm.GEN_ID)) }
+    idf.Libc.free(gen)
+}
+
+/// Resets a new generator and routes it to its pin.
+@inline @overflow(wrap)
+priv fn set_up(gen: u32, c: Config) needs { std.Unsafe, C, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Log } {
+    let oper = oper_of(gen)
+    let group = mcpwm.get(oper, mcpwm.OPER_GROUP)
+    let (oper_id, id) = (mcpwm.get(oper, mcpwm.OPER_ID), mcpwm.get(gen, mcpwm.GEN_ID))
+    C.hal_reset(group + mcpwm.GROUP_HAL, oper_id, id)
+    let bit = 1u64 << (c.pad.to_u64() & 63)
+    if mcpwm.Pads.reserve(bit) & bit != 0 { mcpwm.warn_number(c"%sW (%lu) %s: GPIO %d is not usable, maybe conflict with others%s\n", c.pad) }
+    let _ = mcpwm.Pads.func_sel(c.pad, mcpwm.PIN_FUNC_GPIO)
+    mcpwm.Pads.connect_out(c.pad, mcpwm.signal(group, mcpwm.SIGNAL_PWM, mcpwm.PER_OPERATOR * oper_id + id), c.flags & INVERT != 0, false)
+    if c.flags & LOOP_BACK != 0 { idf.reg_set(PAD_MUX + idf.load_u8(C.mux_offsets().raw().to_u32() + c.pad), PAD_INPUT) }
+    if c.flags & OPEN_DRAIN != 0 { idf.reg_set(PAD_CONFIG + 4 * c.pad, PAD_OPEN_DRAIN) }
+    mcpwm.set(gen, mcpwm.GEN_PAD, c.pad)
+    mcpwm.make_mux(gen + mcpwm.GEN_MUX)
+}
+
+@export("mcpwm_new_generator")
+@overflow(wrap)
+pub fn new_generator(oper: u32, config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_generator", 75, c"invalid argument") }
+        if oper == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_generator", 75, c"invalid argument") }
+        let gen = mcpwm.make(mcpwm.GEN_BYTES)
+        if gen == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_generator", 78, c"no mem for generator") }
+        let id = mcpwm.claim(oper + mcpwm.OPER_MUX, oper + mcpwm.OPER_GENERATORS, mcpwm.PER_OPERATOR, gen)
+        if id == mcpwm.PER_OPERATOR {
+            let full = mcpwm.refuse_two(idf.NOT_FOUND, c"mcpwm_generator_register_to_operator", 45, c"%sE (%lu) %s: %s(%d): no free generator in operator (%d,%d)%s\n", group_id_of(oper), mcpwm.get(oper, mcpwm.OPER_ID))
+            destroy(gen)
+            return mcpwm.refuse(full, c"mcpwm_new_generator", 80, c"register generator failed")
+        }
+        mcpwm.set(gen, mcpwm.GEN_ID, id)
+        mcpwm.set(gen, mcpwm.GEN_OPER, oper)
+        set_up(gen, given.read())
+        idf.store(out, gen)
+        mcpwm.debug(c"D (%lu) %s: new generator (%d,%d,%d) at %p, GPIO %d\n", group_id_of(oper), mcpwm.get(oper, mcpwm.OPER_ID), id, gen, mcpwm.get(gen, mcpwm.GEN_PAD), 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_generator")
+pub fn del_generator(gen: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_generator", 128, c"invalid argument") }
+        mcpwm.debug(c"D (%lu) %s: del generator (%d,%d,%d)\n", group_id_of(oper_of(gen)), mcpwm.get(oper_of(gen), mcpwm.OPER_ID), mcpwm.get(gen, mcpwm.GEN_ID), 0, 0, 0)
+        let pad = mcpwm.get(gen, mcpwm.GEN_PAD)
+        if pad >> 31 == 0 {
+            let _ = mcpwm.Pads.output_disable(pad)
+            let _ = mcpwm.Pads.revoke(1u64 << (pad.to_u64() & 63))
+        }
+        destroy(gen)
+        idf.OK
+    }
+}
+
+/// Holds the output at a level until told otherwise, or until the next event; a negative level lets it go.
+/// The register's modes are one more than the level, and 0 for none.
+@export("mcpwm_generator_set_force_level")
+@overflow(wrap)
+pub fn set_force_level(gen: u32, level: i32, hold_on: bool) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 || level > 1 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_force_level", 145, c"invalid argument") }
+        let at = mcpwm.oper_reg(oper_of(gen), mcpwm.FORCE)
+        let id = mcpwm.get(gen, mcpwm.GEN_ID)
+        let mode = if level < 0 { 0 } else { level.to_u32() + 1 }
+        if hold_on {
+            // Takes effect at once, not at an event of the timer.
+            idf.reg_clear(at, FORCE_UPDATE)
+            mcpwm.reg_put(at, 3, FORCE_HOLD_SHIFT + 2 * id, mode)
+        } else {
+            mcpwm.reg_put(at, 3, FORCE_ONCE_MODE_SHIFT + 3 * id, mode)
+            // Any change of this bit is the trigger.
+            if level >= 0 { idf.reg_write(at, idf.reg_read(at) ^ FORCE_ONCE << (3 * id & 31)) }
+        }
+        idf.OK
+    }
+}
+
+/// Whether a timer that counts up and down never has this event: it turns at both ends, so the peak belongs to
+/// the way down and zero to the way up.
+@inline
+priv fn never(timer: u32, direction: u32, event: u32) -> bool needs { std.Unsafe } {
+    mcpwm.get(timer, mcpwm.TIMER_MODE) == mcpwm.MODE_UP_DOWN && (direction == mcpwm.UP && event == TIMER_FULL || direction == mcpwm.DOWN && event == TIMER_EMPTY)
+}
+
+@export("mcpwm_generator_set_action_on_timer_event")
+pub fn set_action_on_timer_event(gen: u32, direction: u32, event: u32, action: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_timer_event", 171, c"invalid argument") }
+        if event == INVALID { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_timer_event", 172, c"invalid event") }
+        let timer = mcpwm.get(oper_of(gen), mcpwm.OPER_TIMER)
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_generator_set_action_on_timer_event", 176, NO_TIMER) }
+        if never(timer, direction, event) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_timer_event", 184, UNREACHABLE) }
+        set_action(gen, direction, ON_TIMER, event, action)
+        idf.OK
+    }
+}
+
+/// The next action C passed through `...`: a direction, an event and what to do.
+///
+/// A struct that no longer fits in the registers is wholly in memory, C's compiler says, and none does: four of
+/// the six are the named arguments, and it takes three. So [[skip_registers]] passes over the last two first.
+@inline
+priv fn next_action(mut args: std.ffi.VaList) -> (u32, u32, u32) needs { std.Unsafe } {
+    let direction = args.next_u32()
+    let event = args.next_u32()
+    let action = args.next_u32()
+    (direction, event, action)
+}
+@inline
+priv fn skip_registers(mut args: std.ffi.VaList) needs { std.Unsafe } {
+    let _ = args.next_u32()
+    let _ = args.next_u32()
+}
+
+@export("mcpwm_generator_set_actions_on_timer_event", variadic: true)
+pub fn set_actions_on_timer_event(gen: u32, direction: u32, event: u32, action: u32, mut rest: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_actions_on_timer_event", 193, c"invalid argument") }
+        let timer = mcpwm.get(oper_of(gen), mcpwm.OPER_TIMER)
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_generator_set_actions_on_timer_event", 197, NO_TIMER) }
+        skip_registers(mut rest)
+        let next = (direction, event, action)
+        while next.1 != INVALID {
+            if never(timer, next.0, next.1) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_actions_on_timer_event", 212, UNREACHABLE) }
+            set_action(gen, next.0, ON_TIMER, next.1, next.2)
+            next = next_action(mut rest)
+        }
+        idf.OK
+    }
+}
+
+@export("mcpwm_generator_set_action_on_compare_event")
+pub fn set_action_on_compare_event(gen: u32, direction: u32, comparator: u32, action: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_compare_event", 224, c"invalid argument") }
+        if comparator == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_compare_event", 225, c"invalid comparator") }
+        set_action(gen, direction, ON_COMPARE, mcpwm.get(comparator, mcpwm.CMPR_ID), action)
+        idf.OK
+    }
+}
+
+@export("mcpwm_generator_set_actions_on_compare_event", variadic: true)
+pub fn set_actions_on_compare_event(gen: u32, direction: u32, comparator: u32, action: u32, mut rest: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_actions_on_compare_event", 235, c"invalid argument") }
+        skip_registers(mut rest)
+        let next = (direction, comparator, action)
+        while next.1 != 0 {
+            set_action(gen, next.0, ON_COMPARE, mcpwm.get(next.1, mcpwm.CMPR_ID), next.2)
+            next = next_action(mut rest)
+        }
+        idf.OK
+    }
+}
+
+@export("mcpwm_generator_set_action_on_brake_event")
+pub fn set_action_on_brake_event(gen: u32, direction: u32, mode: u32, action: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_brake_event", 252, c"invalid argument") }
+        if mode == INVALID { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_brake_event", 253, c"invalid brake mode") }
+        set_brake_action(gen, direction, mode, action)
+        idf.OK
+    }
+}
+
+@export("mcpwm_generator_set_actions_on_brake_event", variadic: true)
+pub fn set_actions_on_brake_event(gen: u32, direction: u32, mode: u32, action: u32, mut rest: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_actions_on_brake_event", 263, c"invalid argument") }
+        skip_registers(mut rest)
+        let next = (direction, mode, action)
+        while next.1 != INVALID {
+            set_brake_action(gen, next.0, next.1, next.2)
+            next = next_action(mut rest)
+        }
+        idf.OK
+    }
+}
+
+@inline @overflow(wrap)
+priv fn trigger(oper: u32, id: u32) -> u32 needs { std.Unsafe } { mcpwm.get(oper, mcpwm.OPER_TRIGGERS + 4 * id) }
+/// Points one of an operator's two triggers at a fault or the sync, and says what the output does then.
+@overflow(wrap)
+priv fn on_trigger(gen: u32, id: u32, source: u32, direction: u32, action: u32) needs { std.Unsafe } {
+    mcpwm.reg_put(mcpwm.oper_reg(oper_of(gen), mcpwm.ACTION_CONFIG), 7, TRIGGER_SHIFT + 3 * id, source)
+    set_action(gen, direction, ON_TRIGGER, id, action)
+}
+
+@export("mcpwm_generator_set_action_on_fault_event")
+@overflow(wrap)
+pub fn set_action_on_fault_event(gen: u32, direction: u32, fault: u32, action: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Rtos, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_fault_event", 280, c"invalid argument") }
+        if mcpwm.get(fault, mcpwm.BASE_TYPE) != mcpwm.FAULT_GPIO { return mcpwm.refuse(idf.NOT_SUPPORTED, c"mcpwm_generator_set_action_on_fault_event", 282, c"not supported fault type") }
+        let oper = oper_of(gen)
+        // An unassigned trigger is 0, as a free place is.
+        let id = mcpwm.claim(oper + mcpwm.OPER_MUX, oper + mcpwm.OPER_TRIGGERS, mcpwm.PER_OPERATOR, BY_FAULT)
+        if id == mcpwm.PER_OPERATOR {
+            return mcpwm.refuse_two(idf.NOT_FOUND, c"mcpwm_generator_set_action_on_fault_event", 296, c"%sE (%lu) %s: %s(%d): no free trigger in operator (%d,%d)%s\n", group_id_of(oper), mcpwm.get(oper, mcpwm.OPER_ID))
+        }
+        on_trigger(gen, id, mcpwm.get(fault, mcpwm.FAULT_ID), direction, action)
+        idf.OK
+    }
+}
+
+@export("mcpwm_generator_set_action_on_sync_event")
+@overflow(wrap)
+pub fn set_action_on_sync_event(gen: u32, direction: u32, _sync: u32, action: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Rtos, idf.Log } {
+        if gen == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_action_on_sync_event", 306, c"invalid argument") }
+        let oper = oper_of(gen)
+        // As in C, only a sync in a trigger before the first free one is seen.
+        idf.enter(oper + mcpwm.OPER_MUX)
+        let id = if trigger(oper, 0) == UNASSIGNED || trigger(oper, 0) == BY_SYNC { 0 } else { 1u32 }
+        let old = trigger(oper, id)
+        if old == UNASSIGNED { mcpwm.set(oper, mcpwm.OPER_TRIGGERS + 4 * id, BY_SYNC) }
+        idf.exit(oper + mcpwm.OPER_MUX)
+        if old == BY_SYNC { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_generator_set_action_on_sync_event", 325, c"only one sync supported") }
+        if old != UNASSIGNED {
+            return mcpwm.refuse_two(idf.NOT_FOUND, c"mcpwm_generator_set_action_on_sync_event", 326, c"%sE (%lu) %s: %s(%d): no free trigger in operator (%d,%d)%s\n", group_id_of(oper), mcpwm.get(oper, mcpwm.OPER_ID))
+        }
+        on_trigger(gen, id, TRIGGER_SYNC, direction, action)
+        idf.OK
+    }
+}
+
+/// Whether `gen` can have a delay it asks for: an operator has one for rising edges and one for falling edges.
+@inline
+priv fn is_free(oper: u32, owner: u32, gen: u32, ticks: u32) -> bool needs { std.Unsafe } { ticks == 0 || mcpwm.get(oper, owner) == 0 || mcpwm.get(oper, owner) == gen }
+/// Takes the delay, or gives it back when none is asked for.
+@inline
+priv fn own(oper: u32, owner: u32, gen: u32, ticks: u32) needs { std.Unsafe } {
+    if ticks != 0 { mcpwm.set(oper, owner, gen) } else if mcpwm.get(oper, owner) == gen { mcpwm.set(oper, owner, 0) }
+}
+
+/// The dead time module's switches, for `from`'s edges delayed on their way out of `to`.
+@inline @overflow(wrap)
+priv fn switch_paths(at: u32, from: u32, to: u32, c: DeadTime) needs { std.Unsafe } {
+    let bypass = c.rising == 0 && c.falling == 0
+    let path = if bypass { from } else if c.falling != 0 { FALLING_PATH } else { RISING_PATH }
+    mcpwm.reg_switch(at, 1u32 << (DEAD_BYPASS_SHIFT + path & 31), bypass)
+    if bypass { return }
+    mcpwm.reg_put(at, 1, if c.rising != 0 { DEAD_RISING_FROM_SHIFT } else { DEAD_FALLING_FROM_SHIFT }, from)
+    mcpwm.reg_switch(at, DEAD_BOTH_EDGES, c.rising != 0 && c.falling != 0)
+    mcpwm.reg_switch(at, 1u32 << (DEAD_INVERT_SHIFT + path & 31), c.flags & 1 != 0)
+    mcpwm.reg_switch(at, 1u32 << (DEAD_SWAP_SHIFT + to & 31), path != to)
+}
+
+/// `mcpwm_ll_deadtime_get_switch_topology`: S8 to S0, for the debug line.
+@inline @overflow(wrap)
+priv fn topology(bits: u32) -> u32 {
+    (bits >> 8 & 1) << 8 | (bits >> 10 & 1) << 7 | (bits >> 9 & 1) << 6 | (bits >> 12 & 1) << 5 | (bits >> 11 & 1) << 4 | (bits >> 14 & 1) << 3 | (bits >> 13 & 1) << 2 | (bits >> 15 & 1) << 1 | bits >> 16 & 1
+}
+
+@export("mcpwm_generator_set_dead_time")
+@overflow(wrap)
+pub fn set_dead_time(gen: u32, to: u32, config: Option<std.ffi.Ptr<DeadTime>>) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Rtos, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_dead_time", 335, c"invalid argument") }
+        if gen == 0 || to == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_dead_time", 335, c"invalid argument") }
+        let oper = oper_of(gen)
+        if oper != oper_of(to) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_dead_time", 336, c"in/out generator are not derived from the same operator") }
+        let c = given.read()
+        if c.falling >= DEAD_DELAY_MAX || c.rising >= DEAD_DELAY_MAX { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_generator_set_dead_time", 337, c"delay time out of range") }
+        idf.enter(oper + mcpwm.OPER_MUX)
+        let free = is_free(oper, mcpwm.OPER_POSEDGE_OWNER, gen, c.rising) && is_free(oper, mcpwm.OPER_NEGEDGE_OWNER, gen, c.falling)
+        if free {
+            own(oper, mcpwm.OPER_POSEDGE_OWNER, gen, c.rising)
+            own(oper, mcpwm.OPER_NEGEDGE_OWNER, gen, c.falling)
+        }
+        idf.exit(oper + mcpwm.OPER_MUX)
+        if !free { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_generator_set_dead_time", 372, c"delay module is in use by other generator") }
+        let from = mcpwm.get(gen, mcpwm.GEN_ID)
+        let at = mcpwm.oper_reg(oper, mcpwm.DEADTIME)
+        switch_paths(at, from, mcpwm.get(to, mcpwm.GEN_ID), c)
+        if c.rising != 0 { idf.reg_field(mcpwm.oper_reg(oper, mcpwm.DEADTIME_RISING), 0xFFFF, c.rising - 1) }
+        if c.falling != 0 { idf.reg_field(mcpwm.oper_reg(oper, mcpwm.DEADTIME_FALLING), 0xFFFF, c.falling - 1) }
+        if c.rising != 0 && c.falling != 0 && from == 0 && mcpwm.get(oper, mcpwm.OPER_GENERATORS + 4) != 0 {
+            mcpwm.warn(c"generator B will not function correctly. To set deadtime on both edges for one generator while bypassing the deadtime for the other, please set the deadtime for generator B only.")
+        }
+        if mcpwm.DEBUGS { mcpwm.debug(c"D (%lu) %s: operator (%d,%d) dead time (R:%lu,F:%lu), topology code:%lx\n", group_id_of(oper), mcpwm.get(oper, mcpwm.OPER_ID), c.rising, c.falling, topology(idf.reg_read(at)), 0) }
+        idf.OK
+    }
+}
+
+pub fn root() {}
