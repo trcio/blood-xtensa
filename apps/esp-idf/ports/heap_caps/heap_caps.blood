@@ -1,0 +1,558 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/heap_caps.c.
+
+/// The `heap_caps_*` functions programs call, and what `malloc`, `realloc` and `aligned_alloc` become: every
+/// function `components/heap/heap_caps.c` exports, with its behaviour. `heap_caps_base.c` allocates; this
+/// file decides what to ask it for, tells of failures, and adds up, prints, checks and walks the heaps.
+namespace heap_caps;
+
+/// `heap_t`: one registered heap. Three words of capabilities, from the first choice to the last.
+priv const START: u32 = 12
+priv const END: u32 = 16
+priv const HEAP: u32 = 28
+priv const NEXT: u32 = 32
+
+priv const LARGEST: u32 = 0x40_0000
+
+priv const CAP_SPIRAM: u32 = 0x400
+priv const CAP_INTERNAL: u32 = 0x800
+/// `MALLOC_CAP_INVALID`: every heap, where heaps are chosen by capability.
+priv const EVERY_HEAP: u32 = 0x8000_0000u32
+
+/// The word `CONFIG_HEAP_TASK_TRACKING` puts at the start of each block, which the caller doesn't see.
+priv const OWNER: u32 = 4 * sdkconfig.HEAP_TASK_TRACKING
+
+priv const FAIL: i32 = -1
+
+/// `multi_heap_info_t`.
+@repr(C) @derive(Copy)
+pub struct Info { free: u32, allocated: u32, largest: u32, minimum: u32, allocated_blocks: u32, free_blocks: u32, blocks: u32 }
+priv const INFO_FREE: u32 = 0
+priv const INFO_ALLOCATED: u32 = 4
+priv const INFO_LARGEST: u32 = 8
+priv const INFO_MINIMUM: u32 = 12
+priv const INFO_ALLOCATED_BLOCKS: u32 = 16
+priv const INFO_FREE_BLOCKS: u32 = 20
+priv const INFO_BLOCKS: u32 = 24
+
+priv extern service Heap {
+    fn free_size(heap: u32) -> u32 = "multi_heap_free_size";
+    fn minimum_free_size(heap: u32) -> u32 = "multi_heap_minimum_free_size";
+    fn reset_minimum(heap: u32) -> u32 = "multi_heap_reset_minimum_free_bytes";
+    fn restore_minimum(heap: u32, minimum: u32) = "multi_heap_restore_minimum_free_bytes";
+    fn info(heap: u32, mut info: Info) = "multi_heap_get_info";
+    fn check(heap: u32, print_errors: bool) -> bool = "multi_heap_check";
+    fn dump(heap: u32) = "multi_heap_dump";
+    fn allocated_size(heap: u32, p: u32) -> u32 = "multi_heap_get_allocated_size";
+    fn walk(heap: u32, walker: u32, mut walk: Walk) = "multi_heap_walk";
+}
+
+/// `heap_caps_base.c`. With heap tracing on, the linker puts the tracer in front of these.
+priv extern service Base {
+    fn malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc_base";
+    fn realloc(p: u32, size: u32, caps: u32) -> u32 = "heap_caps_realloc_base";
+    fn calloc(n: u32, size: u32, caps: u32) -> u32 = "heap_caps_calloc_base";
+    fn aligned_alloc(alignment: u32, size: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc_base";
+    fn free(p: u32) = "heap_caps_free";
+}
+
+/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
+/// body, under a name `linker.lf` doesn't place.
+priv extern service Own {
+    fn alloc_failed(size: u32, caps: u32, func: std.ffi.CStr) = "blood_heap_alloc_failed";
+    fn malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn realloc(p: u32, size: u32, caps: u32) -> u32 = "heap_caps_realloc";
+    fn aligned_alloc(alignment: u32, size: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc";
+    fn info(mut info: Info, caps: u32) = "heap_caps_get_info";
+    fn walk(caps: u32, walker: u32, user: u32) = "heap_caps_walk";
+}
+
+priv extern service Data {
+    @c_symbol("registered_heaps") fn heaps() -> std.ffi.Ptr<u32>;
+    /// `alloc_failed_callback`.
+    @c_static("blood_heap_failed_callback", init: [0]) fn failed() -> std.ffi.MutPtr<u32>;
+    /// `malloc_alwaysinternal_limit`: the largest `malloc` that prefers internal memory, or -1 when external
+    /// memory isn't for `malloc` at all.
+    @c_static("blood_heap_internal_limit", init: [0xFFFFFFFF]) fn internal_limit() -> std.ffi.MutPtr<u32>;
+    /// `min_free_bytes_monitoring`: the minimums so far, how many heaps they are of, and a lock.
+    @c_static("blood_heap_monitor", init: [0, 0, 0xB33FFFFF, 0]) fn monitor() -> std.ffi.MutPtr<u32>;
+    @c_symbol("heap_caps_walker") fn walk_block() -> std.ffi.CFn<u64>;
+}
+priv const MONITOR_COUNT: u32 = 4
+priv const MONITOR_MUX: u32 = 8
+
+priv const NO_EXTERNAL: u32 = 0xFFFF_FFFFu32
+
+@repr(C) @derive(Copy)
+pub struct AbortText { bytes: [u8; 48] }
+priv extern service System { fn abort(text: AbortText) = "esp_system_abort"; }
+
+/// `walker_heap_into_t` and `walker_block_info_t`.
+@repr(C) @derive(Copy)
+pub struct WalkedHeap { start: u32, end: u32 }
+@repr(C) @derive(Copy)
+pub struct WalkedBlock { p: u32, size: u32, used: bool }
+/// What [[walk_block]] needs of a [[walk]]: the caller's function and pointer, and the heap.
+@repr(C) @derive(Copy)
+pub struct Walk { user: u32, walker: u32, start: u32, end: u32 }
+
+priv extern service Callback {
+    @indirect fn failed(callback: u64, size: u32, caps: u32, func: u32);
+    @indirect fn walk(walker: u64, move heap: WalkedHeap, move block: WalkedBlock, user: u32) -> bool;
+}
+
+priv extern service Out {
+    fn caps(format: std.ffi.CStr, ...caps: u32) -> i32 = "printf";
+    fn text(format: std.ffi.CStr) -> i32 = "printf";
+    fn heap(format: std.ffi.CStr, ...start: u32, len: u32, free: u32, allocated: u32, minimum: u32) -> i32 = "printf";
+    fn blocks(format: std.ffi.CStr, ...largest: u32, allocated: u32, free: u32, total: u32) -> i32 = "printf";
+}
+
+@inline(always)
+priv fn first_heap() -> u32 needs { std.Unsafe, Data } { idf.load(Data.heaps().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn get(entry: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(entry + field) }
+
+@inline(always)
+priv fn matches(entry: u32, caps: u32) -> bool needs { std.Unsafe } { get(entry, HEAP) != 0 && (get(entry, 0) | get(entry, 4) | get(entry, 8)) & caps == caps }
+/// [[matches]], where `caps` may be [[EVERY_HEAP]].
+@inline(always)
+priv fn chosen(entry: u32, caps: u32) -> bool needs { std.Unsafe } { if caps & EVERY_HEAP != 0 { get(entry, HEAP) != 0 } else { matches(entry, caps) } }
+
+/// Tells the program that nothing was allocated, and stops it if it asked for that. `func` is C's name of
+/// the function that failed, as an address: a `CStr` parameter would be checked for `NULL`, and what reports
+/// that is in flash.
+@export("blood_heap_alloc_failed")
+@overflow(wrap)
+pub fn alloc_failed(size: u32, caps: u32, func: u32) {
+    provide { std.Unsafe, Data, System } { provide { Callback } {
+        let callback = idf.load(Data.failed().raw().to_u32())
+        if callback != 0 { Callback.failed(callback.to_u64(), size, caps, func) }
+        if sdkconfig.HEAP_ABORT_WHEN_ALLOCATION_FAILS != 0 {
+            let text = AbortText { bytes: b"Mem alloc fail. size 0x00000000 caps 0x00000000\x00" }
+            for i in 0..8u32 {
+                text.bytes[(23 + i).to_u64()] = hex_digit(size >> (28 - 4 * i) & 15)
+                text.bytes[(39 + i).to_u64()] = hex_digit(caps >> (28 - 4 * i) & 15)
+            }
+            System.abort(text)
+        }
+    } }
+}
+@inline(always) @overflow(wrap)
+priv fn hex_digit(n: u32) -> u8 { (if n <= 9 { 48 + n } else { 87 + n }).to_u8() }
+
+@export("heap_caps_register_failed_alloc_callback")
+pub fn on_failure(callback: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        if callback == 0 { return idf.INVALID_ARG }
+        idf.store(Data.failed().raw().to_u32(), callback)
+        idf.OK
+    }
+}
+
+@export("heap_caps_match")
+pub fn does_match(entry: u32, caps: u32) -> bool { provide { std.Unsafe } { matches(entry, caps) } }
+
+@export("heap_caps_malloc")
+pub fn malloc(size: u32, caps: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let p = Base.malloc(size, caps)
+        if p == 0 && size > 0 { Own.alloc_failed(size, caps, c"heap_caps_malloc") }
+        p
+    }
+}
+
+@export("heap_caps_malloc_extmem_enable")
+pub fn prefer_external_above(limit: u32) { provide { std.Unsafe, Data } { idf.store(Data.internal_limit().raw().to_u32(), limit) } }
+
+@inline(always)
+priv fn internal_limit() -> u32 needs { std.Unsafe, Data } { idf.load(Data.internal_limit().raw().to_u32()) }
+/// What a `malloc` of `size` bytes asks for first, with external memory in play.
+@inline(always)
+priv fn first_choice(size: u32, limit: u32) -> u32 { idf.CAP_DEFAULT | (if size <= limit { CAP_INTERNAL } else { CAP_SPIRAM }) }
+
+/// `malloc` itself.
+@export("heap_caps_malloc_default")
+pub fn malloc_default(size: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let limit = internal_limit()
+        if limit == NO_EXTERNAL { return Own.malloc(size, idf.CAP_DEFAULT | CAP_INTERNAL) }
+        let p = Base.malloc(size, first_choice(size, limit))
+        if p == 0 && size > 0 {
+            p = Base.malloc(size, idf.CAP_DEFAULT)
+            if p == 0 { Own.alloc_failed(size, idf.CAP_DEFAULT, c"heap_caps_malloc_default") }
+        }
+        p
+    }
+}
+
+/// `realloc`.
+@export("heap_caps_realloc_default")
+pub fn realloc_default(p: u32, size: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let limit = internal_limit()
+        if limit == NO_EXTERNAL { return Own.realloc(p, size, idf.CAP_DEFAULT | CAP_INTERNAL) }
+        let resized = Base.realloc(p, size, first_choice(size, limit))
+        if resized == 0 && size > 0 {
+            resized = Base.realloc(p, size, idf.CAP_DEFAULT)
+            if resized == 0 { Own.alloc_failed(size, idf.CAP_DEFAULT, c"heap_caps_realloc_default") }
+        }
+        resized
+    }
+}
+
+/// The three `_prefer` functions take `num` sets of capabilities after their named arguments, and try them
+/// in turn.
+@export("heap_caps_malloc_prefer", variadic: true)
+pub fn malloc_prefer(size: u32, num: u32, mut choices: std.ffi.VaList) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let (p, caps): (u32, u32) = (0, idf.CAP_DEFAULT)
+        for _ in 0..num {
+            caps = choices.next_u32()
+            p = Base.malloc(size, caps)
+            if p != 0 || size == 0 { break }
+        }
+        if p == 0 && size > 0 { Own.alloc_failed(size, caps, c"heap_caps_malloc_prefer") }
+        p
+    }
+}
+
+@export("heap_caps_realloc_prefer", variadic: true)
+pub fn realloc_prefer(p: u32, size: u32, num: u32, mut choices: std.ffi.VaList) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let (resized, caps): (u32, u32) = (0, idf.CAP_DEFAULT)
+        for _ in 0..num {
+            caps = choices.next_u32()
+            resized = Base.realloc(p, size, caps)
+            if resized != 0 || size == 0 { break }
+        }
+        if resized == 0 && size > 0 { Own.alloc_failed(size, caps, c"heap_caps_realloc_prefer") }
+        resized
+    }
+}
+
+@export("heap_caps_calloc_prefer", variadic: true)
+pub fn calloc_prefer(n: u32, size: u32, num: u32, mut choices: std.ffi.VaList) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let (p, caps): (u32, u32) = (0, idf.CAP_DEFAULT)
+        for _ in 0..num {
+            caps = choices.next_u32()
+            p = Base.calloc(n, size, caps)
+            if p != 0 || size == 0 { break }
+        }
+        if p == 0 && size > 0 { Own.alloc_failed(size, caps, c"heap_caps_calloc_prefer") }
+        p
+    }
+}
+
+@export("heap_caps_realloc")
+pub fn realloc(p: u32, size: u32, caps: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let resized = Base.realloc(p, size, caps)
+        if resized == 0 && size > 0 { Own.alloc_failed(size, caps, c"heap_caps_realloc") }
+        resized
+    }
+}
+
+@export("heap_caps_calloc")
+@overflow(wrap)
+pub fn calloc(n: u32, size: u32, caps: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let p = Base.calloc(n, size, caps)
+        if p == 0 && size > 0 { Own.alloc_failed(n * size, caps, c"heap_caps_calloc") }
+        p
+    }
+}
+
+@export("heap_caps_get_total_size")
+@overflow(wrap)
+pub fn total_size(caps: u32) -> u32 {
+    provide { std.Unsafe, Data } {
+        let (sum, entry): (u32, u32) = (0, first_heap())
+        while entry != 0 {
+            if matches(entry, caps) { sum += get(entry, END) - get(entry, START) }
+            entry = get(entry, NEXT)
+        }
+        sum
+    }
+}
+
+@export("heap_caps_get_free_size")
+@overflow(wrap)
+pub fn free_size(caps: u32) -> u32 {
+    provide { std.Unsafe, Data, Heap } {
+        let (sum, entry): (u32, u32) = (0, first_heap())
+        while entry != 0 {
+            if matches(entry, caps) { sum += Heap.free_size(get(entry, HEAP)) }
+            entry = get(entry, NEXT)
+        }
+        sum
+    }
+}
+
+@export("heap_caps_get_minimum_free_size")
+@overflow(wrap)
+pub fn minimum_free_size(caps: u32) -> u32 {
+    provide { std.Unsafe, Data, Heap } {
+        let (sum, entry): (u32, u32) = (0, first_heap())
+        while entry != 0 {
+            if matches(entry, caps) { sum += Heap.minimum_free_size(get(entry, HEAP)) }
+            entry = get(entry, NEXT)
+        }
+        sum
+    }
+}
+
+@inline(always)
+priv fn no_info() -> Info { Info { free: 0, allocated: 0, largest: 0, minimum: 0, allocated_blocks: 0, free_blocks: 0, blocks: 0 } }
+
+@export("heap_caps_get_largest_free_block")
+pub fn largest_free_block(caps: u32) -> u32 {
+    provide { Own } {
+        let info = no_info()
+        Own.info(mut info, caps)
+        info.largest
+    }
+}
+
+/// Starts watching how low each heap gets from now on, beside the minimum since start-up.
+@export("heap_caps_monitor_local_minimum_free_size_start")
+@overflow(wrap)
+pub fn monitor_start() -> i32 {
+    provide { std.Unsafe, Data, Heap, Own, idf.Rtos, idf.Libc } {
+        let monitor = Data.monitor().raw().to_u32()
+        idf.enter(monitor + MONITOR_MUX)
+        if idf.load(monitor) == 0 {
+            let (count, entry) = (get(monitor, MONITOR_COUNT), first_heap())
+            while entry != 0 {
+                count += 1
+                entry = get(entry, NEXT)
+            }
+            idf.store(monitor + MONITOR_COUNT, count)
+            let values = Own.malloc(4 * count, idf.CAP_DEFAULT)
+            idf.store(monitor, values)
+            idf.check(values != 0, c"heap_caps.c", 325, c"heap_caps_monitor_local_minimum_free_size_start", c"min_free_bytes_monitoring.values != NULL && \"not enough memory to store min_free_bytes value\"")
+            let _ = idf.Libc.fill(values, 255, 4 * count)
+        }
+        let (value, entry) = (idf.load(monitor), first_heap())
+        for _ in 0..get(monitor, MONITOR_COUNT) {
+            let before = Heap.reset_minimum(get(entry, HEAP))
+            if idf.load(value) > before { idf.store(value, before) }
+            value += 4
+            entry = get(entry, NEXT)
+        }
+        idf.exit(monitor + MONITOR_MUX)
+        idf.OK
+    }
+}
+
+@export("heap_caps_monitor_local_minimum_free_size_stop")
+@overflow(wrap)
+pub fn monitor_stop() -> i32 {
+    provide { std.Unsafe, Data, Heap, Base, idf.Rtos } {
+        let monitor = Data.monitor().raw().to_u32()
+        if idf.load(monitor) == 0 { return FAIL }
+        idf.enter(monitor + MONITOR_MUX)
+        let (value, entry) = (idf.load(monitor), first_heap())
+        for _ in 0..get(monitor, MONITOR_COUNT) {
+            Heap.restore_minimum(get(entry, HEAP), idf.load(value))
+            value += 4
+            entry = get(entry, NEXT)
+        }
+        Base.free(idf.load(monitor))
+        idf.store(monitor, 0)
+        idf.store(monitor + MONITOR_COUNT, 0)
+        idf.exit(monitor + MONITOR_MUX)
+        idf.OK
+    }
+}
+
+@export("heap_caps_get_info")
+@overflow(wrap)
+pub fn get_info(info: u32, caps: u32) {
+    provide { std.Unsafe, Data, Heap } {
+        let (sum, entry) = (no_info(), first_heap())
+        while entry != 0 {
+            if matches(entry, caps) {
+                let one = no_info()
+                Heap.info(get(entry, HEAP), mut one)
+                sum.free += one.free - OWNER
+                sum.allocated += one.allocated - one.allocated_blocks * OWNER
+                // C takes the owner's word off the largest block again for each heap that follows.
+                let largest = if one.largest > sum.largest { one.largest } else { sum.largest }
+                sum.largest = if largest != 0 { largest - OWNER } else { 0 }
+                sum.minimum += one.minimum - OWNER
+                sum.allocated_blocks += one.allocated_blocks
+                sum.free_blocks += one.free_blocks
+                sum.blocks += one.blocks
+            }
+            entry = get(entry, NEXT)
+        }
+        idf.store(info + INFO_FREE, sum.free)
+        idf.store(info + INFO_ALLOCATED, sum.allocated)
+        idf.store(info + INFO_LARGEST, sum.largest)
+        idf.store(info + INFO_MINIMUM, sum.minimum)
+        idf.store(info + INFO_ALLOCATED_BLOCKS, sum.allocated_blocks)
+        idf.store(info + INFO_FREE_BLOCKS, sum.free_blocks)
+        idf.store(info + INFO_BLOCKS, sum.blocks)
+    }
+}
+
+@export("heap_caps_print_heap_info")
+@overflow(wrap)
+pub fn print_info(caps: u32) {
+    provide { std.Unsafe, Data, Heap, Own, Out } {
+        let _ = Out.caps(c"Heap summary for capabilities 0x%08lX:\n", caps)
+        let (info, entry) = (no_info(), first_heap())
+        while entry != 0 {
+            if matches(entry, caps) {
+                Heap.info(get(entry, HEAP), mut info)
+                let _ = Out.heap(c"  At 0x%08x len %d free %d allocated %d min_free %d\n", get(entry, START), get(entry, END) - get(entry, START), info.free, info.allocated, info.minimum)
+                let _ = Out.blocks(c"    largest_free_block %d alloc_blocks %d free_blocks %d total_blocks %d\n", info.largest, info.allocated_blocks, info.free_blocks, info.blocks)
+            }
+            entry = get(entry, NEXT)
+        }
+        let _ = Out.text(c"  Totals:\n")
+        Own.info(mut info, caps)
+        let _ = Out.blocks(c"    free %d allocated %d min_free %d largest_free_block %d\n", info.free, info.allocated, info.minimum, info.largest)
+    }
+}
+
+@export("heap_caps_check_integrity")
+pub fn check_integrity(caps: u32, print_errors: bool) -> bool {
+    provide { std.Unsafe, Data, Heap } {
+        let (valid, entry) = (true, first_heap())
+        while entry != 0 {
+            if chosen(entry, caps) && !Heap.check(get(entry, HEAP), print_errors) { valid = false }
+            entry = get(entry, NEXT)
+        }
+        valid
+    }
+}
+@export("heap_caps_check_integrity_all")
+pub fn check_integrity_all(print_errors: bool) -> bool { check_integrity(EVERY_HEAP, print_errors) }
+
+/// The heap whose memory `p` is in, or 0.
+@inline(always)
+priv fn containing(p: u32) -> u32 needs { std.Unsafe, Data } {
+    let entry = first_heap()
+    while entry != 0 {
+        if get(entry, HEAP) != 0 && p >= get(entry, START) && p < get(entry, END) { return entry }
+        entry = get(entry, NEXT)
+    }
+    0
+}
+
+@export("heap_caps_check_integrity_addr")
+pub fn check_integrity_at(p: u32, print_errors: bool) -> bool {
+    provide { std.Unsafe, Data, Heap } {
+        let entry = containing(p)
+        entry != 0 && Heap.check(get(entry, HEAP), print_errors)
+    }
+}
+
+@export("heap_caps_dump")
+pub fn dump(caps: u32) {
+    provide { std.Unsafe, Data, Heap } {
+        let entry = first_heap()
+        while entry != 0 {
+            if chosen(entry, caps) { Heap.dump(get(entry, HEAP)) }
+            entry = get(entry, NEXT)
+        }
+    }
+}
+@export("heap_caps_dump_all")
+pub fn dump_all() { dump(EVERY_HEAP) }
+
+@export("heap_caps_get_allocated_size")
+@overflow(wrap)
+pub fn allocated_size(p: u32) -> u32 {
+    provide { std.Unsafe, Data, Heap, idf.Libc } {
+        let entry = containing(p - OWNER)
+        idf.check(entry != 0, c"heap_caps.c", 466, c"heap_caps_get_allocated_size", c"heap")
+        Heap.allocated_size(get(entry, HEAP), p - OWNER) - OWNER
+    }
+}
+
+/// Whether an aligned allocation makes sense: C's `heap_caps_aligned_check_args`.
+@inline(always) @overflow(wrap)
+priv fn alignable(alignment: u32, size: u32, caps: u32, func: std.ffi.CStr) -> bool needs { Own } {
+    if alignment == 0 || alignment & (alignment - 1) != 0 || size == 0 { return false }
+    if size + OWNER > LARGEST {
+        Own.alloc_failed(size, caps, func)
+        return false
+    }
+    true
+}
+
+@export("heap_caps_aligned_alloc_default")
+pub fn aligned_alloc_default(alignment: u32, size: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        let limit = internal_limit()
+        if limit == NO_EXTERNAL { return Own.aligned_alloc(alignment, size, idf.CAP_DEFAULT | CAP_INTERNAL) }
+        if !alignable(alignment, size, idf.CAP_DEFAULT, c"heap_caps_aligned_alloc_default") { return 0 }
+        let p = Base.aligned_alloc(alignment, size, first_choice(size, limit))
+        if p == 0 {
+            p = Base.aligned_alloc(alignment, size, idf.CAP_DEFAULT)
+            if p == 0 { Own.alloc_failed(size, idf.CAP_DEFAULT, c"heap_caps_aligned_alloc_default") }
+        }
+        p
+    }
+}
+
+@export("heap_caps_aligned_alloc")
+pub fn aligned_alloc(alignment: u32, size: u32, caps: u32) -> u32 {
+    provide { std.Unsafe, Base, Own, Data } {
+        if !alignable(alignment, size, caps, c"heap_caps_aligned_alloc") { return 0 }
+        let p = Base.aligned_alloc(alignment, size, caps)
+        if p == 0 { Own.alloc_failed(size, caps, c"heap_caps_aligned_alloc") }
+        p
+    }
+}
+
+@export("heap_caps_aligned_free")
+pub fn aligned_free(p: u32) { provide { Base } { Base.free(p) } }
+
+@export("heap_caps_aligned_calloc")
+pub fn aligned_calloc(alignment: u32, n: u32, size: u32, caps: u32) -> u32 {
+    provide { Own, idf.Libc } {
+        let bytes = n.to_u64() * size.to_u64()
+        if bytes >> 32 != 0 { return 0 }
+        let p = Own.aligned_alloc(alignment, bytes.to_u32(), caps)
+        if p != 0 { let _ = idf.Libc.fill(p, 0, bytes.to_u32()) }
+        p
+    }
+}
+
+/// `multi_heap_walk`'s callback, which tells the caller's of each block and the heap it is in.
+@export("heap_caps_walker")
+@overflow(wrap)
+pub fn walk_block(p: u32, size: u32, used: i32, walk: u32) -> bool {
+    provide { std.Unsafe } { provide { Callback } {
+        let walker = get(walk, 4)
+        if walker == 0 { return false }
+        Callback.walk(walker.to_u64(), WalkedHeap { start: get(walk, 8), end: get(walk, 12) }, WalkedBlock { p, size, used: used != 0 }, get(walk, 0))
+    } }
+}
+
+@export("heap_caps_walk")
+pub fn walk(caps: u32, walker: u32, user: u32) {
+    provide { std.Unsafe, Data, Heap, idf.Libc } {
+        idf.check(walker != 0, c"heap_caps.c", 589, c"heap_caps_walk", c"walker_func != NULL")
+        let entry = first_heap()
+        while entry != 0 {
+            if chosen(entry, caps) {
+                let w = Walk { user, walker, start: get(entry, START), end: get(entry, END) }
+                Heap.walk(get(entry, HEAP), std.ffi.CFn.raw(Data.walk_block()).to_u32(), mut w)
+            }
+            entry = get(entry, NEXT)
+        }
+    }
+}
+@export("heap_caps_walk_all")
+pub fn walk_all(walker: u32, user: u32) { provide { Own } { Own.walk(EVERY_HEAP, walker, user) } }
+
+pub fn root() {}

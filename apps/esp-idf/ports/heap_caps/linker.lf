@@ -1,0 +1,17 @@
+# The functions heap_caps.c marks HEAP_IRAM_ATTR.
+[mapping:blood_heap_caps]
+archive: libheap.a
+entries:
+    if HEAP_PLACE_FUNCTION_INTO_FLASH = n:
+        heap_caps:blood_heap_alloc_failed (noflash)
+        heap_caps:heap_caps_malloc (noflash)
+        heap_caps:heap_caps_malloc_default (noflash)
+        heap_caps:heap_caps_realloc_default (noflash)
+        heap_caps:heap_caps_malloc_prefer (noflash)
+        heap_caps:heap_caps_realloc_prefer (noflash)
+        heap_caps:heap_caps_calloc_prefer (noflash)
+        heap_caps:heap_caps_realloc (noflash)
+        heap_caps:heap_caps_calloc (noflash)
+        heap_caps:heap_caps_aligned_alloc_default (noflash)
+        heap_caps:heap_caps_aligned_alloc (noflash)
+        heap_caps:heap_caps_aligned_free (noflash)
