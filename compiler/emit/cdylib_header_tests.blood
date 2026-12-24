@@ -97,11 +97,11 @@ priv fn hdr_k2_close(files: Vec<(str, str)>, scope_target: str, triple: str, wan
     }
 }
 
-priv fn hdr_k2_scope(files: Vec<(str, str)>, scope_target: str, triple: str) -> Result<blood.drive.LibraryScope, str> needs { std.os.Libc } fails { compiler.BodyGap } {
+priv fn hdr_k2_scope(files: Vec<(str, str)>, scope_target: str, triple: str, kind: blood.drive_core.LinkKind = blood.drive_core.LinkKind.CDylib) -> Result<blood.drive.LibraryScope, str> needs { std.os.Libc } fails { compiler.BodyGap } {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             let (owner, decls, _, _, program) = hdr_k2_ingest(files)?
-            try { Result.Ok(blood.drive.qv2_library_exports(mut owner, decls, program, scope_target, false, triple)?) } catch {
+            try { Result.Ok(blood.drive.qv2_library_exports(mut owner, decls, program, scope_target, false, triple, kind)?) } catch {
                 f => Result.Err(f.text)
             }
         }
@@ -268,6 +268,32 @@ test "cdylib_header: qv2_library_exports distinguishes Empty namespace from Miss
         assert hdr_k2_scope(files, "noexp", triple)? is Result.Err(msg) && msg.contains("no @export functions")
         assert hdr_k2_scope(files, "absent_pkg", triple)? is Result.Err(msg) && msg.contains("not found")
         assert hdr_k2_scope(files, "noexp.helper", triple)? is Result.Ok(sc) && sc.exports.len() == 1u64
+    }
+}
+
+test "a static archive's scope lists every @c_static its package declares, and one of nothing else has a root" {
+    provide { std.os.Libc } {
+        let rt = ("std/rt.blood", "namespace std.rt; pub fn buf_flush() {}\n")
+        let data = """
+            namespace tables
+            priv extern service Tables {
+                @c_static("tables_b", init: [1, "tables_a"]) fn b() -> std.ffi.MutPtr<u32>;
+                @c_static("tables_a", init: [0; 2]) fn a() -> std.ffi.MutPtr<u32>;
+                @c_static("tables_mac", init: [3]) @target(os: "macos") fn mac() -> std.ffi.MutPtr<u32>;
+                @c_symbol("elsewhere") fn other() -> std.ffi.MutPtr<u32>;
+                fn call(x: u32) -> u32 = "tables_call";
+            }
+            """
+        let files: Vec<(str, str)> = [rt, ("src/tables.blood", data)]
+        let triple = "xtensa-esp-unknown-elf"
+        let .Ok(sc) = hdr_k2_scope(files, "tables", triple, .StaticLib)? else { assert false; return }
+        assert [blood.c_link_name(s) for s in sc.statics] == ["tables_b", "tables_a"]
+        assert sc.exports.len() == 1u64
+        // An image has nobody to read it later, so data alone still makes none.
+        assert hdr_k2_scope(files, "tables", triple, .CDylib)? is Result.Err(msg) && msg.contains("no @export functions")
+        let with_fn: Vec<(str, str)> = [rt, ("src/tables.blood", "$data\n@export(\"tables_get\") pub fn get() -> u32 { 1 }\n")]
+        let .Ok(both) = hdr_k2_scope(with_fn, "tables", triple, .StaticLib)? else { assert false; return }
+        assert both.statics == sc.statics && both.exports.len() == 1u64 && both.exports != sc.exports
     }
 }
 

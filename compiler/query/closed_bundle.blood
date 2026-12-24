@@ -75,6 +75,10 @@ pub struct ClosedBundle {
     /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`LinkInputs.native_roots`),
     /// seeded as live roots by target-dead pruning (`emit_target_dead_units`).
     pub native_roots: Vec<blood.link.UnitId> = []
+    /// The `@c_static` objects the package of a static archive declares, as [[blood.ffi_static_symbol]] spells
+    /// them. The archive defines each one, whether or not a unit takes its address: C or the linker may be its
+    /// only reader.
+    pub statics: Vec<str> = []
     /// Every definition the close read, with the digests a later patch compares.
     tracked: Vec<TrackedDef> = []
     /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization

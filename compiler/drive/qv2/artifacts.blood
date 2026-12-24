@@ -1064,6 +1064,7 @@ fn qv2_artifacts(
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
             let library_prog = qv2_target_program(prog, env.shape.kind)
+            library_prog.statics = env.shape.statics.clone()
             if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let report = try {
@@ -1175,6 +1176,7 @@ fn qv2_artifacts(
         lazy = Qv2LazySites {}
         sites = ImportSites {}
         let library = qv2_target_program(prog, env.shape.kind)
+        library.statics = env.shape.statics.clone()
         let is_wasm = (try blood.drive_core.Target.parse_or_host(triple)).ok() is Option.Some(pt) && pt.is_wasm()
         let native_spec: blood.emit.NativeLinkSpec = if is_wasm {
             let reached = qv2_reached_packages(link, env.program.pkgs, env.program.names)

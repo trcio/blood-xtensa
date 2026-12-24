@@ -462,6 +462,9 @@ priv fn emit_entry_unit_labeled(prog: blood.query.ClosedBundle, const_by_hash: M
         } else {
             emit_library_metadata_mode(prog.target, target, blames, false, prog.rt_mode is compiler.RtMode.Shared && emit_program_unwinds(prog))
         }
+        try { compiler.push_c_statics_ir(mut ir, target, prog.statics)? } catch {
+            compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: "@c_static", reason }
+        }
         let bytes_hex = emit_bytes_hex(ir)
         let key = emit_entry_unit_key(true, inp.cfg.emitter, ir, bytes_hex)
         return EmittedUnit { name: "library_metadata", ir, key, bytes_hex, shared: [] }

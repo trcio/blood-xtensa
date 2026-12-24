@@ -142,6 +142,7 @@ fn build_product_effective(mut cs: blood.query.QuerySession, base: blood_core.Co
     bind.Pack.pack(shape.exports, mut raw.items)
     bind.Pack.pack(shape.consts, mut raw.items)
     bind.Pack.pack(shape.state, mut raw.items)
+    bind.Pack.pack(shape.statics, mut raw.items)
     bind.Pack.pack(link_digest, mut raw.items)
     build_product_stream_flush(mut raw, mut eff_hasher)
     let pkgs = Set.new<str>()
@@ -377,6 +378,7 @@ priv fn build_product_closure_ids(link: blood.query.LinkInputs, prog: blood.quer
     }
     for id in shape.exports { let _ = seen.insert(id) }
     for id in shape.consts { let _ = seen.insert(id) }
+    for id in shape.static_owners { let _ = seen.insert(id) }
     if shape.state is .Some(id) { let _ = seen.insert(id) }
     let defs = seen.items()
     defs.sort()

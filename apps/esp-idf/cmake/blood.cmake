@@ -74,12 +74,13 @@ function(blood_replace)
     file(GLOB staged ${stage}/package/*.blood)
     file(TOUCH ${staged})
 
-    # Every @export is a root: what none of them reaches, strings included, stays out of the object.
+    # Every @export and @c_static is a root: what none of them reaches, strings included, stays out of the
+    # object. C or the linker may be a static's only reader, so nothing in the archive need refer to it.
     set(roots)
     foreach(file ${files})
-        file(STRINGS ${file} lines REGEX "^@export\\(\"")
+        file(STRINGS ${file} lines REGEX "^[ \t]*@(export|c_static)\\(\"")
         foreach(line ${lines})
-            string(REGEX REPLACE "^@export\\(\"([^\"]+)\".*" "\\1" name "${line}")
+            string(REGEX REPLACE "^[ \t]*@(export|c_static)\\(\"([^\"]+)\".*" "\\2" name "${line}")
             list(APPEND roots -u ${name})
         endforeach()
     endforeach()

@@ -1004,6 +1004,7 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let slot_base: u64 = fe.call_slots.next
     let errno_scalar = c_errno_scalar(c.target, sig.ret, errno)?
     if asm_of(sig) is Option.Some && !target_is_esp_idf(c.target) { fail BodyGap { reason: "@asm is built for esp32 only" } }
+    if sig.kind is FfiKind.Address && c_static_refusal(c.target, sig.symbol) is Option.Some(reason) { fail BodyGap { reason } }
     if objc_class_of(sig) is Option.Some(cls) { c_objc_class_load(mut out, mut fe, c, m, mut memo, dst, cls)?; return }
     let is_addr = sig.kind is FfiKind.Address
     if !is_addr { invalidate_union_caps_args(mut out, fe, args) }

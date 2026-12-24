@@ -38,6 +38,19 @@ test "a C static defines its words, zeros in bss, and symbols by address" {
     assert c_static_row("plain_symbol") is .None && blood.c_link_name("plain_symbol") == "plain_symbol"
 }
 
+test "an archive defines each static it is given once, before what they point at" {
+    let a = blood.ffi_static_symbol("a", [blood.StaticItem.Symbol { name: "b" }, blood.StaticItem.Symbol { name: "esp_random" }])
+    let b = blood.ffi_static_symbol("b", [blood.StaticItem.Word { value: 7u32 }])
+    let ir: str = ""
+    push_c_statics_ir(mut ir, .XtensaEsp32, [a.clone(), b.clone(), a])?
+    assert ir.contains("@a = weak global") && ir.contains("@b = weak global [1 x i32] [i32 7]")
+    assert ir.contains("@esp_random = external global i8") && !ir.contains("@b = external")
+    assert ir.split("@a = ").len() == 2
+    let other = blood.ffi_static_symbol("b", [blood.StaticItem.Word { value: 8u32 }])
+    let refused = try { push_c_statics_ir(mut ir, .XtensaEsp32, [b, other])?; "" } catch { BodyGap { reason } => reason }
+    assert refused.contains("@c_static(\"b\") is declared twice")
+}
+
 test "an asm template names only its own operands and can't end its string" {
     assert blood.asm_template_ok("rsr.prid %0", 1u64)
     assert blood.asm_template_ok("memw ; mov %0, %3 ; s32c1i %0, %1, 0", 4u64)

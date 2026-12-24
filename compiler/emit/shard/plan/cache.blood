@@ -263,7 +263,7 @@ priv fn emit_entry_cache_key(prog: blood.query.ClosedBundle, const_by_hash: Map<
     let flush_id = prog.rt_by_name.get_cloned("std.rt.buf_flush"); let arena_id = if flags.arena is ArenaUse.Used { prog.rt_by_name.get_cloned("std.rt.arena_release") } else { Option<blood.link.UnitId>.None }
     bind.Pack.pack(prog.target, mut buf.items); bind.Pack.pack(emitter, mut buf.items); bind.Pack.pack(prog.entry_abi, mut buf.items); bind.Pack.pack(prog.rt_mode, mut buf.items)
     bind.Pack.pack(flush_id, mut buf.items); bind.Pack.pack(arena_id, mut buf.items)
-    if prog.entry_abi is compiler.EntryAbi.Library { buf.push(0u8); buf.push(if apple_objc { 1u8 } else { 0u8 }) } else {
+    if prog.entry_abi is compiler.EntryAbi.Library { buf.push(0u8); buf.push(if apple_objc { 1u8 } else { 0u8 }); bind.Pack.pack(prog.statics, mut buf.items) } else {
         buf.push(emit_rt_cold_flag(prog, const_by_hash, "std.rt.buf_flush", flush_id, mut cache)?)
         buf.push(emit_rt_cold_flag(prog, const_by_hash, "std.rt.arena_release", arena_id, mut cache)?)
         bind.Pack.pack(rt_table, mut buf.items); bind.Pack.pack(target_attrs, mut buf.items)

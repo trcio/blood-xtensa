@@ -34,7 +34,7 @@ Four things C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 
 - `std.ffi.volatile_load_u8`/`_u16`/`_u32` and `volatile_store_*`: C's `volatile` access, for device registers.
 - `@c_symbol("name")`: a C symbol's address.
-- `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: defines a writable C global of 32-bit words and symbol addresses, and answers a `MutPtr`. The name is one object per linked image.
+- `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: defines a writable C global of 32-bit words and symbol addresses, and answers a `MutPtr`. The name is one object per linked image. An archive defines every one its package declares, called from Blood or not, so an object only C or the linker reads needs nothing but its declaration, and a package of tables alone needs no `@export`.
 - `@asm("rsr.prid %0") fn prid() -> u32;` on an extern op: C's `asm volatile` with a `memory` clobber. Operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
 
 ## Writing a port
