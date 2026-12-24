@@ -152,12 +152,15 @@ function(blood_replace)
     add_custom_target(blood_${arg_OBJECT} DEPENDS ${object})
     add_dependencies(${lib} blood_${arg_OBJECT})
     list(APPEND sources ${object})
-    if(EXISTS ${arg_PACKAGE}/layout.c)
-        list(APPEND sources ${arg_PACKAGE}/layout.c)
-        # Where the component keeps its private headers.
-        idf_component_get_property(component_dir ${arg_COMPONENT} COMPONENT_DIR)
-        set_source_files_properties(${arg_PACKAGE}/layout.c TARGET_DIRECTORY ${lib} PROPERTIES INCLUDE_DIRECTORIES "${component_dir};${BLOOD_ESP_IDF_DIR}/idf")
-    endif()
+    # layout.cxx is the same for the types of a C++ file.
+    foreach(layout ${arg_PACKAGE}/layout.c ${arg_PACKAGE}/layout.cxx)
+        if(EXISTS ${layout})
+            list(APPEND sources ${layout})
+            # Where the component keeps its private headers.
+            idf_component_get_property(component_dir ${arg_COMPONENT} COMPONENT_DIR)
+            set_source_files_properties(${layout} TARGET_DIRECTORY ${lib} PROPERTIES INCLUDE_DIRECTORIES "${component_dir};${BLOOD_ESP_IDF_DIR}/idf")
+        endif()
+    endforeach()
     set_target_properties(${lib} PROPERTIES SOURCES "${sources}")
     # linker.lf beside the package places its own helpers, as a component's LDFRAGMENTS would.
     if(EXISTS ${arg_PACKAGE}/linker.lf)
