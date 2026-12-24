@@ -1,0 +1,195 @@
+// SPDX-FileCopyrightText: 2022-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_sync.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's sync sources: every function `components/esp_driver_mcpwm/src/mcpwm_sync.c` exports
+/// on the ESP32. A sync sets timers to a phase together: it comes from another timer, from a pin, or from a
+/// call. The three kinds start with the same three words, the last of them the function that deletes that kind.
+/// `mcpwm.blood` has what the driver's files share.
+namespace mcpwm_sync;
+
+/// A timer's `timer_synco_sel`: what it passes on as its sync, one more than `mcpwm_timer_event_t`.
+priv const OUT_FROM_IN: u32 = 0
+priv const OUT_NEVER: u32 = 3
+priv const TIMER_EVENTS: u32 = 2
+
+/// `timer_synci_cfg`: the bit that inverts the first pin.
+priv const INVERT_SHIFT: u32 = 9
+/// `cap_timer_cfg`: raises the capture timer's sync, and clears itself.
+priv const CAPTURE_SOFT: u32 = 1 << 5
+
+/// `mcpwm_timer_sync_src_config_t`; bit 0 of `flags` is `propagate_input_sync`.
+@repr(C) @derive(Copy)
+pub struct TimerConfig { event: u32, flags: u32 }
+/// `mcpwm_gpio_sync_src_config_t`, and its flags but the pulls, which are the shared module's.
+@repr(C) @derive(Copy)
+pub struct PadConfig { group: u32, pad: u32, flags: u32 }
+priv const ACTIVE_FALLING: u32 = 1
+priv const LOOP_BACK: u32 = 2
+
+priv extern service C {
+    @c_symbol("mcpwm_del_timer_sync_src") fn delete_timer() -> std.ffi.CFn<u64>;
+    @c_symbol("mcpwm_del_gpio_sync_src") fn delete_gpio() -> std.ffi.CFn<u64>;
+    @c_symbol("mcpwm_del_soft_sync_src") fn delete_soft() -> std.ffi.CFn<u64>;
+}
+priv extern service Delete { @indirect fn call(delete: u64, sync: u32) -> i32; }
+
+@inline(always)
+priv fn sync_out(timer: u32, from: u32) needs { std.Unsafe } { mcpwm.reg_put(mcpwm.timer_reg(timer, mcpwm.TIMER_SYNC_CONFIG), 3, mcpwm.SYNC_OUT_SHIFT, from) }
+
+@overflow(wrap)
+priv fn destroy_timer_sync(sync: u32) needs { std.Unsafe, idf.Rtos, idf.Libc } {
+    let timer = mcpwm.get(sync, mcpwm.TIMER_SYNC_TIMER)
+    if timer != 0 { mcpwm.unclaim(timer + mcpwm.TIMER_MUX, timer + mcpwm.TIMER_SYNC, 0) }
+    idf.Libc.free(sync)
+}
+
+@export("mcpwm_new_timer_sync_src")
+@overflow(wrap)
+pub fn new_timer_sync_src(timer: u32, config: Option<std.ffi.Ptr<TimerConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_timer_sync_src", 75, c"invalid argument") }
+        if timer == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_timer_sync_src", 75, c"invalid argument") }
+        let c = given.read()
+        let sync = mcpwm.make(mcpwm.TIMER_SYNC_BYTES)
+        if sync == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_timer_sync_src", 77, c"no mem for timer sync_src") }
+        let group = mcpwm.get(timer, mcpwm.TIMER_GROUP)
+        if mcpwm.claim(timer + mcpwm.TIMER_MUX, timer + mcpwm.TIMER_SYNC, 1, sync) != 0 {
+            let taken = mcpwm.refuse_two(idf.INVALID_STATE, c"mcpwm_timer_sync_src_register_to_timer", 46, c"%sE (%lu) %s: %s(%d): timer sync_src already installed for timer (%d,%d)%s\n", mcpwm.get(group, mcpwm.GROUP_ID), mcpwm.get(timer, mcpwm.TIMER_ID))
+            destroy_timer_sync(sync)
+            return mcpwm.refuse(taken, c"mcpwm_new_timer_sync_src", 79, c"register timer sync_src failed")
+        }
+        mcpwm.set(sync, mcpwm.TIMER_SYNC_TIMER, timer)
+        if c.flags & 1 != 0 { sync_out(timer, OUT_FROM_IN) } else if c.event < TIMER_EVENTS { sync_out(timer, c.event + 1) } else {
+            destroy_timer_sync(sync)
+            return mcpwm.refuse_number(idf.INVALID_ARG, c"mcpwm_new_timer_sync_src", 95, c"%sE (%lu) %s: %s(%d): unknown timer sync event:%d%s\n", c.event)
+        }
+        mcpwm.set(sync, mcpwm.BASE_GROUP, group)
+        mcpwm.set(sync, mcpwm.BASE_TYPE, mcpwm.SYNC_TIMER)
+        mcpwm.set(sync, mcpwm.BASE_DELETE, std.ffi.CFn.raw(C.delete_timer()).to_u32())
+        idf.store(out, sync)
+        mcpwm.debug(c"D (%lu) %s: new timer sync_src at %p in timer (%d,%d), event:%c\n", sync, mcpwm.get(group, mcpwm.GROUP_ID), mcpwm.get(timer, mcpwm.TIMER_ID), if c.event == 0 { 'E' } else if c.event == 1 { 'P' } else { '?' }, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_timer_sync_src")
+pub fn del_timer_sync_src(sync: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let timer = mcpwm.get(sync, mcpwm.TIMER_SYNC_TIMER)
+        sync_out(timer, OUT_NEVER)
+        mcpwm.debug(c"D (%lu) %s: del timer sync_src in timer (%d,%d)\n", mcpwm.get(mcpwm.get(sync, mcpwm.BASE_GROUP), mcpwm.GROUP_ID), mcpwm.get(timer, mcpwm.TIMER_ID), 0, 0, 0, 0)
+        destroy_timer_sync(sync)
+        idf.OK
+    }
+}
+
+@inline @overflow(wrap)
+priv fn set_up_pad(sync: u32, c: PadConfig) -> i32 needs { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Log } {
+    let joined = mcpwm.join_group(c.group, sync, mcpwm.BASE_GROUP, mcpwm.SYNC_ID, mcpwm.GROUP_SYNCS, mcpwm.SYNCS, c"mcpwm_gpio_sync_src_register_to_group", 130, 150, c"%sE (%lu) %s: %s(%d): no free gpio sync_src in group (%d)%s\n")
+    if joined != idf.OK { return mcpwm.refuse(joined, c"mcpwm_new_gpio_sync_src", 191, c"register gpio sync_src failed") }
+    let group = mcpwm.get(sync, mcpwm.BASE_GROUP)
+    let id = mcpwm.get(sync, mcpwm.SYNC_ID)
+    mcpwm.connect_input(c.pad, mcpwm.signal(group, mcpwm.SIGNAL_SYNC, id), c.flags, c.flags & LOOP_BACK != 0)
+    // The group's sync sources share this register.
+    idf.enter(group + mcpwm.GROUP_MUX)
+    mcpwm.reg_switch(mcpwm.registers(group) + mcpwm.TIMER_SYNC_SELECT, 1u32 << (INVERT_SHIFT + id & 31), c.flags & ACTIVE_FALLING != 0)
+    idf.exit(group + mcpwm.GROUP_MUX)
+    mcpwm.set(sync, mcpwm.BASE_TYPE, mcpwm.SYNC_GPIO)
+    mcpwm.set(sync, mcpwm.SYNC_PAD, c.pad)
+    mcpwm.set(sync, mcpwm.BASE_DELETE, std.ffi.CFn.raw(C.delete_gpio()).to_u32())
+    idf.OK
+}
+
+@export("mcpwm_new_gpio_sync_src")
+pub fn new_gpio_sync_src(config: Option<std.ffi.Ptr<PadConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        mcpwm.show_debug()
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_gpio_sync_src", 184, c"invalid argument") }
+        if out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_gpio_sync_src", 184, c"invalid argument") }
+        let c = given.read()
+        let grouped = mcpwm.check_group(c.group, c"mcpwm_new_gpio_sync_src", 185)
+        if grouped != idf.OK { return grouped }
+        let sync = mcpwm.make(mcpwm.SYNC_BYTES)
+        if sync == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_gpio_sync_src", 189, c"no mem for gpio sync_src") }
+        let e = set_up_pad(sync, c)
+        if e != idf.OK {
+            // It never got a group, so there is nothing else to undo.
+            idf.Libc.free(sync)
+            return e
+        }
+        idf.store(out, sync)
+        mcpwm.debug(c"D (%lu) %s: new gpio sync_src (%d,%d) at %p, GPIO:%d\n", c.group, mcpwm.get(sync, mcpwm.SYNC_ID), sync, c.pad, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_gpio_sync_src")
+pub fn del_gpio_sync_src(sync: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let group = mcpwm.get(sync, mcpwm.BASE_GROUP)
+        let id = mcpwm.get(sync, mcpwm.SYNC_ID)
+        mcpwm.debug(c"D (%lu) %s: del gpio sync_src (%d,%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), id, 0, 0, 0, 0)
+        mcpwm.Pads.connect_in(mcpwm.PAD_ZERO, mcpwm.signal(group, mcpwm.SIGNAL_SYNC, id), false)
+        mcpwm.leave_group(group, mcpwm.GROUP_SYNCS, id)
+        idf.Libc.free(sync)
+        idf.OK
+    }
+}
+
+@export("mcpwm_new_soft_sync_src")
+pub fn new_soft_sync_src(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Libc, idf.Log } {
+        if config == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_soft_sync_src", 257, c"invalid argument") }
+        // Zeroed, nobody raises it yet: `MCPWM_SOFT_SYNC_FROM_NONE`.
+        let sync = mcpwm.make(mcpwm.SOFT_SYNC_BYTES)
+        if sync == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_soft_sync_src", 259, c"no mem for soft sync") }
+        mcpwm.set(sync, mcpwm.BASE_TYPE, mcpwm.SYNC_SOFT)
+        mcpwm.set(sync, mcpwm.BASE_DELETE, std.ffi.CFn.raw(C.delete_soft()).to_u32())
+        idf.store(out, sync)
+        mcpwm.debug(c"D (%lu) %s: new soft sync at %p\n", sync, 0, 0, 0, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_soft_sync_src")
+pub fn del_soft_sync_src(sync: u32) -> i32 {
+    provide { mcpwm.Say, idf.Libc, idf.Log } {
+        mcpwm.debug(c"D (%lu) %s: del soft sync %p\n", sync, 0, 0, 0, 0, 0)
+        idf.Libc.free(sync)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_sync_src")
+pub fn del_sync_src(sync: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if sync == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_sync_src", 285, c"invalid argument") }
+        provide { Delete } { Delete.call(mcpwm.get(sync, mcpwm.BASE_DELETE).to_u64(), sync) }
+    }
+}
+
+@export("mcpwm_soft_sync_activate")
+@overflow(wrap)
+pub fn soft_sync_activate(sync: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if sync == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_soft_sync_activate", 291, c"invalid argument") }
+        if mcpwm.get(sync, mcpwm.BASE_TYPE) != mcpwm.SYNC_SOFT { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_soft_sync_activate", 292, c"not a valid soft sync") }
+        let from = mcpwm.get(sync, mcpwm.SOFT_SYNC_FROM)
+        if from == mcpwm.FROM_TIMER {
+            // Any change of this bit is a sync.
+            let at = mcpwm.timer_reg(mcpwm.get(sync, mcpwm.SOFT_SYNC_OWNER), mcpwm.TIMER_SYNC_CONFIG)
+            idf.reg_write(at, idf.reg_read(at) ^ mcpwm.SYNC_SOFT_TOGGLE)
+        } else if from == mcpwm.FROM_CAPTURE {
+            idf.reg_set(mcpwm.registers(mcpwm.get(sync, mcpwm.BASE_GROUP)) + mcpwm.CAPTURE_TIMER, CAPTURE_SOFT)
+        } else {
+            return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_soft_sync_activate", 307, c"no soft sync generator is assigned")
+        }
+        idf.OK
+    }
+}
+
+pub fn root() {}
