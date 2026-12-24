@@ -99,9 +99,9 @@ The test board is an ESP32-D0WD-V3, revision v3.1. Of the 33 entries in [Espress
 
 | Erratum | What it asks for | Where it is met |
 |---|---|---|
-| CPU-3.16, CPU-3.18 | `memw` before each access to a peripheral's DPORT address; six or seven `nop`s between two FIFO reads | LLVM puts `memw` before every `volatile` access, so `std.ffi.volatile_*` has it. No port reads a FIFO yet |
-| CPU-3.21 | interrupts off while reading a UART or I2S FIFO | no port reads one yet |
-| UART-3.17 | work out the FIFO's length from its two offsets, not `fifo_cnt` | no port reads it yet |
+| CPU-3.16, CPU-3.18 | `memw` before each access to a peripheral's DPORT address; six or seven `nop`s between two FIFO reads | LLVM puts `memw` before every `volatile` access, so `std.ffi.volatile_*` has it. `ports/i2c_master` and both slaves read the FIFO through IDF's `esp_dport_access_reg_read`, and `ports/uart` leaves reading to IDF's `uart_hal_iram.c`, as C does |
+| CPU-3.21 | interrupts off while reading a UART or I2S FIFO | nowhere: IDF's `uart_hal_iram.c`, which `ports/uart` calls as C does, reads in the UART's interrupt and leaves higher ones on. No port reads an I2S FIFO |
+| UART-3.17 | work out the FIFO's length from its two offsets, not `fifo_cnt` | `ports/uart` |
 | GPIO-3.6 | set the pulls of RTC pads through the RTC registers | `ports/gpio`, as IDF's C does |
 | GPIO-3.14 | no edge interrupt alongside another interrupt in the same group of pins | the caller's to respect, as with IDF's C |
 | WDT-3.15 | a level 4 or 5 interrupt that breaks a cache live lock | IDF's `.S` files, which stay as they are |
