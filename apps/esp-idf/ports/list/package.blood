@@ -1,0 +1,2 @@
+/// `components/freertos/FreeRTOS-Kernel/list.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "list", entry: "list.root", ffi: Ffi { symbols: ["*", "@asm"] } }

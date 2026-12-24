@@ -19,17 +19,17 @@ foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
 endforeach()
 
 # blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
-#               [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
+#               [SHARED <module>...] [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
 #               [RENAME <exported name>=<C name>...])
 #
 # Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
-# uses. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
+# uses. Each SHARED module is a file of idf/ that goes in beside idf.blood. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
 # switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
 # RENAME gives a symbol the C name Blood's compiler does not let a file export.
 function(blood_replace)
-    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG;WITHOUT;ALIASES;RENAME" ${ARGN})
+    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;SHARED;CONFIG;WITHOUT;ALIASES;RENAME" ${ARGN})
     idf_component_get_property(lib ${arg_COMPONENT} COMPONENT_LIB)
     if(NOT TARGET ${lib})
         message(STATUS "Blood: ${arg_COMPONENT} is not in this app, so ${arg_OBJECT} stays out")
@@ -57,6 +57,9 @@ function(blood_replace)
     file(REMOVE_RECURSE ${stage}/package)
     file(MAKE_DIRECTORY ${stage}/package)
     file(GLOB files ${arg_PACKAGE}/*.blood ${BLOOD_ESP_IDF_DIR}/idf/idf.blood)
+    foreach(module ${arg_SHARED})
+        list(APPEND files ${BLOOD_ESP_IDF_DIR}/idf/${module}.blood)
+    endforeach()
     file(COPY ${files} DESTINATION ${stage}/package)
     # The copy is made here, so an edited source, or a new one, configures again.
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files} ${arg_PACKAGE})
@@ -138,7 +141,7 @@ function(blood_replace)
         list(APPEND sources ${arg_PACKAGE}/layout.c)
         # Where the component keeps its private headers.
         idf_component_get_property(component_dir ${arg_COMPONENT} COMPONENT_DIR)
-        set_source_files_properties(${arg_PACKAGE}/layout.c TARGET_DIRECTORY ${lib} PROPERTIES INCLUDE_DIRECTORIES ${component_dir})
+        set_source_files_properties(${arg_PACKAGE}/layout.c TARGET_DIRECTORY ${lib} PROPERTIES INCLUDE_DIRECTORIES "${component_dir};${BLOOD_ESP_IDF_DIR}/idf")
     endif()
     set_target_properties(${lib} PROPERTIES SOURCES "${sources}")
     # linker.lf beside the package places its own helpers, as a component's LDFRAGMENTS would.

@@ -1,0 +1,164 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/include/freertos/list.h, its Xtensa portmacro.h
+// and esp_additions/include/esp_private/freertos_idf_additions_priv.h.
+
+/// What the ports of FreeRTOS's own files share: the critical sections those files choose between by
+/// configuration, `configASSERT`, and the layout of a list.
+///
+/// `CONFIG_FREERTOS_UNICORE` changes how a kernel object is guarded. On two cores the object's own
+/// spinlock does it. On one core C suspends the scheduler, or only masks interrupts, instead: each pair
+/// here is one of C's `prv...` macros and compiles to what that macro expands to. `layout.c` beside each
+/// port holds C's compiler to the offsets.
+namespace kernel;
+
+pub extern service Port {
+    fn compliant_enter(mux: u32, timeout: i32) -> i32 = "xPortEnterCriticalTimeoutCompliance";
+    fn compliant_exit(mux: u32) = "vPortExitCriticalCompliance";
+    fn in_isr() -> i32 = "xPortInIsrContext";
+    fn restore_level(level: u32) = "_xtos_set_intlevel";
+    fn suspend_all() = "vTaskSuspendAll";
+    fn resume_all() -> i32 = "xTaskResumeAll";
+    fn take_kernel_lock() = "prvTakeKernelLock";
+    fn release_kernel_lock() = "prvReleaseKernelLock";
+    fn scheduler_state() -> i32 = "xTaskGetSchedulerState";
+    fn malloc(bytes: u32) -> u32 = "pvPortMalloc";
+    fn free(block: u32) = "vPortFree";
+    fn list_init(list: u32) = "vListInitialise";
+    /// `__assert_func` as `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT` calls it, with nothing to say.
+    fn assert_silently(file: u32, line: i32, func: u32, expr: u32) = "__assert_func";
+}
+
+pub extern service Level { @asm("rsil %0, 3") fn mask() -> u32; }
+
+pub const ONE_CORE: bool = sdkconfig.FREERTOS_UNICORE != 0
+priv const COMPLIANT: bool = sdkconfig.FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE != 0
+
+/// `TimeOut_t`.
+@repr(C) @derive(Copy)
+pub struct TimeOut { overflows: i32, entered: u32 }
+
+/// `portMAX_DELAY`.
+pub const FOREVER: u32 = 0xFFFF_FFFF
+
+/// `taskSCHEDULER_SUSPENDED`, what [[Port.scheduler_state]] answers while the scheduler is suspended.
+pub const SUSPENDED: i32 = 0
+
+/// `List_t` and `ListItem_t`, by byte offset. `CONFIG_FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES` puts a
+/// guard word at each end of both, and one in front of the list's end marker, a `MiniListItem_t`.
+pub const GUARDS: bool = sdkconfig.FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES != 0
+priv const GUARD_BYTES: u32 = 4 * sdkconfig.FREERTOS_USE_LIST_DATA_INTEGRITY_CHECK_BYTES
+pub const LIST_COUNT: u32 = GUARD_BYTES
+pub const LIST_INDEX: u32 = GUARD_BYTES + 4
+pub const LIST_END: u32 = GUARD_BYTES + 8
+pub const LIST_GUARD: u32 = 2 * GUARD_BYTES + 20
+pub const LIST_BYTES: u32 = 3 * GUARD_BYTES + 20
+pub const ITEM_VALUE: u32 = GUARD_BYTES
+pub const ITEM_NEXT: u32 = GUARD_BYTES + 4
+pub const ITEM_PREVIOUS: u32 = GUARD_BYTES + 8
+pub const ITEM_OWNER: u32 = GUARD_BYTES + 12
+pub const ITEM_LIST: u32 = GUARD_BYTES + 16
+pub const ITEM_GUARD: u32 = GUARD_BYTES + 20
+pub const ITEM_BYTES: u32 = 2 * GUARD_BYTES + 20
+
+/// A `uint8_t` field.
+@inline
+pub fn load_u8(at: u32) -> u8 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(at.to_u64()).read_unchecked() }
+@inline
+pub fn store_u8(at: u32, value: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at.to_u64()).write_unchecked(value) }
+
+/// `sizeof(StaticQueue_t)`: four words, two lists, and what the configuration adds.
+pub const QUEUE_BYTES: u32 = 44 + 2 * LIST_BYTES + 8 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+
+/// `configASSERT(condition)`, which is `assert`, in each of its three forms. Always inlined: a string passed
+/// on through a real call is checked for null, and that check brings in the runtime's panic.
+@inline(always)
+pub fn check(ok: bool, file: std.ffi.CStr, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, Port } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && !ok {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Port.assert_silently(0, 0, 0, 0) }
+        else { idf.Libc.assert_failed(file, 0, func, expr) }
+    }
+}
+
+/// `taskENTER_CRITICAL` and `taskEXIT_CRITICAL`. The interrupt forms are [[idf.enter]] and [[idf.exit]]:
+/// `CONFIG_FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE` makes only these refuse to run in an interrupt.
+@inline
+pub fn enter(mux: u32) needs { idf.Rtos, Port } { if COMPLIANT { let _ = Port.compliant_enter(mux, -1) } else { idf.enter(mux) } }
+@inline
+pub fn exit(mux: u32) needs { idf.Rtos, Port } { if COMPLIANT { Port.compliant_exit(mux) } else { idf.exit(mux) } }
+
+/// `prvENTER_CRITICAL_OR_SUSPEND_ALL` and `prvEXIT_CRITICAL_OR_RESUME_ALL`. Whether leaving already
+/// switched tasks: it never does on two cores.
+@inline
+pub fn enter_or_suspend(mux: u32) needs { idf.Rtos, Port } { if ONE_CORE { Port.suspend_all() } else { enter(mux) } }
+@inline
+pub fn exit_or_resume(mux: u32) -> bool needs { idf.Rtos, Port } {
+    if ONE_CORE { return Port.resume_all() != idf.FALSE }
+    exit(mux)
+    false
+}
+
+/// `prvENTER_CRITICAL_OR_MASK_ISR` and `prvEXIT_CRITICAL_OR_UNMASK_ISR`: the first answers the interrupt
+/// level the second restores, which means nothing on two cores.
+@inline
+pub fn enter_or_mask(mux: u32) -> u32 needs { idf.Rtos, Level } {
+    if ONE_CORE { return Level.mask() }
+    idf.enter(mux)
+    0
+}
+@inline
+pub fn exit_or_unmask(mux: u32, level: u32) needs { idf.Rtos, Port } { if ONE_CORE { Port.restore_level(level) } else { idf.exit(mux) } }
+
+/// `prvENTER_CRITICAL_SMP_ONLY` and `prvEXIT_CRITICAL_SMP_ONLY`.
+@inline
+pub fn enter_smp(mux: u32) needs { idf.Rtos, Port } { if !ONE_CORE { enter(mux) } }
+@inline
+pub fn exit_smp(mux: u32) needs { idf.Rtos, Port } { if !ONE_CORE { exit(mux) } }
+
+/// `prvENTER_CRITICAL_SAFE_SMP_ONLY` and `prvEXIT_CRITICAL_SAFE_SMP_ONLY`: from a task or an interrupt.
+/// The two differ only when tasks' critical sections are checked, so only then is the question asked.
+@inline
+pub fn enter_safe_smp(mux: u32) needs { idf.Rtos, Port } { if !ONE_CORE { if COMPLIANT && Port.in_isr() == idf.FALSE { enter(mux) } else { idf.enter(mux) } } }
+@inline
+pub fn exit_safe_smp(mux: u32) needs { idf.Rtos, Port } { if !ONE_CORE { if COMPLIANT && Port.in_isr() == idf.FALSE { exit(mux) } else { idf.exit(mux) } } }
+
+/// `portMUX_INITIALIZE(mux)`.
+@inline @overflow(wrap)
+pub fn mux_init(mux: u32) needs { std.Unsafe } {
+    if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0 {
+        idf.store(mux, idf.MUX_FREE)
+        idf.store(mux + 4, 0)
+    }
+}
+
+/// `listLIST_IS_EMPTY(list)`, negated. The fields of lists are `volatile` in C.
+@inline @overflow(wrap)
+pub fn any(list: u32) -> bool needs { std.Unsafe } { idf.reg_read(list + LIST_COUNT) != 0 }

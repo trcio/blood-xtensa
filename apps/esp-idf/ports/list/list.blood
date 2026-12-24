@@ -1,0 +1,152 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/list.c.
+
+/// FreeRTOS's lists: every function `components/freertos/FreeRTOS-Kernel/list.c` exports.
+///
+/// Every task the scheduler knows, and every task that waits for something, is an item on one of these:
+/// a ring of items sorted by value, closed by an end marker inside the list whose value is the largest
+/// there is. The callers hold the lock that guards the list, and call from interrupts with the flash cache
+/// off, so IDF's `linker.lf` keeps the last three functions in IRAM. The two kernels IDF can build,
+/// its own and Amazon's SMP one, have the same `list.c` but for comments and empty trace hooks, so this
+/// stands in for either.
+namespace list;
+
+/// `pdINTEGRITY_CHECK_VALUE`.
+priv const GUARD: u32 = 0x5A5A_5A5Au32
+
+/// The links and counts are `volatile` in C, so each access here is a whole one, in this order.
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.reg_read(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.reg_write(at + field, value) }
+
+/// `listTEST_LIST_INTEGRITY` and `listTEST_LIST_ITEM_INTEGRITY`. Always inlined: a string passed on through
+/// a real call is checked for null, and that check brings in the runtime's panic.
+@inline(always) @overflow(wrap)
+priv fn check_guards(list: u32, item: u32, func: std.ffi.CStr) needs { std.Unsafe, idf.Libc, kernel.Port } {
+    if kernel.GUARDS {
+        kernel.check(idf.load(list) == GUARD && idf.load(list + kernel.LIST_GUARD) == GUARD, c"list.blood", func, c"( pxList )->xListIntegrityValue1 and 2 == pdINTEGRITY_CHECK_VALUE")
+        kernel.check(idf.load(item) == GUARD && idf.load(item + kernel.ITEM_GUARD) == GUARD, c"list.blood", func, c"( pxNewListItem )->xListItemIntegrityValue1 and 2 == pdINTEGRITY_CHECK_VALUE")
+    }
+}
+
+/// Puts `item` on `list` behind `before`.
+@inline @overflow(wrap)
+priv fn link(list: u32, item: u32, before: u32) needs { std.Unsafe } {
+    let after = get(before, kernel.ITEM_NEXT)
+    set(item, kernel.ITEM_NEXT, after)
+    set(after, kernel.ITEM_PREVIOUS, item)
+    set(item, kernel.ITEM_PREVIOUS, before)
+    set(before, kernel.ITEM_NEXT, item)
+    set(item, kernel.ITEM_LIST, list)
+    set(list, kernel.LIST_COUNT, get(list, kernel.LIST_COUNT) + 1)
+}
+
+@export("vListInitialise")
+@overflow(wrap)
+pub fn initialise(list: u32) {
+    provide { std.Unsafe } {
+        let end = list + kernel.LIST_END
+        set(list, kernel.LIST_INDEX, end)
+        set(end, kernel.ITEM_VALUE, kernel.FOREVER)
+        set(end, kernel.ITEM_NEXT, end)
+        set(end, kernel.ITEM_PREVIOUS, end)
+        set(list, kernel.LIST_COUNT, 0)
+        if kernel.GUARDS {
+            idf.store(end, GUARD)
+            idf.store(list, GUARD)
+            idf.store(list + kernel.LIST_GUARD, GUARD)
+        }
+    }
+}
+
+@export("vListInitialiseItem")
+@overflow(wrap)
+pub fn initialise_item(item: u32) {
+    provide { std.Unsafe } {
+        set(item, kernel.ITEM_LIST, 0)
+        if kernel.GUARDS {
+            idf.store(item, GUARD)
+            idf.store(item + kernel.ITEM_GUARD, GUARD)
+        }
+    }
+}
+
+/// Puts `item` where the list's own index comes to it last.
+@export("vListInsertEnd")
+pub fn insert_end(list: u32, item: u32) {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check_guards(list, item, c"vListInsertEnd")
+        link(list, item, get(get(list, kernel.LIST_INDEX), kernel.ITEM_PREVIOUS))
+    }
+}
+
+/// Puts `item` behind every item whose value is not larger. The end marker has the largest value there
+/// is, so the walk stops there, and an item with that same value goes straight in front of it.
+@export("vListInsert")
+@overflow(wrap)
+pub fn insert(list: u32, item: u32) {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        let value = get(item, kernel.ITEM_VALUE)
+        check_guards(list, item, c"vListInsert")
+        let at = list + kernel.LIST_END
+        if value == kernel.FOREVER {
+            at = get(at, kernel.ITEM_PREVIOUS)
+        } else {
+            loop {
+                let next = get(at, kernel.ITEM_NEXT)
+                if get(next, kernel.ITEM_VALUE) > value { break }
+                at = next
+            }
+        }
+        link(list, item, at)
+    }
+}
+
+/// Takes `item` off its list. How many items are left on it.
+@export("uxListRemove")
+@overflow(wrap)
+pub fn remove(item: u32) -> u32 {
+    provide { std.Unsafe } {
+        let list = get(item, kernel.ITEM_LIST)
+        let (next, previous) = (get(item, kernel.ITEM_NEXT), get(item, kernel.ITEM_PREVIOUS))
+        set(next, kernel.ITEM_PREVIOUS, previous)
+        set(previous, kernel.ITEM_NEXT, next)
+        if get(list, kernel.LIST_INDEX) == item { set(list, kernel.LIST_INDEX, previous) }
+        set(item, kernel.ITEM_LIST, 0)
+        let left = get(list, kernel.LIST_COUNT) - 1
+        set(list, kernel.LIST_COUNT, left)
+        left
+    }
+}
+
+pub fn root() {}
