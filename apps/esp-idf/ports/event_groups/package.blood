@@ -1,0 +1,2 @@
+/// `components/freertos/FreeRTOS-Kernel/event_groups.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "event_groups", entry: "event_groups.root", ffi: Ffi { symbols: ["*", "@asm"] } }

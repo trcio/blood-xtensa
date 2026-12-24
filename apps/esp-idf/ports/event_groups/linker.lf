@@ -1,0 +1,8 @@
+# IDF's linker.lf keeps all of FreeRTOS in IRAM or, with this option, sends the functions no interrupt
+# calls to flash by name. This is the port's own name for one.
+# Each is @inline(never): a name that LLVM inlined away would fail the build.
+[mapping:blood_event_groups]
+archive: libfreertos.a
+entries:
+    if FREERTOS_PLACE_FUNCTIONS_INTO_FLASH = y:
+        event_groups:waited (default)

@@ -1,0 +1,283 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/event_groups.c.
+
+/// FreeRTOS's event groups: every function `components/freertos/FreeRTOS-Kernel/event_groups.c` exports.
+///
+/// A group is 24 bits that tasks set, clear and wait for. A waiting task's list item holds what it waits
+/// for in the low 24 bits of its value and how in the top 8; whoever sets the bits it wanted leaves the
+/// group's bits there instead. Setting bits from an interrupt goes through the timer task, since any
+/// number of tasks may wake.
+namespace event_groups;
+
+/// `EventGroup_t`, by byte offset. The number is there for `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+priv const BITS: u32 = 0
+priv const WAITERS: u32 = 4
+priv const NUMBER: u32 = WAITERS + kernel.LIST_BYTES
+priv const IS_STATIC: u32 = NUMBER + 4 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+priv const MUX: u32 = IS_STATIC + 4
+priv const BYTES: u32 = MUX + 8
+
+/// The top byte of a waiter's value: `eventCLEAR_EVENTS_ON_EXIT_BIT`, `eventUNBLOCKED_DUE_TO_BIT_SET`,
+/// `eventWAIT_FOR_ALL_BITS`, and `eventEVENT_BITS_CONTROL_BYTES`, which is all of it.
+priv const CLEAR_ON_EXIT: u32 = 0x0100_0000
+priv const BITS_WERE_SET: u32 = 0x0200_0000
+priv const WAIT_FOR_ALL: u32 = 0x0400_0000
+priv const CONTROL: u32 = 0xFF00_0000u32
+
+priv extern service Tasks {
+    fn block_on(list: u32, value: u32, ticks: u32) = "vTaskPlaceOnUnorderedEventList";
+    fn wake(item: u32, value: u32) = "vTaskRemoveFromUnorderedEventList";
+    fn take_item_value() -> u32 = "uxTaskResetEventItemValue";
+    fn pend_from_isr(callback: u32, group: u32, bits: u32, woken: u32) -> i32 = "xTimerPendFunctionCallFromISR";
+    /// This file's own two, called by their C names: a direct call would compile the body a second time.
+    fn set_bits(group: u32, bits: u32) -> u32 = "xEventGroupSetBits";
+    fn clear_bits(group: u32, bits: u32) -> u32 = "xEventGroupClearBits";
+    @c_symbol("vEventGroupSetBitsCallback") fn set_callback() -> std.ffi.CFn<u64>;
+    @c_symbol("vEventGroupClearBitsCallback") fn clear_callback() -> std.ffi.CFn<u64>;
+}
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, kernel.Port } { kernel.check(ok, c"event_groups.blood", func, expr) }
+
+@inline @overflow(wrap)
+priv fn get(group: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(group + field) }
+@inline @overflow(wrap)
+priv fn set(group: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(group + field, value) }
+@inline @overflow(wrap)
+priv fn mux(group: u32) -> u32 { group + MUX }
+
+/// Whether `value` has what a task waits for: C's `prvTestWaitCondition`.
+@inline
+priv fn met(value: u32, bits: u32, all: bool) -> bool { if all { value & bits == bits } else { value & bits != 0 } }
+
+@inline @overflow(wrap)
+priv fn initialise(group: u32, is_static: u8) needs { std.Unsafe, kernel.Port } {
+    set(group, BITS, 0)
+    kernel.Port.list_init(group + WAITERS)
+    kernel.store_u8(group + IS_STATIC, is_static)
+    kernel.mux_init(mux(group))
+}
+
+@export("xEventGroupCreateStatic")
+pub fn create_static(group: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(group != 0, c"xEventGroupCreateStatic", c"pxEventGroupBuffer")
+        if group != 0 { initialise(group, 1) }
+        group
+    }
+}
+
+@export("xEventGroupCreate")
+pub fn create() -> u32 {
+    provide { std.Unsafe, kernel.Port } {
+        let group = kernel.Port.malloc(BYTES)
+        if group != 0 { initialise(group, 0) }
+        group
+    }
+}
+
+/// What a task finds after its wait: the bits that woke it or, out of time, the bits as they are now.
+@inline(never) @overflow(wrap)
+priv fn waited(group: u32, bits: u32, clear: bool, all: bool, switched: bool) -> u32 needs { std.Unsafe, idf.Rtos, idf.Cpu, kernel.Port, Tasks } {
+    if !switched { idf.yield_within_api() }
+    let value = Tasks.take_item_value()
+    if value & BITS_WERE_SET == 0 {
+        kernel.enter(mux(group))
+        value = get(group, BITS)
+        if clear && met(value, bits, all) { set(group, BITS, value & ~bits) }
+        kernel.exit(mux(group))
+    }
+    value & ~CONTROL
+}
+
+/// Sets `own` bits, then waits for all of `bits`, which are cleared again: where tasks meet.
+@export("xEventGroupSync")
+@overflow(wrap)
+pub fn sync(group: u32, own: u32, bits: u32, ticks: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(bits & CONTROL == 0, c"xEventGroupSync", c"( uxBitsToWaitFor & eventEVENT_BITS_CONTROL_BYTES ) == 0")
+        check(bits != 0, c"xEventGroupSync", c"uxBitsToWaitFor != 0")
+        check(ticks == 0 || kernel.Port.scheduler_state() != kernel.SUSPENDED, c"xEventGroupSync", c"!( ( xTaskGetSchedulerState() == taskSCHEDULER_SUSPENDED ) && ( xTicksToWait != 0 ) )")
+        let (value, blocked) = (0u32, false)
+        kernel.enter_or_suspend(mux(group))
+        let before = get(group, BITS)
+        let _ = Tasks.set_bits(group, own)
+        if met(before | own, bits, true) {
+            // This task was the last to arrive.
+            value = before | own
+            set(group, BITS, get(group, BITS) & ~bits)
+        } else if ticks != 0 {
+            Tasks.block_on(group + WAITERS, bits | CLEAR_ON_EXIT | WAIT_FOR_ALL, ticks)
+            blocked = true
+        } else {
+            value = get(group, BITS)
+        }
+        let switched = kernel.exit_or_resume(mux(group))
+        if blocked { waited(group, bits, true, true, switched) } else { value }
+    }
+}
+
+@export("xEventGroupWaitBits")
+@overflow(wrap)
+pub fn wait_bits(group: u32, bits: u32, clear_on_exit: i32, wait_for_all: i32, ticks: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks } {
+        check(group != 0, c"xEventGroupWaitBits", c"xEventGroup")
+        check(bits & CONTROL == 0, c"xEventGroupWaitBits", c"( uxBitsToWaitFor & eventEVENT_BITS_CONTROL_BYTES ) == 0")
+        check(bits != 0, c"xEventGroupWaitBits", c"uxBitsToWaitFor != 0")
+        check(ticks == 0 || kernel.Port.scheduler_state() != kernel.SUSPENDED, c"xEventGroupWaitBits", c"!( ( xTaskGetSchedulerState() == taskSCHEDULER_SUSPENDED ) && ( xTicksToWait != 0 ) )")
+        let (clear, all) = (clear_on_exit != idf.FALSE, wait_for_all != idf.FALSE)
+        let blocked = false
+        kernel.enter_or_suspend(mux(group))
+        let value = get(group, BITS)
+        if met(value, bits, all) {
+            if clear { set(group, BITS, value & ~bits) }
+        } else if ticks != 0 {
+            Tasks.block_on(group + WAITERS, bits | (if clear { CLEAR_ON_EXIT } else { 0 }) | (if all { WAIT_FOR_ALL } else { 0 }), ticks)
+            blocked = true
+        }
+        let switched = kernel.exit_or_resume(mux(group))
+        if blocked { waited(group, bits, clear, all, switched) } else { value }
+    }
+}
+
+/// Clears `bits`. The group's bits from before.
+@export("xEventGroupClearBits")
+pub fn clear_bits(group: u32, bits: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port } {
+        check(group != 0, c"xEventGroupClearBits", c"xEventGroup")
+        check(bits & CONTROL == 0, c"xEventGroupClearBits", c"( uxBitsToClear & eventEVENT_BITS_CONTROL_BYTES ) == 0")
+        kernel.enter(mux(group))
+        let before = get(group, BITS)
+        set(group, BITS, before & ~bits)
+        kernel.exit(mux(group))
+        before
+    }
+}
+
+@export("xEventGroupClearBitsFromISR")
+pub fn clear_bits_isr(group: u32, bits: u32) -> i32 {
+    provide { Tasks } { Tasks.pend_from_isr(std.ffi.CFn.raw(Tasks.clear_callback()).to_u32(), group, bits, 0) }
+}
+
+@export("xEventGroupGetBitsFromISR")
+pub fn get_bits_isr(group: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, kernel.Port, kernel.Level } {
+        let level = kernel.enter_or_mask(mux(group))
+        let value = get(group, BITS)
+        kernel.exit_or_unmask(mux(group), level)
+        value
+    }
+}
+
+/// Sets `bits` and wakes every task that has what it waits for. The bits those tasks clear go only after
+/// all of them were looked at.
+@export("xEventGroupSetBits")
+@overflow(wrap)
+pub fn set_bits(group: u32, bits: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        check(group != 0, c"xEventGroupSetBits", c"xEventGroup")
+        check(bits & CONTROL == 0, c"xEventGroupSetBits", c"( uxBitsToSet & eventEVENT_BITS_CONTROL_BYTES ) == 0")
+        let end = group + WAITERS + kernel.LIST_END
+        kernel.enter_or_suspend(mux(group))
+        // Waking a task touches the scheduler's lists, which on two cores have a lock of their own.
+        if !kernel.ONE_CORE { kernel.Port.take_kernel_lock() }
+        let item = idf.reg_read(end + kernel.ITEM_NEXT)
+        let value = get(group, BITS) | bits
+        set(group, BITS, value)
+        let clear: u32 = 0
+        while item != end {
+            let next = idf.reg_read(item + kernel.ITEM_NEXT)
+            let wants = idf.reg_read(item + kernel.ITEM_VALUE)
+            if met(value, wants & ~CONTROL, wants & WAIT_FOR_ALL != 0) {
+                if wants & CLEAR_ON_EXIT != 0 { clear |= wants & ~CONTROL }
+                Tasks.wake(item, value | BITS_WERE_SET)
+            }
+            item = next
+        }
+        set(group, BITS, value & ~clear)
+        if !kernel.ONE_CORE { kernel.Port.release_kernel_lock() }
+        let _ = kernel.exit_or_resume(mux(group))
+        get(group, BITS)
+    }
+}
+
+/// Deletes the group. Tasks waiting on it wake with no bits set.
+@export("vEventGroupDelete")
+@overflow(wrap)
+pub fn delete(group: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        check(group != 0, c"vEventGroupDelete", c"pxEventBits")
+        let end = group + WAITERS + kernel.LIST_END
+        kernel.enter_or_suspend(mux(group))
+        if !kernel.ONE_CORE { kernel.Port.take_kernel_lock() }
+        while kernel.any(group + WAITERS) {
+            let item = idf.reg_read(end + kernel.ITEM_NEXT)
+            check(item != end, c"vEventGroupDelete", c"pxTasksWaitingForBits->xListEnd.pxNext != ( const ListItem_t * ) &( pxTasksWaitingForBits->xListEnd )")
+            Tasks.wake(item, BITS_WERE_SET)
+        }
+        if !kernel.ONE_CORE { kernel.Port.release_kernel_lock() }
+        let _ = kernel.exit_or_resume(mux(group))
+        if kernel.load_u8(group + IS_STATIC) == 0 { kernel.Port.free(group) }
+    }
+}
+
+@export("xEventGroupGetStaticBuffer")
+@overflow(wrap)
+pub fn static_buffer(group: u32, control: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(group != 0, c"xEventGroupGetStaticBuffer", c"pxEventBits")
+        check(control != 0, c"xEventGroupGetStaticBuffer", c"ppxEventGroupBuffer")
+        if kernel.load_u8(group + IS_STATIC) != 1 { return idf.FALSE }
+        idf.store(control, group)
+        idf.TRUE
+    }
+}
+
+/// What the timer task calls for the two `FromISR` functions.
+@export("vEventGroupSetBitsCallback")
+pub fn set_bits_callback(group: u32, bits: u32) { provide { Tasks } { let _ = Tasks.set_bits(group, bits) } }
+@export("vEventGroupClearBitsCallback")
+pub fn clear_bits_callback(group: u32, bits: u32) { provide { Tasks } { let _ = Tasks.clear_bits(group, bits) } }
+
+@export("xEventGroupSetBitsFromISR")
+pub fn set_bits_isr(group: u32, bits: u32, woken: u32) -> i32 {
+    provide { Tasks } { Tasks.pend_from_isr(std.ffi.CFn.raw(Tasks.set_callback()).to_u32(), group, bits, woken) }
+}
+
+// A debugger's own number for the group. C has these two only with `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+
+@export("uxEventGroupGetNumber")
+pub fn number(group: u32) -> u32 { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY == 0 || group == 0 { 0 } else { get(group, NUMBER) } } }
+@export("vEventGroupSetNumber")
+pub fn set_number(group: u32, number: u32) { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(group, NUMBER, number) } } }
+
+pub fn root() {}
