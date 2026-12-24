@@ -1,0 +1,2 @@
+/// `components/esp_system/task_wdt/task_wdt.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "task_wdt", entry: "task_wdt.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

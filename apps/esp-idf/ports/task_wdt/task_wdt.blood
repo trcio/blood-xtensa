@@ -1,0 +1,635 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/task_wdt/task_wdt.c.
+
+/// The task watchdog: every function `components/esp_system/task_wdt/task_wdt.c` exports, over the timer
+/// `task_wdt_impl_*.c` gives it.
+///
+/// Every task on its list, the idle tasks among them, and every user of it must report before the timer
+/// runs out. The last one to do so starts the timer again and clears everyone's report. If it does run out,
+/// the handler prints who is missing and which cores they run on, and then prints those cores' backtraces or
+/// makes them abort.
+///
+/// With `CONFIG_PM_SLP_IRAM_OPT` the idle tasks' reports are in IRAM, by `esp_pm`'s `linker.lf`. That names four
+/// functions C keeps to itself, so they are exports here, called by those names.
+namespace task_wdt;
+
+/// `twdt_entry_t`, by byte offset: the next entry, the task or the user's name, and whether it has reported.
+priv const NEXT: u32 = 0
+priv const TASK: u32 = 4
+priv const NAME: u32 = 8
+priv const REPORTED: u32 = 12
+priv const ENTRY_BYTES: u32 = 16
+
+/// `twdt_obj_t`: the timer, the first entry, the cores whose idle tasks are on the list, and two `bool`s,
+/// whether a time-out is a panic and whether the timer waits for a first entry.
+priv const TIMER: u32 = 0
+priv const ENTRIES: u32 = 4
+priv const IDLE_CORES: u32 = 8
+priv const PANICS: u32 = 12
+priv const WAITING: u32 = 13
+priv const WATCHDOG_BYTES: u32 = 16
+
+/// `esp_task_wdt_config_t`, whose first word is the time-out.
+priv const CONFIG_IDLE_CORES: u32 = 4
+priv const CONFIG_PANICS: u32 = 8
+
+priv const CORES: u32 = sdkconfig.FREERTOS_NUMBER_OF_CORES
+priv const TWO_CORES: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0
+/// FreeRTOS's own kernel for more cores: an idle task there belongs to no core, so each core reports as a
+/// user, "CPU 0" or "CPU 1".
+priv const SMP: bool = sdkconfig.FREERTOS_SMP != 0
+/// `ESP_RST_TASK_WDT`.
+priv const RESET_REASON: u32 = 6
+
+priv extern service Os {
+    @c_static("blood_twdt_lock", init: [0xB33F_FFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// `p_twdt_obj`.
+    @c_static("blood_twdt", init: [0]) fn watchdog() -> std.ffi.MutPtr<u32>;
+    /// Each core's user handle and its name, eight bytes, for [[SMP]] only.
+    @c_static("blood_twdt_core_users", init: [0; 6]) fn core_users() -> std.ffi.MutPtr<u32>;
+    /// Tells the core dump that the panic in this interrupt is meant.
+    @c_static("g_twdt_isr", init: [0]) fn in_isr() -> std.ffi.MutPtr<u32>;
+    /// Tells the panic handler that this is an `abort()`.
+    @c_symbol("g_panic_abort") fn aborting() -> std.ffi.MutPtr<u8>;
+    @c_symbol("task_wdt_isr") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("idle_hook_cb") fn idle_hook() -> std.ffi.CFn<u64>;
+    /// 0 when the app has no handler of its own.
+    @asm(".weak esp_task_wdt_isr_user_handler ; movi %0, esp_task_wdt_isr_user_handler") fn user_handler() -> u32;
+    fn task() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn task_on(core: u32) -> u32 = "xTaskGetCurrentTaskHandleForCore";
+    fn idle_task(core: u32) -> u32 = "xTaskGetIdleTaskHandleForCore";
+    fn core_of(task: u32) -> u32 = "xTaskGetCoreID";
+    fn cores_of(task: u32) -> u32 = "vTaskCoreAffinityGet";
+    fn name_of(task: u32) -> u32 = "pcTaskGetName";
+    fn snapshot(task: u32, mut out: Snapshot) -> i32 = "vTaskGetSnapshot";
+    fn add_hook(hook: u32, core: u32) -> i32 = "esp_register_freertos_idle_hook_for_cpu";
+    fn remove_hook(hook: u32, core: u32) = "esp_deregister_freertos_idle_hook_for_cpu";
+    fn print_backtrace(depth: i32) -> i32 = "esp_backtrace_print";
+    fn print_backtrace_on(core: u32) = "esp_crosscore_int_send_print_backtrace";
+    fn abort_on(core: u32) = "esp_crosscore_int_send_twdt_abort";
+    fn set_reset_reason(reason: u32) = "esp_reset_reason_set_hint";
+    fn panic(frame: u32) = "xt_unhandled_exception";
+    fn name_core(to: u32, room: u32, format: std.ffi.CStr, ...core: u32) -> i32 = "snprintf";
+}
+
+/// `esp_task_wdt_impl.h`: the timer underneath, a timer group's watchdog or an `esp_timer`.
+priv extern service Timer {
+    fn allocate(config: u32, handler: u32, out: u32) -> i32 = "esp_task_wdt_impl_timer_allocate";
+    fn reconfigure(timer: u32, config: u32) -> i32 = "esp_task_wdt_impl_timer_reconfigure";
+    fn free(timer: u32) = "esp_task_wdt_impl_timer_free";
+    fn feed(timer: u32) -> i32 = "esp_task_wdt_impl_timer_feed";
+    fn rang(timer: u32) = "esp_task_wdt_impl_timeout_triggered";
+    fn stop(timer: u32) -> i32 = "esp_task_wdt_impl_timer_stop";
+    fn restart(timer: u32) -> i32 = "esp_task_wdt_impl_timer_restart";
+}
+
+/// This file's own exports, by their C names.
+priv extern service Own {
+    fn add(task: u32) -> i32 = "esp_task_wdt_add";
+    fn add_user(name: u32, out: u32) -> i32 = "esp_task_wdt_add_user";
+    fn delete(task: u32) -> i32 = "esp_task_wdt_delete";
+    fn delete_user(user: u32) -> i32 = "esp_task_wdt_delete_user";
+    fn reset() -> i32 = "esp_task_wdt_reset";
+    fn reset_user(user: u32) -> i32 = "esp_task_wdt_reset_user";
+    fn report(handler: u32, opaque: u32, mut cores: u32) -> i32 = "esp_task_wdt_print_triggered_tasks";
+    fn abort(current_core: bool) = "task_wdt_timeout_abort";
+}
+
+priv extern service Callback {
+    @indirect fn tell(handler: u64, opaque: u32, text: std.ffi.CStr);
+    @indirect fn tell_name(handler: u64, opaque: u32, text: u32);
+    @indirect fn user(handler: u64);
+}
+
+/// `TaskSnapshot_t`: the task, and the first and last address of its stack.
+@repr(C) @derive(Copy)
+pub struct Snapshot { task: u32, top: u32, end: u32 }
+
+// Messages. `Print` hands a refusal's strings to one function as addresses, because a Blood function that
+// takes a `CStr` checks it, which brings in the runtime.
+
+priv extern service Print {
+    fn refused(func: std.ffi.CStr, line: i32, text: std.ffi.CStr) = "blood_twdt_refused";
+    fn refused_isr(func: std.ffi.CStr, line: i32, text: std.ffi.CStr) = "blood_twdt_refused_isr";
+    fn log(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: u32, line: i32, text: u32) = "esp_log_write";
+    fn early(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, func: u32, line: i32, text: u32) = "esp_rom_printf";
+    fn core_task(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, core: u32, name: u32) = "esp_rom_printf";
+    fn missing(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, name: u32, cores: std.ffi.CStr) = "esp_rom_printf";
+}
+
+@export("blood_twdt_refused")
+pub fn print_refused(func: u32, line: i32, text: u32) {
+    provide { Print, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            Print.log(idf.ERROR, c"task_wdt", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"task_wdt", func, line, text)
+        }
+    }
+}
+@export("blood_twdt_refused_isr")
+pub fn print_refused_isr(func: u32, line: i32, text: u32) {
+    provide { std.Unsafe, Print, idf.Log, idf.Early } {
+        if idf.early_on() {
+            Print.early(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"task_wdt", func, line, text)
+        }
+    }
+}
+
+/// `ESP_RETURN_ON_FALSE(false, code, TAG, text)`, short of returning, and its form for critical sections.
+@inline(always)
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { Print } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 { Print.refused(func, line, text) }
+    code
+}
+@inline(always)
+priv fn refuse_isr(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { Print } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 { Print.refused_isr(func, line, text) }
+    code
+}
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"task_wdt.c", line, func, expr) }
+@inline(always)
+priv fn check_error(code: i32, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check_error(code, c"task_wdt.c", line, func, expr) }
+
+@inline
+priv fn lock() -> u32 needs { Os } { Os.lock().raw().to_u32() }
+/// The watchdog, or 0 while there is none.
+@inline
+priv fn watchdog() -> u32 needs { std.Unsafe, Os } { idf.load(Os.watchdog().raw().to_u32()) }
+@inline(always)
+priv fn timer() -> u32 needs { std.Unsafe, Os } { idf.load(watchdog() + TIMER) }
+/// [[SMP]]: where a core's user handle is.
+@inline @overflow(wrap)
+priv fn core_user(core: u32) -> u32 needs { Os } { Os.core_users().raw().to_u32() + 4 * core }
+
+// The list. Its functions' callers hold the lock.
+
+priv extern service List {
+    fn feed() = "task_wdt_timer_feed";
+    fn has(entry: u32, mut others_reported: u32) -> bool = "find_entry_and_check_all_reset";
+    fn entry_of(task: u32, mut others_reported: u32) -> u32 = "find_entry_from_task_handle_and_check_all_reset";
+}
+
+/// The entry `entry`, or the one of `task` when that is 0, and 0 when it is not on the list. Whether every
+/// other one has reported goes to the byte at `others`.
+@inline(always) @overflow(wrap)
+priv fn scan(task: u32, entry: u32, others: u32) -> u32 needs { std.Unsafe, Os } {
+    let (found, reported): (u32, u32) = (0, 1)
+    let at = idf.load(watchdog() + ENTRIES)
+    while at != 0 {
+        if (if entry != 0 { at == entry } else { idf.load(at + TASK) == task }) { found = at }
+        else if idf.load_u8(at + REPORTED) == 0 { reported = 0 }
+        at = idf.load(at + NEXT)
+    }
+    idf.store_u8(others, reported)
+    found
+}
+
+@export("find_entry_and_check_all_reset")
+pub fn find_entry(entry: u32, others: u32) -> bool { provide { std.Unsafe, Os } { scan(0, entry, others) != 0 } }
+
+@export("find_entry_from_task_handle_and_check_all_reset")
+pub fn find_task(task: u32, others: u32) -> u32 { provide { std.Unsafe, Os } { scan(task, 0, others) } }
+
+/// The entry looked for, or 0, and whether every other one has reported.
+@derive(Copy)
+priv struct Found { entry: u32, others_reported: bool }
+
+/// Looks for `task`, or for `entry` itself when that is not 0.
+@inline(always)
+priv fn find(task: u32, entry: u32) -> Found needs { List } {
+    let others: u32 = 0
+    let found = if entry == 0 { List.entry_of(task, mut others) } else if List.has(entry, mut others) { entry } else { 0 }
+    Found { entry: found, others_reported: others != 0 }
+}
+
+/// Starts the time over: everyone has reported.
+@export("task_wdt_timer_feed")
+@overflow(wrap)
+pub fn feed() {
+    provide { std.Unsafe, Os, Timer } {
+        let _ = Timer.feed(timer())
+        let at = idf.load(watchdog() + ENTRIES)
+        while at != 0 {
+            idf.store_u8(at + REPORTED, 0)
+            at = idf.load(at + NEXT)
+        }
+    }
+}
+
+/// Puts a task on the list, or a user by its name. Its entry goes to `out`, unless that is 0.
+@overflow(wrap)
+priv fn add(task: u32, name: u32, out: u32) -> i32 needs { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+    let entry = idf.Libc.calloc_r(0, 1, ENTRY_BYTES)
+    if entry == 0 { return idf.NO_MEM }
+    idf.store(entry + TASK, task)
+    idf.store(entry + NAME, name)
+    idf.enter_from_task(lock())
+    let e: i32 = idf.OK
+    if watchdog() == 0 { e = refuse_isr(idf.INVALID_STATE, c"add_entry", 187, c"task watchdog was never initialized") }
+    else {
+        let found = find(task, if task == 0 { entry } else { 0 })
+        if found.entry != 0 {
+            e = if task != 0 { refuse_isr(idf.INVALID_ARG, c"add_entry", 192, c"task is already subscribed") } else { refuse_isr(idf.INVALID_ARG, c"add_entry", 195, c"user is already subscribed") }
+        } else {
+            idf.store(entry + NEXT, idf.load(watchdog() + ENTRIES))
+            idf.store(watchdog() + ENTRIES, entry)
+            if idf.load_u8(watchdog() + WAITING) != 0 {
+                let _ = Timer.restart(timer())
+                idf.store_u8(watchdog() + WAITING, 0)
+            }
+            if found.others_reported { List.feed() }
+        }
+    }
+    idf.exit_from_task(lock())
+    if e != idf.OK { idf.Libc.free(entry) } else if out != 0 { idf.store(out, entry) }
+    e
+}
+
+/// Takes a task off the list, or the entry `user` when that is not 0. Without entries the timer stops.
+@overflow(wrap)
+priv fn delete(task: u32, user: u32) -> i32 needs { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+    idf.enter_from_task(lock())
+    let (e, entry): (i32, u32) = (idf.OK, 0)
+    if watchdog() == 0 { e = refuse_isr(idf.INVALID_STATE, c"delete_entry", 230, c"task watchdog was never initialized") }
+    else {
+        let found = find(task, user)
+        entry = found.entry
+        if entry == 0 {
+            e = if user == 0 { refuse_isr(idf.NOT_FOUND, c"delete_entry", 236, c"task not found") } else { refuse_isr(idf.NOT_FOUND, c"delete_entry", 240, c"user not found") }
+        } else {
+            let link = watchdog() + ENTRIES
+            while idf.load(link) != entry { link = idf.load(link) + NEXT }
+            idf.store(link, idf.load(entry + NEXT))
+            let empty = idf.load(watchdog() + ENTRIES) == 0
+            idf.store_u8(watchdog() + WAITING, if empty { 1 } else { 0 })
+            if empty { let _ = Timer.stop(timer()) } else if found.others_reported { List.feed() }
+        }
+    }
+    idf.exit_from_task(lock())
+    if e == idf.OK { idf.Libc.free(entry) }
+    e
+}
+
+/// Notes a report. `missing` is the refusal's text when there is no such entry.
+@inline(always) @overflow(wrap)
+priv fn report(task: u32, user: u32, func: std.ffi.CStr, line: i32, missing: std.ffi.CStr) -> i32 needs { std.Unsafe, Os, List, Print, idf.Rtos } {
+    let e: i32 = idf.OK
+    idf.enter_from_task(lock())
+    let found = find(task, user)
+    if found.entry == 0 { e = refuse_isr(idf.NOT_FOUND, func, line, missing) } else {
+        idf.store_u8(found.entry + REPORTED, 1)
+        if found.others_reported { List.feed() }
+    }
+    idf.exit_from_task(lock())
+    e
+}
+
+// The idle tasks
+
+@inline
+priv fn idle_hook() -> u32 needs { Os } { std.ffi.CFn.raw(Os.idle_hook()).to_u32() }
+
+/// Reports for the idle task that runs it.
+@export("idle_hook_cb")
+pub fn report_idle() -> bool {
+    provide { std.Unsafe, Os, Own, idf.Cpu } {
+        let _ = if SMP { Own.reset_user(idf.load(core_user(idf.core_id()))) } else { Own.reset() }
+        true
+    }
+}
+
+@overflow(wrap)
+priv fn subscribe_idle(mask: u32) needs { std.Unsafe, Os, Own, idf.Libc } {
+    let (cores, core): (u32, u32) = (mask, 0)
+    while cores != 0 {
+        if cores & 1 != 0 {
+            if SMP {
+                let name = core_user(2 + 2 * core)
+                let _ = Os.name_core(name, 8, c"CPU %d", core & 255)
+                check_error(Own.add_user(name, core_user(core)), 303, c"subscribe_idle", c"esp_task_wdt_add_user((const char *)core_user_names[core_num], &core_user_handles[core_num])")
+                check_error(Os.add_hook(idle_hook(), core), 304, c"subscribe_idle", c"esp_register_freertos_idle_hook_for_cpu(idle_hook_cb, core_num)")
+            } else {
+                let task = Os.idle_task(core)
+                check(task != 0, 307, c"subscribe_idle", c"idle_task_handle")
+                check_error(Own.add(task), 308, c"subscribe_idle", c"esp_task_wdt_add(idle_task_handle)")
+                check_error(Os.add_hook(idle_hook(), core), 309, c"subscribe_idle", c"esp_register_freertos_idle_hook_for_cpu(idle_hook_cb, core_num)")
+            }
+        }
+        cores >>= 1
+        core += 1
+    }
+}
+
+@overflow(wrap)
+priv fn unsubscribe_idle(mask: u32) needs { std.Unsafe, Os, Own, idf.Libc } {
+    let (cores, core): (u32, u32) = (mask, 0)
+    while cores != 0 {
+        if cores & 1 != 0 {
+            if SMP {
+                let user = idf.load(core_user(core))
+                check(user != 0, 275, c"unsubscribe_idle", c"core_user_handles[core_num]")
+                Os.remove_hook(idle_hook(), core)
+                check_error(Own.delete_user(user), 277, c"unsubscribe_idle", c"esp_task_wdt_delete_user(core_user_handles[core_num])")
+                idf.store(core_user(core), 0)
+            } else {
+                let task = Os.idle_task(core)
+                check(task != 0, 281, c"unsubscribe_idle", c"idle_task_handle")
+                Os.remove_hook(idle_hook(), core)
+                check_error(Own.delete(task), 283, c"unsubscribe_idle", c"esp_task_wdt_delete(idle_task_handle)")
+            }
+        }
+        cores >>= 1
+        core += 1
+    }
+}
+
+// When the time runs out
+
+/// The cores a task may run on, one bit each. A user may be on any.
+@inline @overflow(wrap)
+priv fn cores_of(task: u32) -> u32 needs { Os } {
+    if task == 0 { return if CORES > 1 { 3 } else { 1 } }
+    if SMP { return if CORES > 1 { Os.cores_of(task) } else { 1 } }
+    let core = Os.core_of(task)
+    if core <= 1 { 1 << core } else { 3 }
+}
+
+@inline(always)
+priv fn announce_core(core: u32, current: bool) needs { std.Unsafe, idf.Log, idf.Early } {
+    if current { idf.early_error_number(c"task_wdt", c"E (%lu) %s: Print CPU %d (current core) backtrace\n", c"\u{1b}[0;31mE (%lu) %s: Print CPU %d (current core) backtrace\u{1b}[0m\n", core) }
+    else { idf.early_error_number(c"task_wdt", c"E (%lu) %s: Print CPU %d backtrace\n", c"\u{1b}[0;31mE (%lu) %s: Print CPU %d backtrace\u{1b}[0m\n", core) }
+}
+
+/// Panics as if the task this core was running had called `abort()`. Called from the handler, or from the
+/// other core's interrupt.
+@export("task_wdt_timeout_abort")
+pub fn abort_core(current_core: bool) {
+    provide { std.Unsafe, Os, idf.Libc, idf.Cpu, idf.Log, idf.Early } {
+        let snapshot = Snapshot { task: 0, top: 0, end: 0 }
+        idf.early_error(c"task_wdt", c"Aborting.")
+        Os.set_reset_reason(RESET_REASON)
+        let got = Os.snapshot(Os.task(), mut snapshot)
+        check(got == idf.TRUE, 378, c"task_wdt_timeout_abort", c"ret == pdTRUE")
+        idf.store_u8(Os.aborting().raw().to_u32(), 1)
+        // As late as it can be: a higher interrupt that fails before this is no part of it.
+        idf.store(Os.in_isr().raw().to_u32(), 1)
+        announce_core(idf.core_id(), current_core)
+        Os.panic(snapshot.top)
+    }
+}
+
+/// Waits for the other core's panic to end this one.
+@inline(always)
+priv fn wait_for_panic() needs { idf.Cpu } { while true { idf.Cpu.memw() } }
+
+/// Prints or aborts, on the cores in `missing`.
+@inline(always) @overflow(wrap)
+priv fn act(missing: u32, panics: bool) needs { std.Unsafe, Os, Own, idf.Cpu, idf.Log, idf.Early } {
+    let core = idf.core_id()
+    let other = 1 - core
+    let other_missing = TWO_CORES && missing >> other & 1 != 0
+    if panics {
+        if other_missing {
+            if missing >> core & 1 != 0 {
+                announce_core(core, true)
+                let _ = Os.print_backtrace(100)
+            }
+            Os.abort_on(other)
+            wait_for_panic()
+        }
+        Own.abort(true)
+        return
+    }
+    if missing >> core & 1 != 0 {
+        announce_core(core, true)
+        let _ = Os.print_backtrace(100)
+    }
+    if other_missing {
+        announce_core(other, false)
+        Os.print_backtrace_on(other)
+    }
+}
+
+/// The timer's interrupt.
+@export("task_wdt_isr")
+@overflow(wrap)
+pub fn handle(_arg: u32) {
+    provide { std.Unsafe, Os, Timer, Own, Print, idf.Rtos, idf.Libc, idf.Cpu, idf.Log, idf.Early } {
+        idf.enter(lock())
+        Timer.rang(timer())
+        let missing: u32 = 0
+        let panics = idf.load_u8(watchdog() + PANICS) != 0
+        if Own.report(0, 0, mut missing) != idf.OK {
+            idf.exit(lock())
+            return
+        }
+        idf.early_error(c"task_wdt", c"Tasks currently running:")
+        for core in 0..CORES {
+            if idf.early_on() {
+                Print.core_task(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: CPU %d: %s\u{1b}[0m\n" } else { c"E (%lu) %s: CPU %d: %s\n" }, idf.Log.timestamp(), c"task_wdt", core, Os.name_of(Os.task_on(core)))
+            }
+        }
+        idf.exit(lock())
+        let user = Os.user_handler()
+        if user != 0 { provide { Callback } { Callback.user(user.to_u64()) } }
+        check(missing != 0, 506, c"task_wdt_isr", c"cpus_fail != 0")
+        act(missing, panics)
+    }
+}
+
+/// Tells `handler`, or the console when that is 0, who has not reported, and adds their cores to the word at
+/// `cores`, unless that is 0. The panic handler calls it too.
+@export("esp_task_wdt_print_triggered_tasks")
+@overflow(wrap)
+pub fn print_missing(handler: u32, opaque: u32, cores: u32) -> i32 {
+    provide { std.Unsafe, Os, Print, idf.Log, idf.Early } { provide { Callback } {
+        let at = idf.load(watchdog() + ENTRIES)
+        // `ESP_FAIL`.
+        if at == 0 { return -1 }
+        if handler == 0 { idf.early_error(c"task_wdt", c"Task watchdog got triggered. The following tasks/users did not reset the watchdog in time:") }
+        else { Callback.tell(handler.to_u64(), opaque, c"Task watchdog got triggered. The following tasks/users did not reset the watchdog in time:") }
+        while at != 0 {
+            if idf.load_u8(at + REPORTED) == 0 {
+                let task = idf.load(at + TASK)
+                let name = if task != 0 { Os.name_of(task) } else { idf.load(at + NAME) }
+                let on = cores_of(task)
+                if cores != 0 { idf.store(cores, idf.load(cores) | on) }
+                let place = if on == 1 { c" (CPU 0)" } else if on == 2 { c" (CPU 1)" } else { c" (CPU 0/1)" }
+                if handler != 0 {
+                    Callback.tell(handler.to_u64(), opaque, c"\n - ")
+                    Callback.tell_name(handler.to_u64(), opaque, name)
+                    Callback.tell(handler.to_u64(), opaque, place)
+                } else if idf.early_on() {
+                    Print.missing(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s:  - %s%s\u{1b}[0m\n" } else { c"E (%lu) %s:  - %s%s\n" }, idf.Log.timestamp(), c"task_wdt", name, place)
+                }
+            }
+            at = idf.load(at + NEXT)
+        }
+        idf.OK
+    } }
+}
+
+// Setting up
+
+@inline @overflow(wrap)
+priv fn is_valid(config: u32) -> bool needs { std.Unsafe } { config != 0 && idf.load(config + CONFIG_IDLE_CORES) < 1 << CORES }
+
+@export("esp_task_wdt_init")
+@overflow(wrap)
+pub fn init(config: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, Own, Print, idf.Libc } {
+        if !is_valid(config) { return refuse(idf.INVALID_ARG, c"esp_task_wdt_init", 514, c"Invalid arguments") }
+        if watchdog() != 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_init", 515, c"TWDT already initialized") }
+        let made = idf.Libc.calloc_r(0, 1, WATCHDOG_BYTES)
+        if made == 0 { return refuse(idf.NO_MEM, c"esp_task_wdt_init", 521, c"insufficient memory") }
+        idf.store_u8(made + PANICS, idf.load_u8(config + CONFIG_PANICS))
+        let e = Timer.allocate(config, std.ffi.CFn.raw(Os.handler()).to_u32(), made + TIMER)
+        if e != idf.OK {
+            idf.Libc.free(made)
+            return e
+        }
+        idf.store(Os.watchdog().raw().to_u32(), made)
+        let cores = idf.load(config + CONFIG_IDLE_CORES)
+        idf.store(made + IDLE_CORES, cores)
+        subscribe_idle(cores)
+        let empty = idf.load(made + ENTRIES) == 0
+        idf.store_u8(made + WAITING, if empty { 1 } else { 0 })
+        if !empty { let _ = Timer.restart(timer()) }
+        idf.OK
+    }
+}
+
+/// As in C, a timer that refuses leaves the lock taken, and the answer is `ESP_OK` whatever happens.
+@export("esp_task_wdt_reconfigure")
+@overflow(wrap)
+pub fn reconfigure(config: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, Own, Print, idf.Rtos, idf.Libc } {
+        if !is_valid(config) { return refuse(idf.INVALID_ARG, c"esp_task_wdt_reconfigure", 557, c"Invalid arguments") }
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_reconfigure", 558, c"TWDT not initialized yet") }
+        idf.enter_from_task(lock())
+        if Timer.stop(timer()) != idf.OK { return idf.OK }
+        idf.store_u8(watchdog() + PANICS, idf.load_u8(config + CONFIG_PANICS))
+        if Timer.reconfigure(timer(), config) != idf.OK { return idf.OK }
+        let (old, new) = (idf.load(watchdog() + IDLE_CORES), idf.load(config + CONFIG_IDLE_CORES))
+        if old != new {
+            idf.store(watchdog() + IDLE_CORES, new)
+            unsubscribe_idle(old)
+            subscribe_idle(new)
+        }
+        if idf.load(watchdog() + ENTRIES) != 0 { let _ = Timer.restart(timer()) }
+        idf.exit_from_task(lock())
+        idf.OK
+    }
+}
+
+@export("esp_task_wdt_stop")
+pub fn stop() -> i32 {
+    provide { std.Unsafe, Os, Timer, idf.Rtos } {
+        if watchdog() == 0 { return idf.INVALID_STATE }
+        idf.enter_from_task(lock())
+        let e = Timer.stop(timer())
+        idf.exit_from_task(lock())
+        e
+    }
+}
+
+@export("esp_task_wdt_restart")
+pub fn restart() -> i32 {
+    provide { std.Unsafe, Os, Timer, idf.Rtos } {
+        if watchdog() == 0 { return idf.INVALID_STATE }
+        idf.enter_from_task(lock())
+        let e = Timer.restart(timer())
+        idf.exit_from_task(lock())
+        e
+    }
+}
+
+@export("esp_task_wdt_deinit")
+@overflow(wrap)
+pub fn deinit() -> i32 {
+    provide { std.Unsafe, Os, Timer, Own, Print, idf.Libc } {
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_deinit", 642, c"TWDT was never initialized") }
+        let cores = idf.load(watchdog() + IDLE_CORES)
+        unsubscribe_idle(cores)
+        if idf.load(watchdog() + ENTRIES) != 0 {
+            let e = refuse_isr(idf.INVALID_STATE, c"esp_task_wdt_deinit", 648, c"Tasks/users still subscribed")
+            subscribe_idle(cores)
+            return e
+        }
+        let _ = Timer.stop(timer())
+        Timer.free(timer())
+        idf.Libc.free(watchdog())
+        idf.store(Os.watchdog().raw().to_u32(), 0)
+        idf.OK
+    }
+}
+
+// Subscribing and reporting
+
+@export("esp_task_wdt_add")
+pub fn add_task(task: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_add", 669, c"TWDT was never initialized") }
+        add(if task == 0 { Os.task() } else { task }, 0, 0)
+    }
+}
+
+@export("esp_task_wdt_add_user")
+pub fn add_user(name: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+        if name == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"esp_task_wdt_add_user", 683, c"Invalid arguments") }
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_add_user", 684, c"TWDT was never initialized") }
+        add(0, name, out)
+    }
+}
+
+@export("esp_task_wdt_reset")
+pub fn reset() -> i32 {
+    provide { std.Unsafe, Os, List, Print, idf.Rtos } {
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_reset", 696, c"TWDT was never initialized") }
+        report(Os.task(), 0, c"esp_task_wdt_reset", 705, c"task not found")
+    }
+}
+
+@export("esp_task_wdt_reset_user")
+pub fn reset_user(user: u32) -> i32 {
+    provide { std.Unsafe, Os, List, Print, idf.Rtos } {
+        if user == 0 { return refuse(idf.INVALID_ARG, c"esp_task_wdt_reset_user", 720, c"Invalid arguments") }
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_reset_user", 721, c"TWDT was never initialized") }
+        report(0, user, c"esp_task_wdt_reset_user", 729, c"user handle not found")
+    }
+}
+
+@export("esp_task_wdt_delete")
+pub fn delete_task(task: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_delete", 744, c"TWDT was never initialized") }
+        delete(if task == 0 { Os.task() } else { task }, 0)
+    }
+}
+
+@export("esp_task_wdt_delete_user")
+pub fn delete_user(user: u32) -> i32 {
+    provide { std.Unsafe, Os, Timer, List, Print, idf.Rtos, idf.Libc } {
+        if user == 0 { return refuse(idf.INVALID_ARG, c"esp_task_wdt_delete_user", 756, c"Invalid arguments") }
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_delete_user", 757, c"TWDT was never initialized") }
+        delete(0, user)
+    }
+}
+
+@export("esp_task_wdt_status")
+pub fn status(task: u32) -> i32 {
+    provide { std.Unsafe, Os, List, Print, idf.Rtos } {
+        if watchdog() == 0 { return refuse(idf.INVALID_STATE, c"esp_task_wdt_status", 763, c"TWDT was never initialized") }
+        let wanted = if task == 0 { Os.task() } else { task }
+        idf.enter_from_task(lock())
+        let found = find(wanted, 0).entry != 0
+        idf.exit_from_task(lock())
+        if found { idf.OK } else { idf.NOT_FOUND }
+    }
+}
+
+pub fn root() {}
