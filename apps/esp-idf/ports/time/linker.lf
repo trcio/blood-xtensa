@@ -1,0 +1,7 @@
+# The two functions time.c marks IRAM_ATTR. The clock they read is in flash, in C too.
+[mapping:blood_time]
+archive: libnewlib.a
+entries:
+    if ESP_TIME_FUNCS_USE_NONE = n:
+        time: _times_r (noflash)
+        time: _gettimeofday_r (noflash)

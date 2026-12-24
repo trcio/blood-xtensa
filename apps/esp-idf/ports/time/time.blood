@@ -1,0 +1,246 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/newlib/time.c.
+
+/// The system clock and the sleeps: every function `components/newlib/time.c` exports.
+///
+/// The time of day is the boot time, which `port/esp_time_impl.c` keeps, plus the time since then.
+/// `adjtime` moves the boot time gradually, a little at each reading of the clock.
+///
+/// With `CONFIG_ESP_TIME_FUNCS_USE_NONE` there is no clock, and C defines weak functions that refuse.
+/// Blood has no weak functions yet, so `port.cmake` leaves C's file in such a build.
+///
+/// Blood's own clock reads this one, so nothing here may go through Blood's runtime.
+namespace time;
+
+/// The words of [[Clock.state]]: when the gradual adjustment last moved, in microseconds since boot, or 0
+/// without one; how much is left to adjust, signed; and the lock over both.
+priv const ADJUSTED: u32 = 0
+priv const LEFT: u32 = 8
+priv const LOCK: u32 = 16
+
+/// An adjustment goes by 1/64 of the time that passes: a second in 64.
+priv const ADJUST_SHIFT: u64 = 6
+/// The most seconds `adjtime` takes: `INT_MAX / 1000000 - 1`.
+priv const ADJUST_MOST: i64 = 2146
+
+/// `struct timeval` and `struct timespec`: seconds, 64 bits, and at this offset the rest.
+priv const PART: u32 = 8
+
+priv const TICK_MS: u32 = 1000 / sdkconfig.FREERTOS_HZ
+priv const CLOCK_REALTIME: u32 = 1
+priv const CLOCK_MONOTONIC: u32 = 4
+
+priv extern service Clock {
+    @c_static("blood_time_state", init: [0; 5]) fn state() -> std.ffi.MutPtr<u32>;
+    fn start_up() = "esp_time_impl_init";
+    fn boot_time() -> u64 = "esp_time_impl_get_boot_time";
+    fn set_boot_time(us: u64) = "esp_time_impl_set_boot_time";
+    fn since_boot() -> u64 = "esp_time_impl_get_time_since_boot";
+    fn monotonic() -> u64 = "esp_time_impl_get_time";
+    fn resolution() -> u32 = "esp_system_get_time_resolution";
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn ticks() -> u32 = "xTaskGetTickCount";
+    fn sleep_ticks(ticks: u32) = "vTaskDelay";
+    fn spin(us: u32) = "esp_rom_delay_us";
+}
+
+@inline @overflow(wrap)
+priv fn state(word: u32) -> u32 needs { Clock } { Clock.state().raw().to_u32() + word }
+@inline @overflow(wrap)
+priv fn adjusted_at() -> u64 needs { std.Unsafe, Clock } { idf.load_i64(state(ADJUSTED)).to_u64() }
+@inline @overflow(wrap)
+priv fn set_adjusted_at(us: u64) needs { std.Unsafe, Clock } { idf.store_i64(state(ADJUSTED), us.to_i64()) }
+
+/// Moves the boot time by what the adjustment has earned since the last call. The boot time. The caller
+/// holds the lock.
+@overflow(wrap)
+priv fn adjust() -> u64 needs { std.Unsafe, Clock } {
+    let boot = Clock.boot_time()
+    if boot == 0 || Clock.since_boot() < adjusted_at() { set_adjusted_at(0) }
+    let from = adjusted_at()
+    if from == 0 { return boot }
+    let now = Clock.since_boot()
+    let step = ((now >> ADJUST_SHIFT) - (from >> ADJUST_SHIFT)).to_i64()
+    if step <= 0 { return boot }
+    let left = idf.load_i64(state(LEFT))
+    if left < 0 && left + step < 0 {
+        idf.store_i64(state(LEFT), left + step)
+        set_adjusted_at(now)
+        boot -= step.to_u64()
+    } else if left >= 0 && left - step > 0 {
+        idf.store_i64(state(LEFT), left - step)
+        set_adjusted_at(now)
+        boot += step.to_u64()
+    } else {
+        boot += left.to_u64()
+        set_adjusted_at(0)
+    }
+    Clock.set_boot_time(boot)
+    boot
+}
+
+/// Microseconds since 1970.
+@overflow(wrap)
+priv fn now_us() -> u64 needs { std.Unsafe, Clock } {
+    Clock.lock(state(LOCK))
+    let boot = adjust()
+    Clock.unlock(state(LOCK))
+    boot + Clock.since_boot()
+}
+
+/// Sets the clock, ending an adjustment where it stands.
+@overflow(wrap)
+priv fn set_us(us: u64) needs { std.Unsafe, Clock } {
+    Clock.lock(state(LOCK))
+    if adjusted_at() != 0 {
+        let _ = adjust()
+        set_adjusted_at(0)
+    }
+    Clock.unlock(state(LOCK))
+    Clock.set_boot_time(us - Clock.since_boot())
+}
+
+/// Stores `us` at `out` as seconds and, `scale` to the microsecond, the rest.
+@inline @overflow(wrap)
+priv fn store_time(out: u32, us: u64, scale: u32) needs { std.Unsafe } {
+    let sec = us / 1000000
+    idf.store_i64(out, sec.to_i64())
+    idf.store(out + PART, (us - sec * 1000000).to_u32() * scale)
+}
+
+/// Starts a gradual change of the clock by the time at `delta`, and stores at `left` what an earlier one
+/// had still to do. Either may be null.
+@export("adjtime")
+@overflow(wrap)
+pub fn adjtime(delta: u32, left: u32) -> i32 {
+    provide { std.Unsafe, Clock, idf.Errno } {
+        if left != 0 {
+            Clock.lock(state(LOCK))
+            let _ = adjust()
+            let us = if adjusted_at() != 0 { idf.load_i64(state(LEFT)) } else { 0 }
+            idf.store_i64(left, us / 1000000)
+            idf.store_i32(left + PART, (us % 1000000).to_i32())
+            Clock.unlock(state(LOCK))
+        }
+        if delta != 0 {
+            let sec = idf.load_i64(delta)
+            if sec > ADJUST_MOST || sec < -ADJUST_MOST { return idf.fails(idf.EINVAL) }
+            // The earlier adjustment ends here, but keeps what it has done.
+            Clock.lock(state(LOCK))
+            let _ = adjust()
+            set_adjusted_at(Clock.since_boot())
+            idf.store_i64(state(LEFT), sec * 1000000 + idf.load_i32(delta + PART).to_i64())
+            Clock.unlock(state(LOCK))
+        }
+        0
+    }
+}
+
+/// `struct tms`, all of it system time.
+@export("_times_r")
+@overflow(wrap)
+pub fn times(_reent: u32, out: u32) -> u32 {
+    provide { std.Unsafe, Clock } {
+        // `CLK_TCK` is 1000 a second.
+        let t = Clock.ticks() * TICK_MS
+        idf.store(out, 0)
+        idf.store(out + 4, t)
+        idf.store(out + 8, 0)
+        idf.store(out + 12, 0)
+        (now_us() / 1000000).to_u32()
+    }
+}
+
+@export("_gettimeofday_r")
+pub fn gettimeofday(_reent: u32, out: u32, _zone: u32) -> i32 {
+    provide { std.Unsafe, Clock } {
+        if out != 0 { store_time(out, now_us(), 1) }
+        0
+    }
+}
+
+@export("settimeofday")
+@overflow(wrap)
+pub fn settimeofday(at: u32, _zone: u32) -> i32 {
+    provide { std.Unsafe, Clock } {
+        if at != 0 { set_us((idf.load_i64(at) * 1000000 + idf.load_i32(at + PART).to_i64()).to_u64()) }
+        0
+    }
+}
+
+/// Sleeps at least `us` microseconds: spinning for less than a tick, otherwise in whole ticks, rounded up.
+/// A delay of `n` ticks can end most of a tick early, so the clock decides whether another is due.
+@overflow(wrap)
+priv fn sleep_us(us: u32) needs { Clock } {
+    if us < TICK_MS * 1000 {
+        Clock.spin(us)
+        return
+    }
+    let tick = (TICK_MS * 1000).to_u64()
+    let now = Clock.monotonic()
+    let until = now + us.to_u64()
+    loop {
+        Clock.sleep_ticks(((until - now + tick - 1) / tick).to_u32())
+        now = Clock.monotonic()
+        if now >= until { break }
+    }
+}
+
+@export("usleep")
+pub fn usleep(us: u32) -> i32 {
+    provide { Clock } {
+        sleep_us(us)
+        0
+    }
+}
+
+@export("sleep")
+@overflow(wrap)
+pub fn sleep(seconds: u32) -> u32 {
+    provide { Clock } {
+        sleep_us(seconds * 1000000)
+        0
+    }
+}
+
+@export("clock_settime")
+@overflow(wrap)
+pub fn clock_settime(clock: u32, at: u32) -> i32 {
+    provide { std.Unsafe, Clock, idf.Errno } {
+        if at == 0 || clock != CLOCK_REALTIME { return idf.fails(idf.EINVAL) }
+        set_us((idf.load_i64(at) * 1000000 + (idf.load_i32(at + PART) / 1000).to_i64()).to_u64())
+        0
+    }
+}
+
+/// Blood's compiler keeps this name for itself: `port.cmake` has objcopy give it.
+@export("blood_clock_gettime")
+pub fn clock_gettime(clock: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Clock, idf.Errno } {
+        if out == 0 { return idf.fails(idf.EINVAL) }
+        if clock == CLOCK_REALTIME { store_time(out, now_us(), 1000) }
+        else if clock == CLOCK_MONOTONIC { store_time(out, Clock.monotonic(), 1000) }
+        else { return idf.fails(idf.EINVAL) }
+        0
+    }
+}
+
+@export("clock_getres")
+@overflow(wrap)
+pub fn clock_getres(_clock: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Clock, idf.Errno } {
+        if out == 0 { return idf.fails(idf.EINVAL) }
+        idf.store_i64(out, 0)
+        idf.store(out + PART, Clock.resolution())
+        0
+    }
+}
+
+@export("esp_newlib_time_init")
+pub fn start_up() { provide { Clock } { Clock.start_up() } }
+
+pub fn root() {}
