@@ -3,86 +3,86 @@
 
 Every count is of cases that reported a verdict on the board. A column counts only cases that pass in the baseline, in the apps that column ran: "**9** of 10" means one that gcc's build passes did not pass there.
 
-- Baseline: IDF's test apps built with its own gcc 14.2, 199 app builds.
+- Baseline: IDF's test apps built with its own gcc 14.2, 209 app builds.
 - With clang: the same C built by Espressif's clang 22.1.4, 175 app builds. No Blood is involved.
-- With Blood: the baseline build with every port below linked in place of its C file, 199 app builds.
+- With Blood: the baseline build with every port below linked in place of its C file, 207 app builds.
 
 ## By component
 
 | Component | Baseline passes | With clang | With Blood | C files in Blood | What Blood can't say yet (files) |
 |---|---|---|---|---|---|
-| app_trace | no board test | – | – | 0 of 4 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1) |
+| app_trace | no board test | – | – | 0 of 4 | – |
 | app_update | 14 | 14 | 14 | 0 of 2 | – |
 | bootloader | no board test | – | – | 0 of 1 | – |
-| bootloader_support | 5 | 5 | 5 | 0 of 25 | weak function (3), weak data (1) |
-| bt | 3 | 3 | 3 | 0 of 43 | other named section (1), alloca or VLA (1) |
-| console | 16 | 16 | 16 | 0 of 19 | variadic function defined (2), setjmp or longjmp (1) |
-| cxx | 41 of 42 | **28** of 29 | 41 | – | – |
-| driver | 78 of 80 | 69 | 78 | 0 of 15 | constructor function (10) |
-| efuse | no board test | – | – | 0 of 8 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1) |
+| bootloader_support | 5 | 5 | 5 | 0 of 25 | weak data (1) |
+| bt | 4 | 3 | 4 | 0 of 43 | alloca or VLA (1) |
+| console | 16 | 16 | 16 | 0 of 19 | setjmp or longjmp (1) |
+| cxx | 41 of 42 | **28** of 29 | **40** of 41 | – | – |
+| driver | 78 of 80 | 69 | 78 | 0 of 15 | – |
+| efuse | no board test | – | – | 0 of 8 | – |
 | esp-tls | 3 | 3 | 3 | 0 of 5 | – |
 | esp_adc | 34 of 37 | 34 | 34 | 0 of 9 | – |
-| esp_app_format | 1 | 1 | 1 | 0 of 1 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), weak data (1) |
+| esp_app_format | 1 | 1 | 1 | 0 of 1 | weak data (1) |
 | esp_bootloader_format | 1 | 1 | 1 | 0 of 1 | weak data (1) |
-| esp_coex | no board test | – | – | 0 of 5 | variadic function defined (1) |
+| esp_coex | no board test | – | – | 0 of 5 | – |
 | esp_common | 1 of 4 | 1 | 1 | 0 of 1 | – |
-| esp_driver_cam | no board test | – | – | 0 of 2 | variadic function defined (1) |
+| esp_driver_cam | no board test | – | – | 0 of 2 | – |
 | esp_driver_dac | 15 | **7** of 15 | 15 | 0 of 5 | – |
 | esp_driver_gpio | 45 | **22** of 45 | 45 | 1 of 3: `gpio.c` | – |
 | esp_driver_gptimer | 20 | **10** of 20 | 20 | 1 of 2: `gptimer.c` | – |
-| esp_driver_i2c | 22 | 11 | 22 | 0 of 3 | alloca or VLA (1) |
+| esp_driver_i2c | 22 | 11 | 22 | 4 of 3: `i2c_common.c`, `i2c_master.c`, `i2c_slave.c`, `i2c_slave_v2.c` | alloca or VLA (1) |
 | esp_driver_i2s | 25 | 12 | 25 | 0 of 4 | – |
-| esp_driver_ledc | 46 | **23** of 46 | 46 | 0 of 1 | – |
-| esp_driver_mcpwm | 68 | **34** of 68 | 68 | 0 of 8 | variadic function defined (1) |
+| esp_driver_ledc | 46 | **23** of 46 | 46 | 1 of 1: `ledc.c` | – |
+| esp_driver_mcpwm | 68 | **34** of 68 | 68 | 8 of 8: `mcpwm_cap.c`, `mcpwm_cmpr.c`, `mcpwm_com.c`, `mcpwm_fault.c`, `mcpwm_gen.c`, `mcpwm_oper.c`, `mcpwm_sync.c`, `mcpwm_timer.c` | – |
 | esp_driver_pcnt | 16 | **8** of 16 | 16 | 0 of 1 | – |
-| esp_driver_rmt | 27 | **13** of 27 | 27 | 0 of 4 | – |
+| esp_driver_rmt | 27 | **13** of 27 | 27 | 4 of 4: `rmt_common.c`, `rmt_encoder.c`, `rmt_rx.c`, `rmt_tx.c` | – |
 | esp_driver_sdio | no board test | – | – | 0 of 1 | – |
 | esp_driver_sdm | 4 | **2** of 4 | 4 | 0 of 1 | – |
 | esp_driver_sdmmc | no board test | – | – | 0 of 2 | – |
 | esp_driver_sdspi | no board test | – | – | 0 of 3 | – |
-| esp_driver_spi | 65 | 65 | 65 | 0 of 4 | – |
-| esp_driver_uart | 29 | **10** of 12 | 29 | 0 of 2 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1) |
-| esp_eth | no board test | – | – | 0 of 12 | variadic function defined (1), alloca or VLA (1) |
-| esp_event | no board test | – | – | 0 of 3 | – |
+| esp_driver_spi | 84 | 65 | 84 | 0 of 4 | – |
+| esp_driver_uart | 29 | **10** of 12 | 29 | 1 of 2: `uart.c` | – |
+| esp_eth | no board test | – | – | 0 of 12 | alloca or VLA (1) |
+| esp_event | 59 | – | 59 | 3 of 3: `default_event_loop.c`, `esp_event.c`, `esp_event_private.c` | – |
 | esp_gdbstub | no board test | – | – | 0 of 4 | – |
 | esp_hid | 8 | 8 | 8 | 0 of 3 | – |
-| esp_http_client | 7 | 7 | 7 | 0 of 4 | variadic function defined (2) |
+| esp_http_client | 7 | 7 | 7 | 0 of 4 | – |
 | esp_http_server | 4 | 4 | 4 | 0 of 7 | – |
 | esp_https_ota | no board test | – | – | 0 of 1 | – |
 | esp_https_server | no board test | – | – | 0 of 1 | – |
-| esp_hw_support | 82 | **79** of 82 | 82 | 0 of 42 | RTC memory (RTC_*_ATTR) (3), weak function (1), weak data (1), constructor function (2) |
+| esp_hw_support | 82 | **79** of 82 | 82 | 1 of 42: `intr_alloc.c` | weak data (1) |
 | esp_lcd | 8 | 8 | 8 | 0 of 10 | – |
 | esp_local_ctrl | no board test | – | – | 0 of 4 | – |
-| esp_mm | 6 of 8 | 6 | 6 | 0 of 5 | variadic function defined (1) |
+| esp_mm | 6 of 8 | 6 | 6 | 0 of 5 | – |
 | esp_netif | no board test | – | – | 0 of 9 | – |
 | esp_partition | no board test | – | – | 0 of 2 | – |
-| esp_phy | no board test | – | – | 0 of 6 | variadic function defined (1) |
+| esp_phy | no board test | – | – | 0 of 6 | – |
 | esp_pm | 24 | – | 24 | 0 of 3 | – |
-| esp_psram | 0 of 2 | – | – | 0 of 4 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), weak function (1), constructor function (1) |
+| esp_psram | 0 of 2 | – | – | 0 of 4 | – |
 | esp_ringbuf | 35 | 35 | 35 | 1 of 1: `ringbuf.c` | – |
 | esp_rom | no board test | – | – | 0 of 7 | – |
-| esp_security | no board test | – | – | 0 of 2 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1) |
-| esp_system | 128 of 129 | **112** of 128 | 128 | 0 of 31 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), weak function (3), weak data (1), setjmp or longjmp (1), constructor function (2) |
-| esp_timer | 191 | 191 | 191 | 0 of 6 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (2) |
-| esp_vfs_console | no board test | – | – | 0 of 1 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1) |
-| esp_wifi | 7 | 7 | 7 | 1 of 9: `esp_adapter.c` | variadic function defined (1), constructor function (1) |
+| esp_security | no board test | – | – | 0 of 2 | – |
+| esp_system | 128 of 129 | **112** of 128 | 128 | 5 of 31: `crosscore_int.c`, `esp_ipc.c`, `freertos_hooks.c`, `int_wdt.c`, `task_wdt.c` | weak data (1), setjmp or longjmp (1) |
+| esp_timer | 191 | 191 | 191 | 6 of 6: `esp_timer.c`, `esp_timer_impl_common.c`, `esp_timer_impl_lac.c`, `esp_timer_init.c`, `ets_timer_legacy.c`, `system_time.c` | – |
+| esp_vfs_console | no board test | – | – | 0 of 1 | – |
+| esp_wifi | 7 | 7 | **6** of 7 | 1 of 9: `esp_adapter.c` | – |
 | espcoredump | 1 | 1 | 1 | 0 of 9 | – |
 | fatfs | 159 | **127** of 159 | 159 | 0 of 8 | – |
-| freertos | 339 of 340 | **338** of 339 | 339 | 0 of 25 | weak function (4) |
-| hal | 1 | 1 | 1 | 0 of 45 | – |
-| heap | 101 of 105 | **92** of 101 | 101 | 0 of 9 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), other named section (1), variadic function defined (1), alloca or VLA (2) |
-| log | 2 | 2 | 2 | 0 of 12 | variadic function defined (1) |
-| lwip | no board test | – | – | 0 of 12 | weak function (2) |
+| freertos | 339 of 340 | **338** of 339 | **305** of 339 | 5 of 25: `event_groups.c`, `list.c`, `queue.c`, `stream_buffer.c`, `timers.c` | – |
+| hal | 2 | 1 | 2 | 0 of 45 | – |
+| heap | 132 of 136 | **92** of 101 | 132 | 6 of 9: `heap_caps.c`, `heap_caps_base.c`, `heap_caps_init.c`, `multi_heap.c`, `multi_heap_poisoning.c`, `tlsf.c` | alloca or VLA (2) |
+| log | 2 | 2 | 2 | 1 of 12: `log_write.c` | – |
+| lwip | 5 | – | 5 | 1 of 12: `lwip_default_hooks.c` | – |
 | mbedtls | 189 of 191 | 189 | 189 | 0 of 19 | – |
-| newlib | 433 of 434 | **409** of 433 | 433 | 0 of 19 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), variadic function defined (1), weak data (1) |
-| nvs_flash | 11 | 11 | 11 | 0 of 3 | constructor function (1) |
+| newlib | 433 of 434 | **409** of 433 | 433 | 5 of 19: `heap.c`, `locks.c`, `stdatomic.c`, `syscalls.c`, `time.c` | weak data (1) |
+| nvs_flash | 11 | 11 | 11 | 0 of 3 | – |
 | nvs_sec_provider | no board test | – | – | 0 of 1 | – |
 | perfmon | 3 | 3 | 3 | 0 of 3 | – |
 | protocomm | 8 | **0** of 8 | 8 | 0 of 13 | – |
-| pthread | 150 | 150 | 150 | 0 of 5 | – |
-| rt | 20 | 20 | 20 | 0 of 2 | variadic function defined (1) |
+| pthread | 150 | 150 | 150 | 5 of 5: `pthread.c`, `pthread_cond_var.c`, `pthread_local_storage.c`, `pthread_rwlock.c`, `pthread_semaphore.c` | – |
+| rt | 20 | 20 | 20 | 0 of 2 | – |
 | sdmmc | no board test | – | – | 0 of 7 | – |
-| soc | no board test | – | – | 0 of 26 | – |
+| soc | no board test | – | – | 1 of 26: `gpio_periph.c` | – |
 | spi_flash | 65 of 66 | **38** of 43 | 65 | 0 of 19 | alloca or VLA (1) |
 | spiffs | 44 | 44 | 44 | 0 of 1 | – |
 | tcp_transport | 10 of 11 | 10 | 10 | 0 of 5 | – |
@@ -91,7 +91,7 @@ Every count is of cases that reported a verdict on the board. A column counts on
 | tools/test_apps/storage/fatfsgen | 0 of 8 | – | – | – | – |
 | tools/test_apps/storage/partition_table_readonly | 6 | 6 | 6 | – | – |
 | tools/test_apps/system/esp_intr_dump | 1 | 1 | 1 | – | – |
-| tools/test_apps/system/gdbstub_runtime | 2 | **0** of 2 | **1** of 2 | – | – |
+| tools/test_apps/system/gdbstub_runtime | 2 | **0** of 2 | 2 | – | – |
 | tools/test_apps/system/longjmp_test | 1 | 1 | 1 | – | – |
 | tools/test_apps/system/panic | 116 | 1 | 116 | – | – |
 | tools/test_apps/system/ram_loadable_app | 2 | 2 | 2 | – | – |
@@ -100,21 +100,49 @@ Every count is of cases that reported a verdict on the board. A column counts on
 | tools/test_apps/system/unicore_bootloader | 2 of 4 | 2 | 2 | – | – |
 | ulp | 9 | **8** of 9 | 9 | 0 of 4 | – |
 | unity | no board test | – | – | 0 of 1 | – |
-| vfs | no board test | – | – | 0 of 4 | linker-collected record (ESP_SYSTEM_INIT_FN and kin) (1), variadic function defined (1) |
+| vfs | 46 | – | 46 | 0 of 4 | – |
 | wear_levelling | 18 | 18 | 18 | – | – |
 | wifi_provisioning | no board test | – | – | 0 of 11 | – |
-| wpa_supplicant | no board test | – | – | 0 of 17 | – |
+| wpa_supplicant | 6 of 7 | – | 6 | 0 of 17 | – |
 | xtensa | no board test | – | – | 0 of 3 | – |
-| **All** | **2785 of 2819** | **2333** of 2559 | **2784** of 2785 | 4 | |
+| **All** | **2953 of 2988** | **2333** of 2559 | **2917** of 2953 | 61 | |
 
 ## The ports, one at a time
 
 | Port | Stands for | Cases compared with gcc's | Different | Broken on purpose, cases that noticed |
 |---|---|---|---|---|
 | esp_adapter | `esp_wifi/esp_adapter.c` | 7 | 0 | 7 of 7; 0 of 7 |
+| event_groups | `freertos/event_groups.c` | – | – | 0 of 73; 72 of 73 |
 | gpio | `esp_driver_gpio/gpio.c` | 45 | 0 | 1 of 22 |
 | gptimer | `esp_driver_gptimer/gptimer.c` | 20 | 0 | 1 of 10; 7 of 10 |
+| int_wdt | `esp_system/int_wdt.c` | – | – | 22 of 68 |
+| ledc | `esp_driver_ledc/ledc.c` | – | – | 3 of 23 |
+| list | `freertos/list.c` | – | – | 0 of 73; 70 of 73 |
+| mcpwm_cap | `esp_driver_mcpwm/mcpwm_cap.c` | – | – | 7 of 34 |
+| mcpwm_cmpr | `esp_driver_mcpwm/mcpwm_cmpr.c` | – | – | 0 of 34; 16 of 34 |
+| mcpwm_com | `esp_driver_mcpwm/mcpwm_com.c` | – | – | 2 of 34 |
+| mcpwm_fault | `esp_driver_mcpwm/mcpwm_fault.c` | – | – | 22 of 34 |
+| mcpwm_gen | `esp_driver_mcpwm/mcpwm_gen.c` | – | – | 0 of 34; 1 of 34 |
+| mcpwm_oper | `esp_driver_mcpwm/mcpwm_oper.c` | – | – | 11 of 34 |
+| mcpwm_sync | `esp_driver_mcpwm/mcpwm_sync.c` | – | – | 0 of 34; 15 of 34 |
+| mcpwm_timer | `esp_driver_mcpwm/mcpwm_timer.c` | – | – | 2 of 34 |
+| pthread | `pthread/pthread.c` | – | – | 63 of 69 |
+| pthread_cond_var | `pthread/pthread_cond_var.c` | – | – | 1 of 69 |
+| pthread_local_storage | `pthread/pthread_local_storage.c` | – | – | 1 of 6 |
+| pthread_rwlock | `pthread/pthread_rwlock.c` | – | – | 2 of 69 |
+| pthread_semaphore | `pthread/pthread_semaphore.c` | – | – | 1 of 69 |
+| queue | `freertos/queue.c` | – | – | 73 of 73 |
 | ringbuf | `esp_ringbuf/ringbuf.c` | 35 | 0 | 9 of 18 |
+| rmt_encoder | `esp_driver_rmt/rmt_encoder.c` | – | – | 0 of 13 |
+| rmt_rx | `esp_driver_rmt/rmt_rx.c` | – | – | 3 of 13 |
+| rmt_tx | `esp_driver_rmt/rmt_tx.c` | – | – | 8 of 13 |
+| stream_buffer | `freertos/stream_buffer.c` | – | – | 0 of 73; 1 of 73 |
+| syscalls | `newlib/syscalls.c` | – | – | 0 of 11 |
+| task_wdt | `esp_system/task_wdt.c` | – | – | 5 of 46 |
+| timers | `freertos/timers.c` | – | – | 1 of 73 |
+| uart | `esp_driver_uart/uart.c` | – | – | 5 of 9 |
+
+With no run of their own here, only the one with every port linked: `crosscore_int`, `default_event_loop`, `esp_event`, `esp_event_private`, `esp_ipc`, `esp_timer`, `esp_timer_impl_common`, `esp_timer_impl_lac`, `esp_timer_init`, `ets_timer_legacy`, `freertos_hooks`, `gpio_periph`, `heap`, `heap_caps`, `heap_caps_base`, `heap_caps_init`, `i2c_common`, `i2c_master`, `i2c_slave`, `i2c_slave_v2`, `intr_alloc`, `locks`, `log_write`, `lwip_default_hooks`, `multi_heap`, `multi_heap_poisoning`, `rmt_common`, `stdatomic`, `system_time`, `time`, `tlsf`.
 
 ## QEMU only
 
@@ -137,10 +165,45 @@ IDF marks these cases for QEMU, eFuse tests among them. None is counted above.
 
 ## Verdicts that differ from the baseline
 
-With every port linked: 2
+With every port linked: 37
 
 - `components.cxx.test_apps.general__exceptions_rtti/esp32.exceptions_rtti.call destructors for thread_local classes CXX`: fail with gcc, pass here
-- `tools.test_apps.system.gdbstub_runtime__default/esp32.default.test_gdbstub_runtime_xtensa_stepping_bug`: pass with gcc, fail here
+- `components.cxx.test_apps.general__noexcept/esp32.noexcept.call destructors for thread_local classes CXX`: pass with gcc, fail here
+- `components.esp_wifi.test_apps.wifi_function__default/esp32.default.Calling esp_wifi_deinit() without stop`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__default/esp32.default.mutex released not by owner causes an assert`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.FPU: Unsolicited context switch between tasks using FPU`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.FPU: Usage in task`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.FPU: Usage in unpinned task`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Get/Set Priorities`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Event group creation with memory caps`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: IDF tick hooks during scheduler suspension`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Queue creation with memory caps`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Semaphore creation with memory caps`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Stream &amp;amp; message buffer creation with memory caps`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Task creation with memory caps and deletion from another core`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Task creation with memory caps and deletion from another task`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.IDF additions: Task creation with memory caps and self deletion`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Oneshot FreeRTOS timers`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Recurring FreeRTOS timers`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Static timer creation`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Suspend the current running task`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.TLS test`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Task snapshot: Get all`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Task snapshot: Iterate`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Task yield must happed when a task raises the priority of another priority task`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Task yield must happen when a task creates a higher priority task`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Task yield on other core must not happen when scheduler is suspended`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Tasks: Test vTaskDelay`: pass with gcc, fail here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Test TLSP deletion callbacks`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Test for per-task non-reentrant tasks`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.Test semaphore timeout during tickless idle`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.context save doesn't corrupt return address register`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.portMUX cross-core locking`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.portMUX high contention`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.portMUX recursive locks (no contention)`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.portMUX spinlocks (no contention)`: pass with gcc, no verdict here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.scheduling time test`: pass with gcc, skip here
+- `components.freertos.test_apps.freertos__tickless_idle/esp32.tickless_idle.xPortInIsrContext test`: pass with gcc, no verdict here
 
 With clang: 227
 
@@ -379,10 +442,11 @@ The apps where the two builds disagreed, run again several times each, half of `
 | Case | Passes with gcc | Passes with Blood |
 |---|---|---|
 | `components.cxx.test_apps.general__exceptions_rtti/esp32.exceptions_rtti.call destructors for thread_local classes CXX` | 5 of 5 | 4 of 5 |
+| `components.cxx.test_apps.general__noexcept/esp32.noexcept.call destructors for thread_local classes CXX` | 8 of 10 | 9 of 11 |
 | `tools.test_apps.system.gdbstub_runtime__default/esp32.default.test_gdbstub_runtime_xtensa_stepping_bug` | 2 of 10 | 2 of 10 |
 | `tools.test_apps.system.gdbstub_runtime__default/esp32.default.test_gdbstub_runtime` | 10 of 10 | 9 of 10 |
 
-## Cases the baseline itself fails: 31
+## Cases the baseline itself fails: 32
 
 These are not in any denominator.
 
@@ -407,6 +471,7 @@ These are not in any denominator.
 - `components.newlib.test_apps.newlib__psram_esp32/esp32.psram_esp32.test_newlib`
 - `components.spi_flash.test_apps.mspi_test__psram/esp32.psram.test_mspi_bus_psram`
 - `components.tcp_transport.test_apps__psram_esp32/esp32.psram_esp32.test_tcp_transport_client`
+- `components.wpa_supplicant.test_apps__default/esp32.default.Test scan and ROC simultaneously`
 - `tools.test_apps.storage.fatfsgen__test_read_only_partition_gen/esp32.test_read_only_partition_gen.test_examples_fatfsgen`
 - `tools.test_apps.storage.fatfsgen__test_read_only_partition_gen_default_dt/esp32.test_read_only_partition_gen_default_dt.test_examples_fatfsgen`
 - `tools.test_apps.storage.fatfsgen__test_read_only_partition_gen_ln/esp32.test_read_only_partition_gen_ln.test_examples_fatfsgen`

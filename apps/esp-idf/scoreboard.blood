@@ -82,7 +82,13 @@ priv fn read_ports(dir: str) -> Vec<Port> needs { std.sys.Fs } fails { std.sys.I
         let file = std.path.join(std.path.join(dir, e.name), "port.cmake")
         if !std.sys.Fs.exists(file)? { continue }
         let text = std.sys.Fs.read_text(file)?
-        out.push(Port { name: e.name.clone(), component: word_after(text, "COMPONENT"), source: word_after(text, "SOURCES") })
+        // A FreeRTOS kernel file's port.cmake says blood_replace_kernel(<name> ..), which fills in the rest.
+        let kernel = word_after(text, "COMPONENT") == ""
+        out.push(Port {
+            name: e.name.clone(),
+            component: if kernel { "freertos" } else { word_after(text, "COMPONENT") },
+            source: if kernel { "${e.name}.c" } else { word_after(text, "SOURCES") },
+        })
     }
     out.sort_by({ (a: Port, b: Port) -> Ordering => a.name.cmp(b.name) })
     out
@@ -161,17 +167,21 @@ priv fn substitutions(results: str, base: Run, ports: Vec<Port>) -> str needs { 
     let dirs: Vec<str> = []
     for e in std.sys.Fs.list(results)? { dirs.push(e.name.clone()) }
     dirs.sort()
+    let together: Vec<str> = []
     for p in ports {
         let (compared, differ) = differences(base, read_run(std.path.join(results, "blood-${p.name}"))?)
         let broken: Vec<str> = []
         for d in dirs {
             if d == "break-${p.name}" || d.starts_with("break-${p.name}-") {
                 let (n, noticed) = differences(base, read_run(std.path.join(results, d))?)
-                broken.push("${noticed.len()} of $n")
+                // An app the baseline didn't run compares nothing.
+                if n > 0 { broken.push("${noticed.len()} of $n") }
             }
         }
-        out.push("| ${p.name} | `${p.component}/${p.source}` | $compared | ${differ.len()} | ${std.text.join(broken, "; ")} |\n")
+        if compared == 0 && broken.len() == 0 { together.push("`${p.name}`"); continue }
+        out.push("| ${p.name} | `${p.component}/${p.source}` | ${if compared == 0 { "–" } else { "$compared" }} | ${if compared == 0 { "–" } else { "${differ.len()}" }} | ${std.text.join(broken, "; ")} |\n")
     }
+    if together.len() > 0 { out.push("\nWith no run of their own here, only the one with every port linked: ${std.text.join(together, ", ")}.\n") }
     out
 }
 
