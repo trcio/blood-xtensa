@@ -19,12 +19,13 @@ foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
 endforeach()
 
 # blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
-#               [SHARED <module>...] [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
+#               [SHARED <module or file>...] [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
 #               [RENAME <exported name>=<C name>...])
 #
 # Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
-# uses. Each SHARED module is a file of idf/ that goes in beside idf.blood. Each CONFIG option reaches
+# uses. Each SHARED one goes in beside idf.blood: a module of idf/ by its name, or another port's .blood
+# file by its path, as C files share a private header. Each CONFIG option reaches
 # the package as a constant of namespace sdkconfig: 0 or 1 for a
 # switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
@@ -58,8 +59,13 @@ function(blood_replace)
     file(REMOVE_RECURSE ${stage}/package)
     file(MAKE_DIRECTORY ${stage}/package)
     file(GLOB files ${arg_PACKAGE}/*.blood ${BLOOD_ESP_IDF_DIR}/idf/idf.blood)
-    foreach(module ${arg_SHARED})
-        list(APPEND files ${BLOOD_ESP_IDF_DIR}/idf/${module}.blood)
+    foreach(shared ${arg_SHARED})
+        if(NOT shared MATCHES "\\.blood$")
+            set(shared ${BLOOD_ESP_IDF_DIR}/idf/${shared}.blood)
+        endif()
+        # Spelled as the port that owns it spells it: ninja refuses one file under two names.
+        cmake_path(NORMAL_PATH shared)
+        list(APPEND files ${shared})
     endforeach()
     file(COPY ${files} DESTINATION ${stage}/package)
     # The copy is made here, so an edited source, or a new one, configures again.

@@ -1,0 +1,486 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_private.h, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h and gpio_ll.h.
+
+/// What the motor-control PWM driver's eight files share, as `mcpwm_private.h` is what its C files do: the
+/// structs they hand each other, the peripheral's registers, and the steps they all take. Each port is
+/// built with its own copy (`SHARED` in its `port.cmake`), and any of them can be swapped alone, since the
+/// structs are C's. `layout.c` beside this file holds gcc to them, and to the registers.
+///
+/// A register's field is changed with one read and one write. Where C clears a field and then sets it, in two
+/// writes, there is one here.
+namespace mcpwm;
+
+/// `mcpwm_group_t`, one peripheral, by byte offset.
+pub const GROUP_ID: u32 = 0
+pub const GROUP_PRIORITY: u32 = 4
+/// The registers' address: `mcpwm_hal_context_t`, whose address IDF's own HAL functions take.
+pub const GROUP_HAL: u32 = 8
+pub const GROUP_MUX: u32 = 12
+pub const GROUP_PRESCALE: u32 = 20
+pub const GROUP_RESOLUTION: u32 = 24
+pub const GROUP_PM_LOCK: u32 = 28
+pub const GROUP_CLOCK: u32 = 32
+pub const GROUP_CAP_TIMER: u32 = 36
+pub const GROUP_TIMERS: u32 = 40
+pub const GROUP_OPERATORS: u32 = 52
+pub const GROUP_FAULTS: u32 = 64
+pub const GROUP_SYNCS: u32 = 76
+pub const GROUP_PM_NAME: u32 = 88
+pub const GROUP_BYTES: u32 = 88 + 16 * sdkconfig.PM_ENABLE
+
+/// How many of each a group has.
+pub const GROUPS: u32 = 2
+pub const TIMERS: u32 = 3
+pub const OPERATORS: u32 = 3
+pub const FAULTS: u32 = 3
+pub const SYNCS: u32 = 3
+
+/// `mcpwm_timer_t`.
+pub const TIMER_ID: u32 = 0
+pub const TIMER_GROUP: u32 = 4
+pub const TIMER_STATE: u32 = 8
+pub const TIMER_MUX: u32 = 12
+pub const TIMER_INTR: u32 = 20
+pub const TIMER_RESOLUTION: u32 = 24
+pub const TIMER_PEAK: u32 = 28
+pub const TIMER_SYNC: u32 = 32
+pub const TIMER_MODE: u32 = 36
+pub const TIMER_ON_FULL: u32 = 40
+pub const TIMER_ON_EMPTY: u32 = 44
+pub const TIMER_ON_STOP: u32 = 48
+pub const TIMER_USER: u32 = 52
+pub const TIMER_BYTES: u32 = 56
+
+/// `mcpwm_oper_t`.
+pub const OPER_ID: u32 = 0
+pub const OPER_GROUP: u32 = 4
+pub const OPER_TIMER: u32 = 8
+pub const OPER_MUX: u32 = 12
+pub const OPER_INTR: u32 = 20
+pub const OPER_GENERATORS: u32 = 24
+pub const OPER_COMPARATORS: u32 = 32
+pub const OPER_TRIGGERS: u32 = 40
+pub const OPER_SOFT_FAULT: u32 = 48
+pub const OPER_SOFT_BRAKE: u32 = 52
+pub const OPER_GPIO_BRAKES: u32 = 56
+pub const OPER_DEADTIME_RESOLUTION: u32 = 68
+pub const OPER_POSEDGE_OWNER: u32 = 72
+pub const OPER_NEGEDGE_OWNER: u32 = 76
+pub const OPER_ON_BRAKE_CBC: u32 = 80
+pub const OPER_ON_BRAKE_OST: u32 = 84
+pub const OPER_USER: u32 = 88
+pub const OPER_BYTES: u32 = 92
+/// Generators, comparators and triggers: two of each.
+pub const PER_OPERATOR: u32 = 2
+
+/// `mcpwm_oper_cmpr_t`. The second kind of comparator, `mcpwm_evt_cmpr_t`, is of later chips.
+pub const CMPR_ID: u32 = 0
+pub const CMPR_OPER: u32 = 4
+pub const CMPR_MUX: u32 = 8
+pub const CMPR_TICKS: u32 = 16
+pub const CMPR_TYPE: u32 = 20
+pub const CMPR_INTR: u32 = 24
+pub const CMPR_ON_REACH: u32 = 28
+pub const CMPR_USER: u32 = 32
+pub const CMPR_BYTES: u32 = 36
+
+/// `mcpwm_gen_t`.
+pub const GEN_ID: u32 = 0
+pub const GEN_OPER: u32 = 4
+pub const GEN_PAD: u32 = 8
+pub const GEN_MUX: u32 = 12
+pub const GEN_BYTES: u32 = 20
+
+/// `mcpwm_fault_t`, which `mcpwm_gpio_fault_t` and `mcpwm_soft_fault_t` start with, and `mcpwm_sync_t`, laid out
+/// the same.
+pub const BASE_GROUP: u32 = 0
+pub const BASE_TYPE: u32 = 4
+pub const BASE_DELETE: u32 = 8
+pub const FAULT_GPIO: u32 = 0
+pub const FAULT_SOFT: u32 = 1
+pub const SYNC_TIMER: u32 = 0
+pub const SYNC_GPIO: u32 = 1
+pub const SYNC_SOFT: u32 = 2
+
+/// `mcpwm_gpio_fault_t`.
+pub const FAULT_ID: u32 = 12
+pub const FAULT_PAD: u32 = 16
+pub const FAULT_INTR: u32 = 20
+pub const FAULT_ON_ENTER: u32 = 24
+pub const FAULT_ON_EXIT: u32 = 28
+pub const FAULT_USER: u32 = 32
+pub const FAULT_BYTES: u32 = 36
+/// `mcpwm_soft_fault_t`.
+pub const SOFT_FAULT_OPER: u32 = 12
+pub const SOFT_FAULT_BYTES: u32 = 16
+
+/// `mcpwm_gpio_sync_src_t`.
+pub const SYNC_ID: u32 = 12
+pub const SYNC_PAD: u32 = 16
+pub const SYNC_BYTES: u32 = 20
+/// `mcpwm_timer_sync_src_t`.
+pub const TIMER_SYNC_TIMER: u32 = 12
+pub const TIMER_SYNC_BYTES: u32 = 16
+/// `mcpwm_soft_sync_src_t`: who raises it, and that timer or capture timer.
+pub const SOFT_SYNC_FROM: u32 = 12
+pub const SOFT_SYNC_OWNER: u32 = 16
+pub const SOFT_SYNC_BYTES: u32 = 20
+pub const FROM_TIMER: u32 = 1
+pub const FROM_CAPTURE: u32 = 2
+
+/// `mcpwm_timer_fsm_t`, `mcpwm_cap_timer_fsm_t` and `mcpwm_cap_channel_fsm_t`.
+pub const INIT: u32 = 0
+pub const ENABLED: u32 = 1
+
+/// `mcpwm_timer_direction_t`, `mcpwm_timer_count_mode_t`, `mcpwm_operator_brake_mode_t`.
+pub const UP: u32 = 0
+pub const DOWN: u32 = 1
+pub const MODE_PAUSE: u32 = 0
+pub const MODE_UP: u32 = 1
+pub const MODE_DOWN: u32 = 2
+pub const MODE_UP_DOWN: u32 = 3
+pub const BRAKE_CBC: u32 = 0
+pub const BRAKE_OST: u32 = 1
+
+/// `mcpwm_dev_t`, a group's registers, by byte offset.
+pub const CLOCK_CONFIG: u32 = 0x00
+pub const TIMER_REGS: u32 = 0x04
+pub const TIMER_REGS_BYTES: u32 = 0x10
+pub const TIMER_SYNC_SELECT: u32 = 0x34
+pub const OPERATOR_TIMERS: u32 = 0x38
+pub const OPERATOR_REGS: u32 = 0x3C
+pub const OPERATOR_REGS_BYTES: u32 = 0x38
+pub const FAULT_DETECT: u32 = 0xE4
+pub const CAPTURE_TIMER: u32 = 0xE8
+pub const CAPTURE_PHASE: u32 = 0xEC
+pub const CAPTURE_CHANNELS: u32 = 0xF0
+pub const CAPTURE_VALUES: u32 = 0xFC
+pub const CAPTURE_EDGES: u32 = 0x108
+pub const INTR_ENABLE: u32 = 0x110
+pub const INTR_STATUS: u32 = 0x118
+pub const INTR_CLEAR: u32 = 0x11C
+
+/// One timer's registers.
+pub const TIMER_CONFIG0: u32 = 0x00
+pub const TIMER_CONFIG1: u32 = 0x04
+pub const TIMER_SYNC_CONFIG: u32 = 0x08
+pub const TIMER_STATUS: u32 = 0x0C
+pub const COUNT_MAX: u32 = 65536
+pub const STATUS_COUNT: u32 = 0xFFFF
+pub const STATUS_DOWN_SHIFT: u32 = 16
+pub const SYNC_IN: u32 = 1 << 0
+pub const SYNC_SOFT_TOGGLE: u32 = 1 << 1
+pub const SYNC_OUT_SHIFT: u32 = 2
+
+/// One operator's registers.
+pub const COMPARE_UPDATE: u32 = 0x00
+pub const COMPARE_VALUE: u32 = 0x04
+pub const ACTION_CONFIG: u32 = 0x0C
+pub const FORCE: u32 = 0x10
+pub const GENERATOR: u32 = 0x14
+pub const DEADTIME: u32 = 0x1C
+pub const DEADTIME_FALLING: u32 = 0x20
+pub const DEADTIME_RISING: u32 = 0x24
+pub const CARRIER: u32 = 0x28
+pub const BRAKE_CONFIG0: u32 = 0x2C
+pub const BRAKE_CONFIG1: u32 = 0x30
+pub const BRAKE_STATUS: u32 = 0x34
+
+/// The first bit of each interrupt event; the timer's, operator's or channel's number is added to it, and for
+/// a compare 3 more for the second comparator.
+pub const EVENT_STOP: u32 = 0
+pub const EVENT_EMPTY: u32 = 3
+pub const EVENT_FULL: u32 = 6
+pub const EVENT_FAULT_ENTER: u32 = 9
+pub const EVENT_FAULT_EXIT: u32 = 12
+pub const EVENT_COMPARE: u32 = 15
+pub const EVENT_BRAKE_CBC: u32 = 21
+pub const EVENT_BRAKE_OST: u32 = 24
+pub const EVENT_CAPTURE: u32 = 27
+
+/// `mcpwm_periph_signals.groups[g]`: the interrupt's source and the GPIO matrix's signals.
+pub const SIGNALS_BYTES: u32 = 68
+pub const SIGNAL_INTR: u32 = 4
+pub const SIGNAL_PWM: u32 = 8
+pub const SIGNAL_FAULT: u32 = 32
+pub const SIGNAL_CAPTURE: u32 = 44
+pub const SIGNAL_SYNC: u32 = 56
+
+/// The pad number the matrix takes for a constant 0, and `PIN_FUNC_GPIO`.
+pub const PAD_ZERO: u32 = 0x30
+pub const PIN_FUNC_GPIO: u32 = 2
+priv const PAD_OUTPUT_ON: u32 = 0x3FF4_4024
+priv const PAD_OUTPUT1_ON: u32 = 0x3FF4_4030
+
+priv const INTR_FLAG_SHARED: u32 = 1 << 8
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+/// `ESP_INTR_FLAG_INTRDISABLED`, for [[install]]: the object's own enable turns the interrupt on.
+pub const INTR_DISABLED: u32 = 1 << 11
+/// `ESP_INTR_FLAG_LOWMED`: the priorities a C handler can have.
+pub const PRIORITIES: u32 = 14
+/// `MCPWM_MEM_ALLOC_CAPS`.
+priv const MEMORY: u32 = if sdkconfig.MCPWM_ISR_IRAM_SAFE != 0 || sdkconfig.MCPWM_CTRL_FUNC_IN_IRAM != 0 { 1 << 11 | 1 << 2 } else { idf.CAP_DEFAULT }
+
+/// `mcpwm_com.c`'s functions.
+pub extern service Group {
+    fn acquire(id: u32) -> u32 = "mcpwm_acquire_group_handle";
+    fn release(group: u32) = "mcpwm_release_group_handle";
+    fn check_priority(group: u32, priority: u32) -> i32 = "mcpwm_check_intr_priority";
+    fn priority_flag(group: u32) -> u32 = "mcpwm_get_intr_priority_flag";
+    fn select_clock(group: u32, clock: u32) -> i32 = "mcpwm_select_periph_clock";
+    fn set_prescale(group: u32, hz: u32, most: u32, mut prescale: u32) -> i32 = "mcpwm_set_prescale";
+}
+
+pub extern service Signals { @c_symbol("mcpwm_periph_signals") fn table() -> std.ffi.Ptr<u32>; }
+
+pub extern service Intr {
+    fn alloc(source: u32, flags: u32, status_at: u32, status_bits: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn free(handle: u32) -> i32 = "esp_intr_free";
+    fn enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn switch_after_isr() = "_frxt_setup_switch";
+}
+
+pub extern service Power {
+    fn acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+}
+
+pub extern service Pads {
+    fn func_sel(pad: u32, func: u32) -> i32 = "gpio_func_sel";
+    fn input_enable(pad: u32) -> i32 = "gpio_input_enable";
+    fn output_disable(pad: u32) -> i32 = "gpio_output_disable";
+    fn pullup_en(pad: u32) -> i32 = "gpio_pullup_en";
+    fn pullup_dis(pad: u32) -> i32 = "gpio_pullup_dis";
+    fn pulldown_en(pad: u32) -> i32 = "gpio_pulldown_en";
+    fn pulldown_dis(pad: u32) -> i32 = "gpio_pulldown_dis";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+    fn reserve(pads: u64) -> u64 = "esp_gpio_reserve";
+    fn revoke(pads: u64) -> u64 = "esp_gpio_revoke";
+}
+
+/// `esp_log_write` and `esp_rom_printf`, for lines that hold numbers. Each starts with a colour's escape and ends
+/// with its reset, both empty without `CONFIG_LOG_COLORS`. `debug` passes six numbers whatever its format reads,
+/// which C allows, and leaves out the reset: a debug line has no colour.
+pub extern service Say {
+    fn refused(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...color: std.ffi.CStr, time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, n: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn refused_two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...color: std.ffi.CStr, time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, a: u32, b: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn warned(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...color: std.ffi.CStr, time: u32, tag2: std.ffi.CStr, n: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn debug(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) = "esp_log_write";
+    fn set_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn early(format: std.ffi.CStr, ...color: std.ffi.CStr, time: u32, tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr, end: std.ffi.CStr) -> i32 = "esp_rom_printf";
+    @c_symbol("esp_log_default_level") fn default_level() -> std.ffi.Ptr<u32>;
+}
+
+/// `mcpwm_timer_event_data_t`, `mcpwm_compare_event_data_t` and `mcpwm_capture_event_data_t`: a count, then a
+/// direction or an edge. A brake's and a fault's have no fields.
+@repr(C) @derive(Copy)
+pub struct Event { value: u32, detail: u32 }
+
+pub extern service Callback { @indirect fn on_event(callback: u64, object: u32, mut event: Event, user: u32) -> bool; }
+
+pub const TAG: std.ffi.CStr = c"mcpwm"
+priv const RED: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31m" } else { c"" }
+priv const YELLOW: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33m" } else { c"" }
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+pub const DEBUGS: bool = sdkconfig.MCPWM_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+priv const REFUSALS: bool = sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+
+/// `ESP_RETURN_ON_FALSE(false, code, "mcpwm", text)`, as an expression. [[refuse_number]] and [[refuse_two]] have
+/// a message with numbers in it: `format` is the whole line.
+@cold
+pub fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+@cold
+pub fn refuse_number(code: i32, func: std.ffi.CStr, line: i32, format: std.ffi.CStr, n: u32) -> i32 needs { Say, idf.Log } {
+    if REFUSALS { Say.refused(idf.ERROR, TAG, format, RED, idf.Log.timestamp(), TAG, func, line, n, END) }
+    code
+}
+@cold
+pub fn refuse_two(code: i32, func: std.ffi.CStr, line: i32, format: std.ffi.CStr, a: u32, b: u32) -> i32 needs { Say, idf.Log } {
+    if REFUSALS { Say.refused_two(idf.ERROR, TAG, format, RED, idf.Log.timestamp(), TAG, func, line, a, b, END) }
+    code
+}
+/// `ESP_RETURN_ON_FALSE_ISR`, which prints through the ROM.
+@cold
+pub fn refuse_early(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, Say, idf.Log } {
+    if REFUSALS && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.load(Say.default_level().raw().to_u32()) } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= idf.ERROR {
+        let _ = Say.early(c"%sE (%lu) %s: %s(%d): %s%s\n", RED, idf.Log.timestamp(), TAG, func, line, text, END)
+    }
+    code
+}
+/// `ESP_LOGW`. [[warn_number]]'s `format` is the whole line.
+@cold
+pub fn warn(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { idf.Log.text(idf.WARN, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), TAG, text) }
+}
+@cold
+pub fn warn_number(format: std.ffi.CStr, n: u32) needs { Say, idf.Log } { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { Say.warned(idf.WARN, TAG, format, YELLOW, idf.Log.timestamp(), TAG, n, END) } }
+/// `ESP_LOGD`, which `CONFIG_MCPWM_ENABLE_DEBUG_LOG` turns on in these files alone.
+@inline(always)
+pub fn debug(format: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) needs { Say, idf.Log } { if DEBUGS { Say.debug(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, a, b, c, d, e, f) } }
+/// What the functions that make a group's first object start with under `CONFIG_MCPWM_ENABLE_DEBUG_LOG`.
+@inline(always)
+pub fn show_debug() needs { Say } { if sdkconfig.MCPWM_ENABLE_DEBUG_LOG != 0 { Say.set_level(TAG, idf.DEBUG) } }
+
+/// `HAL_ASSERT(false)`, on a line of `mcpwm_ll.h`: nothing with assertions off.
+@cold
+pub fn hal_unreachable(line: i32, func: std.ffi.CStr) needs { idf.Libc } {
+    if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL == 1 { idf.Libc.abort() }
+    if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL == 2 { idf.Libc.assert_failed(c"mcpwm_ll.h", line, func, c"false") }
+}
+
+@inline(always) @overflow(wrap)
+pub fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+pub fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// A zeroed object, or 0.
+@inline
+pub fn make(bytes: u32) -> u32 needs { idf.Libc } { idf.Libc.calloc(1, bytes, MEMORY) }
+/// `portMUX_INITIALIZER_UNLOCKED`, in an object just made.
+@inline @overflow(wrap)
+pub fn make_mux(at: u32) needs { std.Unsafe } {
+    set(at, 0, idf.MUX_FREE)
+    set(at, 4, 0)
+}
+
+/// Where a group's registers are.
+@inline(always)
+pub fn registers(group: u32) -> u32 needs { std.Unsafe } { get(group, GROUP_HAL) }
+/// The register of a timer, or of an operator, `at` in its own.
+@inline(always) @overflow(wrap)
+pub fn timer_reg(timer: u32, at: u32) -> u32 needs { std.Unsafe } { registers(get(timer, TIMER_GROUP)) + TIMER_REGS + TIMER_REGS_BYTES * get(timer, TIMER_ID) + at }
+@inline(always) @overflow(wrap)
+pub fn oper_reg(oper: u32, at: u32) -> u32 needs { std.Unsafe } { registers(get(oper, OPER_GROUP)) + OPERATOR_REGS + OPERATOR_REGS_BYTES * get(oper, OPER_ID) + at }
+/// Sets or clears bits of a register.
+@inline
+pub fn reg_switch(at: u32, bits: u32, on: bool) needs { std.Unsafe } { if on { idf.reg_set(at, bits) } else { idf.reg_clear(at, bits) } }
+/// `value << shift` in the field `mask << shift`.
+@inline(always) @overflow(wrap)
+pub fn reg_put(at: u32, mask: u32, shift: u32, value: u32) needs { std.Unsafe } { idf.reg_field(at, mask << (shift & 31), value << (shift & 31)) }
+
+/// The number of a signal in the GPIO matrix, or of a group's interrupt source.
+@inline @overflow(wrap)
+pub fn signal(group: u32, field: u32, index: u32) -> u32 needs { std.Unsafe, Signals } {
+    idf.load(Signals.table().raw().to_u32() + SIGNALS_BYTES * get(group, GROUP_ID) + field + 4 * index)
+}
+
+/// Puts `object` in the first free place of a table of `count`, inside the critical section of `mux`: the
+/// place, or `count` when none is free.
+@inline(never) @overflow(wrap)
+pub fn claim(mux: u32, table: u32, count: u32, object: u32) -> u32 needs { std.Unsafe, idf.Rtos } {
+    let place = count
+    idf.enter(mux)
+    for i in 0..count {
+        if idf.load(table + 4 * i) == 0 {
+            idf.store(table + 4 * i, object)
+            place = i
+            break
+        }
+    }
+    idf.exit(mux)
+    place
+}
+@inline @overflow(wrap)
+pub fn unclaim(mux: u32, table: u32, place: u32) needs { std.Unsafe, idf.Rtos } {
+    idf.enter(mux)
+    idf.store(table + 4 * place, 0)
+    idf.exit(mux)
+}
+
+/// Gives an object of a group a place in one of its tables, and the object its group and its number. `line` is
+/// the C's first check and `taken_line` its second, whose whole message is `taken`.
+@inline @overflow(wrap)
+pub fn join_group(group_id: u32, object: u32, group_field: u32, id_field: u32, table: u32, count: u32, func: std.ffi.CStr, line: i32, taken_line: i32, taken: std.ffi.CStr) -> i32 needs { std.Unsafe, Group, Say, idf.Rtos, idf.Log } {
+    let group = Group.acquire(group_id)
+    if group == 0 { return refuse_number(idf.NO_MEM, func, line, c"%sE (%lu) %s: %s(%d): no mem for group (%d)%s\n", group_id) }
+    let place = claim(group + GROUP_MUX, group + table, count, object)
+    if place == count {
+        Group.release(group)
+        return refuse_number(idf.NOT_FOUND, func, taken_line, taken, group_id)
+    }
+    set(object, group_field, group)
+    set(object, id_field, place)
+    idf.OK
+}
+@inline @overflow(wrap)
+pub fn leave_group(group: u32, table: u32, place: u32) needs { std.Unsafe, Group, idf.Rtos } {
+    unclaim(group + GROUP_MUX, group + table, place)
+    Group.release(group)
+}
+
+/// A new object's checks of the group and the interrupt priority it asks for, on two lines of the C.
+@inline
+pub fn check_group(group_id: u32, func: std.ffi.CStr, line: i32) -> i32 needs { Say, idf.Log } {
+    if group_id >= GROUPS { return refuse_number(idf.INVALID_ARG, func, line, c"%sE (%lu) %s: %s(%d): invalid group ID:%d%s\n", group_id) }
+    idf.OK
+}
+@inline
+pub fn check_priority(priority: u32, func: std.ffi.CStr, line: i32) -> i32 needs { Say, idf.Log } {
+    if priority != 0 && 1u32 << (priority & 31) & PRIORITIES == 0 { return refuse_number(idf.INVALID_ARG, func, line, c"%sE (%lu) %s: %s(%d): invalid interrupt priority:%d%s\n", priority) }
+    idf.OK
+}
+
+/// Allocates an object's interrupt, shared with the group's others: the handler is called for `events` alone.
+@inline @overflow(wrap)
+pub fn install(group: u32, extra_flags: u32, events: u32, handler: std.ffi.CFn<u64>, object: u32, handle: u32) -> i32 needs { std.Unsafe, Group, Signals, Intr } {
+    let flags = INTR_FLAG_SHARED | extra_flags | (if sdkconfig.MCPWM_ISR_IRAM_SAFE != 0 { INTR_FLAG_IRAM } else { 0 }) | Group.priority_flag(group)
+    Intr.alloc(signal(group, SIGNAL_INTR, 0), flags, registers(group) + INTR_STATUS, events, std.ffi.CFn.raw(handler).to_u32(), object, handle)
+}
+/// One event's bit.
+@inline(always) @overflow(wrap)
+pub fn event(first: u32, index: u32) -> u32 { 1u32 << (first + index & 31) }
+/// Turns events on or off, inside the group's critical section: its objects share the register.
+@inline @overflow(wrap)
+pub fn switch_events(group: u32, events: u32, on: bool) needs { std.Unsafe } { reg_switch(registers(group) + INTR_ENABLE, events, on) }
+/// Turns an object's events off and forgets those pending, as it goes.
+@inline @overflow(wrap)
+pub fn drop_events(group: u32, events: u32) needs { std.Unsafe, idf.Rtos } {
+    idf.enter(group + GROUP_MUX)
+    switch_events(group, events, false)
+    idf.reg_write(registers(group) + INTR_CLEAR, events)
+    idf.exit(group + GROUP_MUX)
+}
+/// The object's events that are due, now cleared: what every handler starts with.
+@inline(always) @overflow(wrap)
+pub fn take_events(group: u32, events: u32) -> u32 needs { std.Unsafe } {
+    let due = idf.reg_read(registers(group) + INTR_STATUS) & events
+    idf.reg_write(registers(group) + INTR_CLEAR, due)
+    due
+}
+/// Calls back for one event, if it is due and someone listens: whether a task switch is due.
+@inline(always)
+pub fn call_back(due: u32, bit: u32, callback: u32, object: u32, mut data: Event, user: u32) -> bool needs { Callback } {
+    due & bit != 0 && callback != 0 && Callback.on_event(callback.to_u64(), object, mut data, user)
+}
+
+/// Whether a callback, or its argument, is where a handler can reach it with the flash cache off.
+@inline
+pub fn callable(callback: u32) -> bool { sdkconfig.MCPWM_ISR_IRAM_SAFE == 0 || callback == 0 || idf.in_iram(callback) }
+@inline
+pub fn reachable(user: u32) -> bool { sdkconfig.MCPWM_ISR_IRAM_SAFE == 0 || user == 0 || idf.internal(user) }
+
+/// The pull bits of `mcpwm_gpio_fault_config_t`, `mcpwm_gpio_sync_src_config_t` and `mcpwm_capture_channel_config_t`.
+priv const PULL_UP: u32 = 1 << 2
+priv const PULL_DOWN: u32 = 1 << 3
+
+/// Makes a pad the input of a signal, with the pulls its config's `flags` ask for. `loop_back`, which IDF has
+/// deprecated, turns the pad's output on as well.
+@inline @overflow(wrap)
+pub fn connect_input(pad: u32, signal: u32, flags: u32, loop_back: bool) needs { std.Unsafe, Pads } {
+    let _ = Pads.func_sel(pad, PIN_FUNC_GPIO)
+    let _ = Pads.input_enable(pad)
+    Pads.connect_in(pad, signal, false)
+    let _ = if flags & PULL_DOWN != 0 { Pads.pulldown_en(pad) } else { Pads.pulldown_dis(pad) }
+    let _ = if flags & PULL_UP != 0 { Pads.pullup_en(pad) } else { Pads.pullup_dis(pad) }
+    if loop_back { if pad < 32 { idf.reg_write(PAD_OUTPUT_ON, 1u32 << pad) } else { idf.reg_field(PAD_OUTPUT1_ON, 0xFF, 1u32 << (pad & 31)) } }
+}

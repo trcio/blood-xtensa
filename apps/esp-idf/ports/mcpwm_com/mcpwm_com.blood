@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_com.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's groups: what `components/esp_driver_mcpwm/src/mcpwm_com.c` exports to the driver's
+/// other files. A group is one of the chip's two peripherals. Its first object clocks it and its last one lets
+/// it go, and in between they share its interrupt priority, clock source and prescaler.
+namespace mcpwm_com;
+
+/// `s_platform`, by byte offset: a lock, the groups in use, and how many objects each has.
+priv const LOCK: u32 = 0
+priv const IN_USE: u32 = 4
+priv const COUNTS: u32 = 12
+
+/// `DPORT_PERIP_CLK_EN_REG` and `DPORT_PERIP_RST_EN_REG`.
+priv const BUS_CLOCK: u32 = 0x3FF0_00C0
+priv const BUS_RESET: u32 = 0x3FF0_00C4
+
+priv const NO_PRIORITY: u32 = 0xFFFF_FFFF
+priv const DEFAULT_PRESCALE: u32 = 2
+priv const PRESCALE_MAX: u32 = 256
+/// `ESP_PM_APB_FREQ_MAX`: with a slower bus clock, IDF slows the PLL this peripheral runs from too.
+priv const LOCK_APB_MAX: u32 = 1
+
+priv extern service C {
+    @c_static("blood_mcpwm", init: [0; 5]) fn statics() -> std.ffi.MutPtr<u32>;
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    /// `mcpwm_hal_init_config_t` is the group's number alone.
+    fn hal_init(hal: u32, mut group_id: u32) = "mcpwm_hal_init";
+    fn hal_deinit(hal: u32) = "mcpwm_hal_deinit";
+    fn clock_hz(clock: u32, precision: u32, mut hz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn clock_enable(clock: u32, on: bool) -> i32 = "esp_clk_tree_enable_src";
+    fn name(at: u32, format: std.ffi.CStr, ...id: u32) -> i32 = "sprintf";
+    fn power_lock(kind: u32, arg: i32, name: u32, lock: u32) -> i32 = "esp_pm_lock_create";
+}
+
+@inline(always) @overflow(wrap)
+priv fn statics(field: u32) -> u32 needs { C } { C.statics().raw().to_u32() + field }
+
+/// `DPORT_PWM0_CLK_EN` and `DPORT_PWM1_CLK_EN`, and the same two bits of the reset register.
+@inline
+priv fn bus_bit(id: u32) -> u32 { if id == 0 { 1 << 17 } else { 1 << 20 } }
+/// With both cores running, a DPORT register is read through IDF's workaround for the chip's bug.
+@inline
+priv fn bus_clock(id: u32, on: bool) needs { std.Unsafe, C } {
+    let bits = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(BUS_CLOCK) } else { C.dport_read(BUS_CLOCK) }
+    idf.reg_write(BUS_CLOCK, if on { bits | bus_bit(id) } else { bits & ~bus_bit(id) })
+}
+
+/// A group just clocked, with every interrupt off, or 0. The caller holds the lock.
+@inline @overflow(wrap)
+priv fn make_group(id: u32) -> u32 needs { std.Unsafe, C, idf.Libc } {
+    let group = mcpwm.make(mcpwm.GROUP_BYTES)
+    if group == 0 { return 0 }
+    idf.store(statics(IN_USE) + 4 * id, group)
+    mcpwm.set(group, mcpwm.GROUP_ID, id)
+    mcpwm.set(group, mcpwm.GROUP_PRIORITY, NO_PRIORITY)
+    mcpwm.make_mux(group + mcpwm.GROUP_MUX)
+    C.rcc_enter()
+    bus_clock(id, true)
+    // As in C, the whole register is written: no peripheral stays in reset.
+    idf.reg_write(BUS_RESET, bus_bit(id))
+    idf.reg_write(BUS_RESET, 0)
+    C.rcc_exit()
+    let group_id = id
+    C.hal_init(group + mcpwm.GROUP_HAL, mut group_id)
+    let at = mcpwm.registers(group)
+    idf.reg_clear(at + mcpwm.INTR_ENABLE, 0xFFFF_FFFF)
+    idf.reg_write(at + mcpwm.INTR_CLEAR, 0xFFFF_FFFF)
+    group
+}
+
+@export("mcpwm_acquire_group_handle")
+@overflow(wrap)
+pub fn acquire_group_handle(id: u32) -> u32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Libc, idf.Log } {
+        C.lock(statics(LOCK))
+        let known = idf.load(statics(IN_USE) + 4 * id)
+        let group = if known != 0 { known } else { make_group(id) }
+        if group != 0 { idf.store(statics(COUNTS) + 4 * id, idf.load(statics(COUNTS) + 4 * id) + 1) }
+        C.unlock(statics(LOCK))
+        if known == 0 && group != 0 { mcpwm.debug(c"D (%lu) %s: new group(%d) at %p\n", id, group, 0, 0, 0, 0) }
+        group
+    }
+}
+
+@export("mcpwm_release_group_handle")
+@overflow(wrap)
+pub fn release_group_handle(group: u32) {
+    provide { std.Unsafe, C, mcpwm.Say, mcpwm.Power, idf.Libc, idf.Log } {
+        let id = mcpwm.get(group, mcpwm.GROUP_ID)
+        C.lock(statics(LOCK))
+        let left = idf.load(statics(COUNTS) + 4 * id) - 1
+        idf.store(statics(COUNTS) + 4 * id, left)
+        if left == 0 {
+            idf.store(statics(IN_USE) + 4 * id, 0)
+            C.hal_deinit(group + mcpwm.GROUP_HAL)
+            C.rcc_enter()
+            bus_clock(id, false)
+            C.rcc_exit()
+            if mcpwm.get(group, mcpwm.GROUP_PM_LOCK) != 0 { let _ = mcpwm.Power.delete(mcpwm.get(group, mcpwm.GROUP_PM_LOCK)) }
+            idf.Libc.free(group)
+        }
+        C.unlock(statics(LOCK))
+        if left == 0 { mcpwm.debug(c"D (%lu) %s: del group(%d)\n", id, 0, 0, 0, 0, 0) }
+    }
+}
+
+/// The first object of a group sets its priority. A later one may ask for the same, or for none.
+@export("mcpwm_check_intr_priority")
+@overflow(wrap)
+pub fn check_intr_priority(group: u32, priority: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Rtos, idf.Log } {
+        idf.enter(group + mcpwm.GROUP_MUX)
+        let old = mcpwm.get(group, mcpwm.GROUP_PRIORITY)
+        if old == NO_PRIORITY { mcpwm.set(group, mcpwm.GROUP_PRIORITY, priority) }
+        idf.exit(group + mcpwm.GROUP_MUX)
+        if old == NO_PRIORITY || priority == 0 || priority == old { return idf.OK }
+        mcpwm.refuse_two(idf.INVALID_STATE, c"mcpwm_check_intr_priority", 170, c"%sE (%lu) %s: %s(%d): intr_priority conflict, already is %d but attempt to %d%s\n", old, priority)
+    }
+}
+
+@export("mcpwm_get_intr_priority_flag")
+pub fn get_intr_priority_flag(group: u32) -> u32 {
+    provide { std.Unsafe } {
+        let priority = mcpwm.get(group, mcpwm.GROUP_PRIORITY)
+        if priority != 0 { 1u32 << (priority & 31) } else { mcpwm.PRIORITIES }
+    }
+}
+
+/// The first object to need a clock chooses it for the group, and keeps the chip from slowing it down.
+@export("mcpwm_select_periph_clock")
+@overflow(wrap)
+pub fn select_periph_clock(group: u32, clock: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Rtos, idf.Log } {
+        idf.enter(group + mcpwm.GROUP_MUX)
+        let old = mcpwm.get(group, mcpwm.GROUP_CLOCK)
+        if old == 0 { mcpwm.set(group, mcpwm.GROUP_CLOCK, clock) }
+        idf.exit(group + mcpwm.GROUP_MUX)
+        if old == clock { return idf.OK }
+        if old != 0 { return mcpwm.refuse_two(idf.INVALID_STATE, c"mcpwm_select_periph_clock", 200, c"%sE (%lu) %s: %s(%d): group clock conflict, already is %d but attempt to %d%s\n", old, clock) }
+        if sdkconfig.PM_ENABLE != 0 {
+            let _ = C.name(group + mcpwm.GROUP_PM_NAME, c"mcpwm_%d", mcpwm.get(group, mcpwm.GROUP_ID))
+            let e = C.power_lock(LOCK_APB_MAX, 0, group + mcpwm.GROUP_PM_NAME, group + mcpwm.GROUP_PM_LOCK)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_select_periph_clock", 215, c"create pm lock failed") }
+        }
+        let _ = C.clock_enable(clock, true)
+        idf.OK
+    }
+}
+
+/// The group's prescaler and the module's for a frequency: the first pair that gives it exactly, or else the
+/// first that comes near. The group's is 0 when there is none.
+@inline @overflow(wrap)
+priv fn search(source: u32, hz: u32, most: u32) -> (u32, u32) {
+    let (near, near_module) = (0u32, 0u32)
+    for prescale in 1..=PRESCALE_MAX {
+        let group_hz = source / prescale
+        let module = group_hz / hz
+        if module >= 1 && module <= most {
+            if group_hz == hz * module { return (prescale, module) }
+            if near == 0 {
+                near = prescale
+                near_module = module
+            }
+        }
+    }
+    (near, near_module)
+}
+
+@export("mcpwm_set_prescale")
+@overflow(wrap)
+pub fn set_prescale(group: u32, hz: u32, most: u32, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Rtos, idf.Log } {
+        if group == 0 || hz == 0 || most == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_set_prescale", 228, c"invalid argument") }
+        let source: u32 = 0
+        let e = C.clock_hz(mcpwm.get(group, mcpwm.GROUP_CLOCK), 0, mut source)
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_set_prescale", 235, c"get clock source freq failed") }
+        let id = mcpwm.get(group, mcpwm.GROUP_ID)
+        let old = mcpwm.get(group, mcpwm.GROUP_PRESCALE)
+        let first = if old > 0 { old } else { DEFAULT_PRESCALE }
+        let first_module = source / first / hz
+        let (prescale, module) = if first_module >= 1 && first_module <= most { (first, first_module) } else { search(source, hz, most) }
+        mcpwm.debug(c"D (%lu) %s: group (%d) calc prescale:%lu, module calc prescale:%lu\n", id, prescale, module, 0, 0, 0)
+        // C divides by this 0 before it checks for it, so a frequency above the source's stops the chip there.
+        if prescale == 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_set_prescale", 269, c"set group prescale failed, group clock cannot match the resolution") }
+
+        idf.enter(group + mcpwm.GROUP_MUX)
+        let now = mcpwm.get(group, mcpwm.GROUP_PRESCALE)
+        if now == 0 {
+            mcpwm.set(group, mcpwm.GROUP_PRESCALE, prescale)
+            mcpwm.set(group, mcpwm.GROUP_RESOLUTION, source / prescale)
+            idf.reg_field(mcpwm.registers(group) + mcpwm.CLOCK_CONFIG, 0xFF, prescale - 1)
+        }
+        idf.exit(group + mcpwm.GROUP_MUX)
+        if now != 0 && now != prescale {
+            return mcpwm.refuse_two(idf.INVALID_STATE, c"mcpwm_set_prescale", 286, c"%sE (%lu) %s: %s(%d): group prescale conflict, already is %lu but attempt to %lu%s\n", now, prescale)
+        }
+        mcpwm.debug(c"D (%lu) %s: group (%d) clock resolution:%luHz\n", id, mcpwm.get(group, mcpwm.GROUP_RESOLUTION), 0, 0, 0, 0)
+        if out != 0 { idf.store(out, module) }
+        idf.OK
+    }
+}
+
+pub fn root() {}
