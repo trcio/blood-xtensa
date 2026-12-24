@@ -1,0 +1,2 @@
+/// Data and functions in named linker sections, checked from C by ../main/test_section.c.
+Package { name: "section", entry: "section.root", ffi: Ffi { symbols: ["*", "@asm"] } }

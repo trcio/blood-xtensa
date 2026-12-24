@@ -81,7 +81,9 @@ function(blood_replace)
     set(roots)
     foreach(file ${files})
         file(READ ${file} text)
-        string(REGEX MATCHALL "\n[ \t]*@(export|c_static)\\(\"[^\"]+\"" found "\n${text}")
+        # Anywhere on a line but in a comment: a record left out here is one the linker never sees.
+        string(REGEX REPLACE "//[^\n]*" "" text "${text}")
+        string(REGEX MATCHALL "@(export|c_static)\\(\"[^\"]+\"" found "${text}")
         foreach(line ${found})
             string(REGEX REPLACE ".*\"([^\"]+)\"" "\\1" name "${line}")
             list(APPEND roots -u ${name})
@@ -97,13 +99,14 @@ function(blood_replace)
 
     set(object ${stage}/${arg_OBJECT}.blood.o)
     # One relocatable object: the port, and the parts of Blood's library and runtime it uses, with every
-    # name but its exports made local. lld, because GNU ld refuses LLVM's untyped references to
+    # name but its exports made local. Its COMDAT groups have done their work by then, and gcc's objects have
+    # none. lld, because GNU ld refuses LLVM's untyped references to
     # thread-local symbols. The stack note goes because one object that has it makes GNU ld warn of every one
     # that does not, and none of gcc's do.
     add_custom_command(OUTPUT ${object}
         COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
-        COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections ${roots} --whole-archive ${stage}/port.a -o ${object}
+        COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
         COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${object}
         DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package

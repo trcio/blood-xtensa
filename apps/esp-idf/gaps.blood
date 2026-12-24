@@ -123,11 +123,11 @@ priv fn note(k: Kind) -> (str, str) {
         Kind.VolatileStore => ("`hal/esp32/include/hal/gpio_ll.h:272`", "**New:** `std.ffi.volatile_store_u8`, `_u16`, `_u32`.")
         Kind.Bitfield => ("`hal/esp32/include/hal/gpio_ll.h:272`", "**By hand**, with masks: a bitfield write is a read, a masked change and a write. Blood has no C bitfields, and none of the four ports needed them.")
         Kind.IramFn => ("`esp_driver_gpio/src/gpio.c:477`", "**Works** through ldgen: each function has a `.text.<name>` section, and the port's `linker.lf` names it.")
-        Kind.DramData => ("`spi_flash/esp_flash_api.c:32`", "**Works** for writable data, which is in RAM already, and for a whole file's constants through ldgen. One constant alone needs a `section:` argument on `@c_static`.")
-        Kind.RtcAny => ("`esp_hw_support/sleep_modes.c:293`", "**Missing.** `section: \".rtc.data\"` on `@c_static` and `@export`.")
-        Kind.NoinitData => ("", "**Missing.** The same `section:` argument.")
-        Kind.InitFn => ("`esp_timer/src/esp_timer_init.c:27`", "**Missing.** The same `section:` argument, on a static that holds the function's address.")
-        Kind.OtherSection => ("`bootloader_support/src/bootloader_common_loader.c:254`", "**Missing.** The same `section:` argument.")
+        Kind.DramData => ("`spi_flash/esp_flash_api.c:32`", "**Works** for writable data, which is in RAM already, and for a whole file's constants through ldgen. One constant alone takes `section: \".dram1\"` on its `@c_static`.")
+        Kind.RtcAny => ("`esp_hw_support/sleep_modes.c:293`", "**New:** `section: \".rtc.data\"` on `@c_static`, `section: \".rtc.text\"` on `@export`.")
+        Kind.NoinitData => ("", "**New:** the same `section:` argument, with `init: [0; n]`.")
+        Kind.InitFn => ("`esp_timer/src/esp_timer_init.c:27`", "**New:** the same `section:` argument, on a static that holds the function's address. `ports/esp_timer_init` has one.")
+        Kind.OtherSection => ("`bootloader_support/src/bootloader_common_loader.c:254`", "**New:** the same `section:` argument.")
         Kind.Asm => ("`esp_hw_support/include/esp_fault.h:44`", "**New:** `@asm(\"rsr.prid %0\")` on an extern op, with at most one result, register operands only. It can't move the stack pointer, which FreeRTOS's port and the panic handler do.")
         Kind.VarargsDef => ("`log/src/os/log_write.c:38`", "**Missing.** A `std.ffi.VaList` parameter that an `@export` may end with, read with `next_u32`, `next_u64` and `next_f64`.")
         Kind.VarargsCall => ("`esp_driver_gpio/src/gpio.c:404`", "**Works.** One extern op per combination of argument types.")
@@ -147,7 +147,7 @@ priv fn note(k: Kind) -> (str, str) {
         Kind.FlexArray => ("`bt/common/osi/buffer.c:27`", "**Works** through a pointer and an offset.")
         Kind.Packed => ("`esp_wifi/include/esp_mesh.h:286`", "**Works** through a pointer and an offset. `@repr(C)` has no packed form.")
         Kind.Naked => ("", "Missing.")
-        Kind.Ctor => ("`driver/i2c/i2c.c:1730`", "**Missing.** The same `section:` argument, in `.ctors`.")
+        Kind.Ctor => ("`driver/i2c/i2c.c:1730`", "**New:** the same `section:` argument, on a static in `.ctors` that holds the function's address.")
     }
 }
 
@@ -158,7 +158,7 @@ priv fn empty_rows() -> Vec<Row> {
 }
 
 /// What Blood still cannot say about C, so that a file using it cannot be replaced yet.
-priv const MISSING: [Kind; 10] = [Kind.VarargsDef, Kind.WeakFn, Kind.WeakData, Kind.InitFn, Kind.OtherSection, Kind.RtcAny, Kind.NoinitData, Kind.DynAlloca, Kind.Setjmp, Kind.Ctor]
+priv const MISSING: [Kind; 5] = [Kind.VarargsDef, Kind.WeakFn, Kind.WeakData, Kind.DynAlloca, Kind.Setjmp]
 
 /// The IDF component a dotted path names: `components.X.src.a.c` and `tools.test_apps.system.panic` alike.
 pub fn component(stem: str) -> str {

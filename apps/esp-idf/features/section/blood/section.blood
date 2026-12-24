@@ -1,0 +1,68 @@
+/// What `main/test_section.c` looks at from C, each beside gcc's own in `main/gcc_section.c`: data in RTC
+/// memory, records the linker gathers, a constructor, and functions outside flash.
+namespace section;
+
+priv extern service Data {
+    /// `RTC_DATA_ATTR`: keeps its value through deep sleep. The zeros are bytes in the image like the rest.
+    @c_static("blood_rtc_data", init: [0x12345678, 0, "blood_wake_stub"], section: ".rtc.data.blood") fn rtc_data() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_rtc_zero", init: [0; 4], section: ".rtc.data.blood_zero") fn rtc_zero() -> std.ffi.MutPtr<u32>;
+    /// Zero at every start but a wake from deep sleep, and no bytes in the image.
+    @c_static("blood_rtc_bss", init: [0; 4], section: ".rtc.bss") fn rtc_bss() -> std.ffi.MutPtr<u32>;
+    /// `RTC_NOINIT_ATTR` and `__NOINIT_ATTR`: whatever was there before a restart.
+    @c_static("blood_rtc_noinit", init: [0; 2], section: ".rtc_noinit.blood") fn rtc_noinit() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_noinit", init: [0; 2], section: ".noinit.blood") fn noinit() -> std.ffi.MutPtr<u32>;
+    /// `ESP_SYSTEM_INIT_FN(blood_init, SECONDARY, BIT(0), 250)`: the function, then `cores | stage << 16`.
+    /// Only the linker script names this section, so nothing here or in C reads it by name.
+    @c_static("esp_system_init_fn_blood_init", init: ["blood_init", 0x10001], section: ".esp_system_init_fn.250") fn init_record() -> std.ffi.MutPtr<u32>;
+    /// `__attribute__((constructor))`.
+    @c_static("blood_constructor_entry", init: ["blood_constructor"], section: ".ctors") fn constructor_entry() -> std.ffi.MutPtr<u32>;
+    /// Two counts the functions above keep, in ordinary RAM.
+    @c_static("blood_runs", init: [0; 2]) fn runs() -> std.ffi.MutPtr<u32>;
+}
+
+@inline
+priv fn bump(at: u32) needs { std.Unsafe } { idf.store(at, idf.load(at).wrapping_add(1)) }
+
+@export("blood_init")
+pub fn init() -> i32 { provide { std.Unsafe, Data } { bump(Data.runs().raw().to_u32()); 0 } }
+
+@export("blood_constructor")
+pub fn constructor() { provide { std.Unsafe, Data } { bump(Data.runs().raw().to_u32() + 4) } }
+
+/// `esp_wake_deep_sleep`'s place in memory: code the ROM can call before the flash is up, with a constant
+/// too wide for an instruction and a static in RTC memory, so its literals must be within reach too. It wraps:
+/// a checked `+` would report its trap through code in flash.
+@export("blood_wake_stub", section: ".rtc.text.blood")
+pub fn wake_stub(x: u32) -> u32 {
+    provide { std.Unsafe, Data } {
+        bump(Data.rtc_data().raw().to_u32().wrapping_add(4))
+        x.wrapping_mul(0x1234_5679) ^ 0x0BAD_CAFE
+    }
+}
+
+/// `IRAM_ATTR` with a `match` gcc would make a table of: a table is data in flash, out of reach while the
+/// cache is off.
+@export("blood_iram_pick", section: ".iram1.blood")
+pub fn iram_pick(x: u32) -> u32 {
+    match x {
+        0 => 0x1111_2222
+        1 => 77
+        2 => 0x3333_4444
+        3 => 5
+        4 => 0x5555_6666
+        5 => 123456
+        6 => 0x7777_8888
+        7 => 9
+        _ => x
+    }
+}
+
+/// The static a unit defines because it takes the address is the one the archive defines for the linker.
+@export("blood_record_address")
+pub fn record_address() -> u32 { provide { Data } { Data.init_record().raw().to_u32() } }
+
+/// Blood calling its own placed function.
+@export("blood_calls_pick")
+pub fn calls_pick(x: u32) -> u32 { iram_pick(x) + iram_pick(x + 1) }
+
+pub fn root() {}

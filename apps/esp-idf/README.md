@@ -7,6 +7,7 @@ Blood's `esp32` target builds static archives that link into an ESP-IDF 5.4.2 ap
 | `cmake/blood.cmake` | swaps a component's C file for a Blood object, without editing IDF |
 | `idf/` | the module every port shares: memory at C addresses, registers, critical sections, atomics, `assert`, `ESP_LOGE` |
 | `ports/<name>/` | one IDF C file in Blood, with `layout.c` (gcc checks every C offset and constant the Blood spells out), `port.cmake`, and `linker.lf` where ldgen needs telling |
+| `features/<name>/` | an app whose Unity cases, compiled by gcc, check one language feature from C's side |
 | `runtime/` | an app whose Unity cases test Blood's runtime on FreeRTOS |
 | `same/` | one report, printed on arm64, wasm32 and the ESP32, that must come out equal |
 | `bench/` | cycles and stack, gcc's C against the ports |
@@ -37,18 +38,38 @@ Four things C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: defines a writable C global of 32-bit words and symbol addresses, and answers a `MutPtr`. The name is one object per linked image. An archive defines every one its package declares, called from Blood or not, so an object only C or the linker reads needs nothing but its declaration, and a package of tables alone needs no `@export`.
 - `@asm("rsr.prid %0") fn prid() -> u32;` on an extern op: C's `asm volatile` with a `memory` clobber. Operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
 
+## Data and code in a named section
+
+`section: ".."` on `@c_static` and `@export` is C's `__attribute__((section("..")))`. ESP32 only: every other target refuses it, because a section means what the image's linker script says.
+
+```
+@c_static("s_count", init: [0], section: ".rtc.data") fn count() -> std.ffi.MutPtr<u32>;
+@c_static("s_kept", init: [0; 4], section: ".rtc_noinit") fn kept() -> std.ffi.MutPtr<u32>;
+/// ESP_SYSTEM_INIT_FN(my_init, CORE, BIT(0), 120): the function, then `cores | stage << 16`.
+@c_static("esp_system_init_fn_my_init", init: ["my_init", 1], section: ".esp_system_init_fn.120") fn record() -> std.ffi.MutPtr<u32>;
+/// __attribute__((constructor))
+@c_static("my_ctor_entry", init: ["my_ctor"], section: ".ctors") fn ctor() -> std.ffi.MutPtr<u32>;
+
+@export("wake_stub", section: ".rtc.text") pub fn wake_stub() { .. }
+```
+
+- **A record nobody reads is declared like any other static.** The archive defines it, and `blood.cmake` roots every `@export` and `@c_static` when it joins the archive. A build that links the archive itself passes `-u <name>` for each, or links it whole: the linker leaves out an archive member nothing refers to, and says nothing. The component also has to be in the link at all, as with C.
+- **The section's flags are gcc's** for the same C object: writable data, 4-aligned. Zeros in `.rtc.data` are bytes in the image.
+- **`bss` and `noinit` sections** (any name with a part `bss`, or one ending in `noinit`) take only `init: [0; n]`, since the image holds nothing for them. A `noinit` object is not zero at power-on, whatever `init` says.
+- **An `@export` with a section is there whole**: its entry, the body in line, and its literals in the section beside it that gcc would use. What it calls is not: a helper too big to go in line, a string, or a checked `+`, whose trap reports through flash. Use `wrapping_add`, `idf.load` and small helpers in code that runs without flash. `linker.lf` can't move it, as it matches `.text.<name>`.
+
 ## Writing a port
 
 - **Pointers are `u32`.** That is their width in C's structs here. Shared memory goes through `idf.load` and `idf.store` inside a critical section, registers through `idf.reg_*`.
 - **State is `@c_static`.** Its name is a linker symbol, so give it the port's own.
 - **Every offset and constant copied from C goes into `layout.c`** as a `_Static_assert`. IDF's options change its structs: a constant that depends on one takes it from `sdkconfig`, a namespace the build writes for the options `port.cmake` lists.
 - **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined.
-- **Data in instruction RAM is read and written with `idf.reg_*`.** That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). None of the four ports keeps data there; the heap would.
+- **Data in instruction RAM is read and written with `idf.reg_*`.** That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). None of the ports keeps data there; the heap would.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
 
-A Blood file that allocates, opens an arena or takes a closure brings the runtime's thread-locals, 332 bytes in `runtime/`, and FreeRTOS carves them out of every task's stack, the 1 KiB ones too. Raise `CONFIG_ESP_IPC_TASK_STACK_SIZE` for such code. The four ports use none of it and cost nothing per task.
+A Blood file that allocates, opens an arena or takes a closure brings the runtime's thread-locals, 332 bytes in `runtime/`, and FreeRTOS carves them out of every task's stack, the 1 KiB ones too. Raise `CONFIG_ESP_IPC_TASK_STACK_SIZE` for such code. The ports use none of it and cost nothing per task.
 
 ## Chip errata
 

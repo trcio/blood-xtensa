@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/esp_timer_init.c.
+
+/// Starts the system timer before any component runs, by a record the linker script gathers and
+/// `esp_system/startup.c` walks. `layout.c` holds gcc to the record's layout.
+namespace esp_timer_init;
+
+priv extern service Timer {
+    fn early_init() -> i32 = "esp_timer_impl_early_init";
+    fn init_system_time() = "esp_timer_impl_init_system_time";
+    /// `ESP_SYSTEM_INIT_FN(esp_timer_init_nonos, CORE, BIT(0), 101)`: the function, then `cores | stage << 16`.
+    @c_static("esp_system_init_fn_esp_timer_init_nonos", init: ["__esp_system_init_fn_esp_timer_init_nonos", 1], section: ".esp_system_init_fn.101")
+    fn init_record() -> std.ffi.MutPtr<u32>;
+}
+
+@export("esp_timer_early_init")
+pub fn early_init() -> i32 {
+    provide { Timer } {
+        let _ = Timer.early_init()
+        if sdkconfig.ESP_TIME_FUNCS_USE_ESP_TIMER != 0 { Timer.init_system_time() }
+        0
+    }
+}
+
+/// Starts the timer `esp_timer` counts from. `esp_timer_init_nonos`, which sets up its interrupt and task,
+/// is called only if other code uses the `esp_timer` API.
+@export("__esp_system_init_fn_esp_timer_init_nonos")
+pub fn init_nonos() -> i32 { early_init() }
+
+/// The component links with `-u esp_timer_init_include_func`, which brings this file, record included.
+@export("esp_timer_init_include_func")
+pub fn include_func() {}
+
+pub fn root() {}
