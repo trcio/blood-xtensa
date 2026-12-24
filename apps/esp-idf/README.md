@@ -79,7 +79,11 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined.
 - **A `const` table is `@c_static(.., const: true)`**, whoever reads it. Fields below 32 bits are packed into words by hand, the first in the low bits: `{uint8_t a; int8_t b; int16_t c;}` holding 7, -3 and -300 is `0xFED4FD07`. A string it points at is a table of its own, named in `init`. `init` can't hold an address with an offset, or one that isn't on a word. `features/const` checks a packed struct against gcc's.
 - **C's `DRAM_ATTR` on one constant is a line in `linker.lf`**, `file: NAME (noflash)`, as in `ports/gpio_periph`.
-- **Data in instruction RAM is read and written with `idf.reg_*`.** That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). None of the ports keeps data there; the heap would.
+- **Data in instruction RAM is read and written with `idf.word_at` and `idf.set_word_at`**, one `l32i` or `s32i` each. That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). The heap's ports do all their bookkeeping this way. `idf.reg_*` is as safe and slower: `volatile` puts a `memw` before each access.
+- **An export another function of the same port calls is called by its C name**, through an `extern service`. A direct call gives Blood a second copy of the body, in a section `linker.lf` doesn't place: in flash.
+- **A string literal, not a `const` string, in code that runs with the flash cache off.** A `const` `CStr` is a record in flash, read before the branch that needs it.
+- **C's alias attribute is `ALIASES new=export` in `port.cmake`**, a second symbol at the same address, and `WITHOUT export` leaves out what this configuration's C doesn't define.
+- **A weak reference**, `if (hook != NULL) hook()`, is `@asm(".weak hook ; movi %0, hook") fn hook() -> u32;`, 0 when nothing defines it, and an `@indirect` call.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
