@@ -65,10 +65,11 @@ function(blood_replace)
     # The copy is made here, so an edited source, or a new one, configures again.
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files} ${arg_PACKAGE})
     set(text "/// This build's sdkconfig, as far as the port asks for it.\nnamespace sdkconfig;\n\n")
-    # The first seven are the shared module's.
+    # Those named here are the shared module's.
     set(options COMPILER_OPTIMIZATION_CHECKS_SILENT COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE
                 COMPILER_OPTIMIZATION_ASSERTIONS_SILENT LOG_MAXIMUM_LEVEL LOG_COLORS
-                ESP_SYSTEM_SINGLE_CORE_MODE ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP ${arg_CONFIG})
+                ESP_SYSTEM_SINGLE_CORE_MODE ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP LOG_DEFAULT_LEVEL
+                LOG_DYNAMIC_LEVEL_CONTROL FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE ${arg_CONFIG})
     # A port may ask for one the shared module has already.
     list(REMOVE_DUPLICATES options)
     foreach(option ${options})

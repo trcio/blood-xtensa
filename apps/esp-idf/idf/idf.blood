@@ -14,12 +14,16 @@ pub extern service Rtos {
     fn critical_enter(mux: u32, timeout: i32) -> i32 = "xPortEnterCriticalTimeout";
     fn critical_exit(mux: u32) = "vPortExitCritical";
     fn yield_core(core: u32) = "esp_crosscore_int_send_yield";
+    fn task_enter(mux: u32, timeout: i32) -> i32 = "xPortEnterCriticalTimeoutCompliance";
+    fn task_exit(mux: u32) = "vPortExitCriticalCompliance";
 }
 
 pub extern service Libc {
     fn assert_failed(file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) = "__assert_func";
     /// `__assert_func(NULL, 0, NULL, NULL)`, `assert` under `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT`.
     fn assert_failed_silent(file: u32, line: i32, func: u32, expr: u32) = "__assert_func";
+    fn assert_failed_bare(file: u32, line: i32, func: u32, expr: u32) = "__assert_func";
+    fn error_check_failed(code: i32, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) = "_esp_error_check_failed";
     fn abort() = "abort";
     fn copy(to: u32, from: u32, bytes: u32) -> u32 = "memcpy";
     fn fill(at: u32, byte: u32, bytes: u32) -> u32 = "memset";
@@ -95,6 +99,15 @@ pub fn store_u8(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u8>.f
 pub fn load_i64(at: u32) -> i64 needs { std.Unsafe } { (load(at).to_u64() | load(at + 4).to_u64() << 32).to_i64() }
 @inline @overflow(wrap)
 pub fn store_i64(at: u32, value: i64) needs { std.Unsafe } {
+    store(at, value.to_u32())
+    store(at + 4, (value >> 32).to_u32())
+}
+
+/// A `uint64_t` or `int64_t`, as the two words C reads and writes it by.
+@inline @overflow(wrap)
+pub fn load_wide(at: u32) -> u64 needs { std.Unsafe } { load(at).to_u64() | load(at + 4).to_u64() << 32 }
+@inline @overflow(wrap)
+pub fn store_wide(at: u32, value: u64) needs { std.Unsafe } {
     store(at, value.to_u32())
     store(at + 4, (value >> 32).to_u32())
 }
@@ -208,12 +221,63 @@ pub fn log_error(tag: std.ffi.CStr, text: std.ffi.CStr) needs { Log } {
     }
 }
 
+/// `ESP_EARLY_LOGE`, which prints through the ROM: for code that runs before the log is ready, or without
+/// a scheduler. The message follows the timestamp and the tag.
+pub extern service Early {
+    fn text(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, text: std.ffi.CStr) = "esp_rom_printf";
+    fn number(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, n: u32) = "esp_rom_printf";
+    @c_symbol("esp_log_default_level") fn level() -> std.ffi.Ptr<u32>;
+}
+
+@inline
+priv fn early_on() -> bool needs { std.Unsafe, Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= ERROR && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= ERROR
+}
+/// In line, so that Blood sees each string is one and leaves out the check, and the panic, for a null.
+@inline
+pub fn early_error(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
+    if early_on() { Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
+}
+/// [[early_error]] for a message that ends in a number, given whole, as [[refused_number]] takes it.
+@inline
+pub fn early_error_number(tag: std.ffi.CStr, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { std.Unsafe, Log, Early } {
+    if early_on() { Early.number(if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, n) }
+}
+
+/// `assert(expr)`, in each form IDF's options give it: with its text, without, or not at all.
+@inline
+pub fn check(ok: bool, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && !ok {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.assert_failed_bare(0, 0, 0, 0) } else { Libc.assert_failed(file, line, func, expr) }
+    }
+}
+
+/// `ESP_ERROR_CHECK(expr)`, in each of the same three forms.
+@inline
+pub fn check_error(code: i32, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && code != OK {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.abort() } else { Libc.error_check_failed(code, file, line, func, expr) }
+    }
+}
+
 /// `portENTER_CRITICAL(mux)` and `portEXIT_CRITICAL(mux)`, the interrupt forms included: on the ESP32
 /// they are the same two calls.
 @inline
 pub fn enter(mux: u32) needs { Rtos } { let _ = Rtos.critical_enter(mux, -1) }
 @inline
 pub fn exit(mux: u32) needs { Rtos } { Rtos.critical_exit(mux) }
+
+/// `portENTER_CRITICAL(mux)` and `portEXIT_CRITICAL(mux)` where only a task may call them: with
+/// `CONFIG_FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE` they abort in an interrupt, which [[enter]] and [[exit]]
+/// leave out. C's `_ISR` and `_SAFE` forms never abort, so those two are right for them.
+@inline
+pub fn enter_from_task(mux: u32) needs { Rtos } {
+    if sdkconfig.FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE != 0 { let _ = Rtos.task_enter(mux, -1) } else { enter(mux) }
+}
+@inline
+pub fn exit_from_task(mux: u32) needs { Rtos } {
+    if sdkconfig.FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE != 0 { Rtos.task_exit(mux) } else { exit(mux) }
+}
 
 /// `xPortGetCoreID()`: bit 13 of the processor ID register.
 @inline
