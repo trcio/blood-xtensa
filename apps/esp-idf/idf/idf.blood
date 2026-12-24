@@ -18,7 +18,11 @@ pub extern service Rtos {
 
 pub extern service Libc {
     fn assert_failed(file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) = "__assert_func";
+    /// `__assert_func(NULL, 0, NULL, NULL)`, `assert` under `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT`.
+    fn assert_failed_silent(file: u32, line: i32, func: u32, expr: u32) = "__assert_func";
+    fn abort() = "abort";
     fn copy(to: u32, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn fill(at: u32, byte: u32, bytes: u32) -> u32 = "memset";
     fn malloc(bytes: u32) -> u32 = "malloc";
     /// `calloc(n, bytes)`, by the capability call it makes: Blood's own `calloc` is a 16-byte aligned one.
     fn calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
@@ -29,6 +33,35 @@ pub extern service Cpu {
     @asm("rsr.prid %0") fn prid() -> u32;
     @asm("memw") fn memw();
     @asm("memw ; mov %0, %3 ; wsr.scompare1 %2 ; s32c1i %0, %1, 0 ; memw") fn compare_and_swap(at: u32, expected: u32, desired: u32) -> u32;
+}
+
+pub extern service Bits { @asm("nsau %0, %1") fn nsau(n: u32) -> u32; }
+
+/// `__builtin_clz`, and 32 for 0. Espressif's LLVM 22 spells `leading_zeros` out in 40 instructions, though
+/// the ESP32 has one for it (`llvm/leading-zeros.c`).
+@inline(always)
+pub fn leading_zeros(n: u32) -> u32 needs { Bits } { Bits.nsau(n) }
+
+/// `l32i` and `s32i`, each with the offsets a small struct's fields have.
+pub extern service Words {
+    @asm("l32i.n %0, %1, 0") fn load_0(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 4") fn load_4(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 8") fn load_8(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 12") fn load_12(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 16") fn load_16(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 20") fn load_20(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 24") fn load_24(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 28") fn load_28(at: u32) -> u32;
+    @asm("l32i.n %0, %1, 32") fn load_32(at: u32) -> u32;
+    @asm("s32i.n %1, %0, 0") fn store_0(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 4") fn store_4(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 8") fn store_8(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 12") fn store_12(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 16") fn store_16(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 20") fn store_20(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 24") fn store_24(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 28") fn store_28(at: u32, value: u32);
+    @asm("s32i.n %1, %0, 32") fn store_32(at: u32, value: u32);
 }
 
 /// `pdFALSE` and `pdTRUE`.
@@ -64,6 +97,49 @@ pub fn reg_set(at: u32, bits: u32) needs { std.Unsafe } { reg_write(at, reg_read
 pub fn reg_clear(at: u32, bits: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) & ~bits) }
 @inline
 pub fn reg_field(at: u32, mask: u32, value: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) & ~mask | value & mask) }
+
+/// The word at a fixed offset from `at`, in memory that may be instruction RAM. That takes only whole-word
+/// accesses; gcc keeps C's plain `p->field` whole there, and LLVM narrows it to a byte when that is all
+/// the code around it needs. Volatile access would do too, but puts a `memw` before each.
+@inline(always) @overflow(wrap)
+pub fn word_at(at: u32, offset: u32) -> u32 needs { Words } {
+    if offset == 0 { return Words.load_0(at) }
+    if offset == 4 { return Words.load_4(at) }
+    if offset == 8 { return Words.load_8(at) }
+    if offset == 12 { return Words.load_12(at) }
+    if offset == 16 { return Words.load_16(at) }
+    if offset == 20 { return Words.load_20(at) }
+    if offset == 24 { return Words.load_24(at) }
+    if offset == 28 { return Words.load_28(at) }
+    if offset == 32 { return Words.load_32(at) }
+    Words.load_0(at + offset)
+}
+@inline(always) @overflow(wrap)
+pub fn set_word_at(at: u32, offset: u32, value: u32) needs { Words } {
+    if offset == 0 { return Words.store_0(at, value) }
+    if offset == 4 { return Words.store_4(at, value) }
+    if offset == 8 { return Words.store_8(at, value) }
+    if offset == 12 { return Words.store_12(at, value) }
+    if offset == 16 { return Words.store_16(at, value) }
+    if offset == 20 { return Words.store_20(at, value) }
+    if offset == 24 { return Words.store_24(at, value) }
+    if offset == 28 { return Words.store_28(at, value) }
+    if offset == 32 { return Words.store_32(at, value) }
+    Words.store_0(at + offset, value)
+}
+@inline(always)
+pub fn word(at: u32) -> u32 needs { Words } { Words.load_0(at) }
+@inline(always)
+pub fn set_word(at: u32, value: u32) needs { Words } { Words.store_0(at, value) }
+
+/// `assert(ok)` as IDF's `assert.h` has it at each of its three levels. `file`, `line`, `func` and `expr`
+/// are the C's own, so the message is too.
+@inline(always)
+pub fn check(ok: bool, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && !ok {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.assert_failed_silent(0, 0, 0, 0) } else { Libc.assert_failed(file, line, func, expr) }
+    }
+}
 
 /// `esp_err_t`.
 pub const OK: i32 = 0

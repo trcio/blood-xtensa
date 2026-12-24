@@ -22,6 +22,7 @@ Blood's `esp32` target uses Espressif's esp-clang 22.1.4.
 | `small-struct.c` | The front end returns a struct of 1 to 4 bytes through a hidden pointer. gcc returns it in `a2`. | follows gcc |
 | `narrow-return.c` | 22.1.4 only: `signed char` results are sign-extended. gcc zero-extends them, and its callers extend again. | follows gcc |
 | `narrow-word.c` | A read or write of a whole word becomes a byte access when only some of its bits matter (18.1.2: writes only). C allows it, but the ESP32 faults on a byte access to instruction RAM, where IDF keeps heap headers and interrupt lists it reads as plain words. IDF does it in `tlsf_block_functions.h:103` and `rtc_module.c:147`. gcc narrows some reads at `-O2` as well, never those. QEMU doesn't fault, so only the chip shows it. | `volatile` access keeps the word: a port uses `idf.reg_*` for anything in instruction RAM |
+| `leading-zeros.c` | 22.1.4 only: `__builtin_clz` becomes 40 instructions of shifts and masks. The ESP32 has one for it, `nsau`, which 18.1.2 uses. Right, but slow, and TLSF does it for every `malloc` and `free`. | `idf.leading_zeros` is `nsau`, through `@asm`; `leading_zeros()` itself is still the long way |
 
 `complex-atomic.c` is clang's own, on every target, and Blood never goes through it: `+=` on an `_Atomic` complex number is a load, then a store.
 

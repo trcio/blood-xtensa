@@ -1,0 +1,351 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/multi_heap.c.
+
+/// One heap over one region of memory: every function `components/heap/multi_heap.c` exports, with its
+/// behaviour. TLSF finds the blocks; this file locks around it and counts the free bytes.
+///
+/// This is what `malloc` runs on, so nothing here allocates or needs Blood's runtime. A heap may lie in
+/// instruction RAM, its control block and block headers included, so all of them go through
+/// [[idf.word_at]] and [[idf.set_word_at]].
+///
+/// Without heap poisoning C gives most functions here a second, public name with an alias attribute.
+/// `port.cmake` does the same.
+namespace multi_heap;
+
+/// `multi_heap_info`, the control block at the start of a heap.
+priv const LOCK: u32 = 0
+priv const FREE: u32 = 4
+priv const MINIMUM: u32 = 8
+priv const POOL_BYTES: u32 = 12
+priv const TLSF: u32 = 16
+priv const BYTES: u32 = 20
+
+/// `multi_heap_info_t`.
+priv const INFO_FREE: u32 = 0
+priv const INFO_ALLOCATED: u32 = 4
+priv const INFO_LARGEST: u32 = 8
+priv const INFO_MINIMUM: u32 = 12
+priv const INFO_ALLOCATED_BLOCKS: u32 = 16
+priv const INFO_FREE_BLOCKS: u32 = 20
+priv const INFO_BLOCKS: u32 = 24
+priv const INFO_BYTES: u32 = 28
+
+/// A TLSF block: its size, whose two low bits are flags, is one word in, and the memory it hands out two.
+priv const BLOCK_SIZE: u32 = 4
+priv const BLOCK_START: u32 = 8
+priv const BLOCK_OVERHEAD: u32 = 4
+priv const BLOCK_FREE: u32 = 1
+priv const BLOCK_FLAGS: u32 = 3
+
+priv extern service Tlsf {
+    fn create(at: u32, pool_bytes: u32, max_bytes: u32) -> u32 = "tlsf_create_with_pool";
+    fn pool(tlsf: u32) -> u32 = "tlsf_get_pool";
+    fn control_bytes(tlsf: u32) -> u32 = "tlsf_size";
+    fn overhead() -> u32 = "tlsf_alloc_overhead";
+    fn block_bytes(p: u32) -> u32 = "tlsf_block_size";
+    fn fit(tlsf: u32, size: u32) -> u32 = "tlsf_fit_size";
+    fn malloc(tlsf: u32, size: u32) -> u32 = "tlsf_malloc";
+    fn memalign(tlsf: u32, alignment: u32, size: u32, offset: u32) -> u32 = "tlsf_memalign_offs";
+    fn realloc(tlsf: u32, p: u32, size: u32) -> u32 = "tlsf_realloc";
+    fn free(tlsf: u32, p: u32) = "tlsf_free";
+    fn check(tlsf: u32) -> i32 = "tlsf_check";
+    fn check_pool(pool: u32) -> i32 = "tlsf_check_pool";
+    fn walk(pool: u32, walker: u32, user: u32) = "tlsf_walk_pool";
+}
+
+priv extern service Poisoning { fn check_block(start: u32, size: u32, is_free: bool, print_errors: bool) -> bool = "multi_heap_internal_check_block_poisoning"; }
+
+/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
+/// body, under a name `linker.lf` doesn't place, and `realloc` in IRAM would call `malloc` in flash.
+priv extern service Own {
+    fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc_impl";
+    fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_impl_offs";
+}
+
+priv extern service Data {
+    /// What `multi_heap_check` was asked to print, for [[check_hook]], which TLSF calls without it.
+    @c_static("blood_heap_print_errors", init: [0]) fn print_errors() -> std.ffi.MutPtr<u32>;
+    @c_symbol("multi_heap_dump_tlsf") fn dump_block() -> std.ffi.CFn<u64>;
+    @c_symbol("multi_heap_get_info_tlsf") fn count_block() -> std.ffi.CFn<u64>;
+}
+
+/// The ROM's `printf`: the only one safe inside a critical section.
+priv extern service Rom {
+    fn corrupt(format: std.ffi.CStr, ...line: i32, address: u32) -> i32 = "esp_rom_printf";
+    fn heading(format: std.ffi.CStr, ...heap: u32) -> i32 = "esp_rom_printf";
+    fn block(format: std.ffi.CStr, ...p: u32, size: u32, free: std.ffi.CStr) -> i32 = "esp_rom_printf";
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(heap: u32, field: u32) -> u32 needs { idf.Words } { idf.word_at(heap, field) }
+@inline(always) @overflow(wrap)
+priv fn set(heap: u32, field: u32, value: u32) needs { idf.Words } { idf.set_word_at(heap, field, value) }
+
+/// `MULTI_HEAP_LOCK` and `MULTI_HEAP_UNLOCK`: a heap has no lock until [[set_lock]] gives it one.
+@inline(always)
+priv fn lock(heap: u32) needs { idf.Words, idf.Rtos } {
+    let mux = get(heap, LOCK)
+    if mux != 0 { idf.enter(mux) }
+}
+@inline(always)
+priv fn unlock(heap: u32) needs { idf.Words, idf.Rtos } {
+    let mux = get(heap, LOCK)
+    if mux != 0 { idf.exit(mux) }
+}
+
+@inline(always)
+priv fn not_null(heap: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(heap != 0, c"multi_heap.c", line, func, c"heap != NULL") }
+
+@inline(always) @overflow(wrap)
+priv fn block_bytes(block: u32) -> u32 needs { idf.Words } { get(block, BLOCK_SIZE) & ~BLOCK_FLAGS }
+
+/// `free_bytes` after an allocation or a resize, and the lowest it has been.
+@inline(always)
+priv fn now_free(heap: u32, bytes: u32) needs { idf.Words } {
+    set(heap, FREE, bytes)
+    if bytes < get(heap, MINIMUM) { set(heap, MINIMUM, bytes) }
+}
+
+/// Stops the program unless `block` lies in the heap's pool.
+@inline(never) @overflow(wrap)
+priv fn assert_valid_block(heap: u32, block: u32) needs { idf.Words, Tlsf, Rom, idf.Libc } {
+    let pool = Tlsf.pool(get(heap, TLSF))
+    let p = block + BLOCK_START
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && !(p >= pool && p < pool + get(heap, POOL_BYTES)) {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT == 0 { let _ = Rom.corrupt(c"CORRUPT HEAP: multi_heap.c:%d detected at 0x%08x\n", 116, p) }
+        idf.Libc.abort()
+    }
+}
+
+@export("multi_heap_get_block_address_impl")
+@overflow(wrap)
+pub fn block_address(block: u32) -> u32 { block + BLOCK_START }
+
+@export("multi_heap_get_allocated_size_impl")
+pub fn allocated_size(heap: u32, p: u32) -> u32 { provide { Tlsf } { Tlsf.block_bytes(p) } }
+
+@export("multi_heap_register_impl")
+@overflow(wrap)
+pub fn register(start: u32, size: u32) -> u32 {
+    provide { idf.Words, Tlsf, idf.Libc } {
+        idf.check(start != 0, c"multi_heap.c", 133, c"multi_heap_register_impl", c"start_ptr")
+        if size < BYTES { return 0 }
+        let rest = size - BYTES
+        let tlsf = Tlsf.create(start + BYTES, rest, 0)
+        set(start, TLSF, tlsf)
+        if tlsf == 0 { return 0 }
+        let free = rest - Tlsf.control_bytes(tlsf)
+        set(start, LOCK, 0)
+        set(start, FREE, free)
+        set(start, POOL_BYTES, rest)
+        set(start, MINIMUM, free)
+        start
+    }
+}
+
+@export("multi_heap_set_lock")
+pub fn set_lock(heap: u32, mux: u32) { provide { idf.Words } { set(heap, LOCK, mux) } }
+@export("multi_heap_internal_lock")
+pub fn internal_lock(heap: u32) { provide { idf.Words, idf.Rtos } { lock(heap) } }
+@export("multi_heap_internal_unlock")
+pub fn internal_unlock(heap: u32) { provide { idf.Words, idf.Rtos } { unlock(heap) } }
+
+@export("multi_heap_get_first_block")
+@overflow(wrap)
+pub fn first_block(heap: u32) -> u32 {
+    provide { idf.Words, Tlsf, idf.Libc } {
+        not_null(heap, 174, c"multi_heap_get_first_block")
+        Tlsf.pool(get(heap, TLSF)) - BLOCK_OVERHEAD
+    }
+}
+
+@export("multi_heap_get_next_block")
+@overflow(wrap)
+pub fn next_block(heap: u32, block: u32) -> u32 {
+    provide { idf.Words, Tlsf, Rom, idf.Libc } {
+        not_null(heap, 183, c"multi_heap_get_next_block")
+        assert_valid_block(heap, block)
+        let bytes = block_bytes(block)
+        idf.check(bytes != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
+        let next = block + BLOCK_OVERHEAD + bytes
+        // A pool ends in a block of no bytes.
+        if block_bytes(next) == 0 { 0 } else { next }
+    }
+}
+
+@export("multi_heap_is_free")
+@overflow(wrap)
+pub fn is_free(block: u32) -> bool { provide { idf.Words } { get(block, BLOCK_SIZE) & BLOCK_FREE != 0 } }
+
+@export("multi_heap_malloc_impl")
+@overflow(wrap)
+pub fn malloc(heap: u32, size: u32) -> u32 {
+    provide { idf.Words, Tlsf, idf.Rtos } {
+        if size == 0 || heap == 0 { return 0 }
+        lock(heap)
+        let p = Tlsf.malloc(get(heap, TLSF), size)
+        if p != 0 { now_free(heap, get(heap, FREE) - Tlsf.block_bytes(p) - Tlsf.overhead()) }
+        unlock(heap)
+        p
+    }
+}
+
+@export("multi_heap_free_impl")
+@overflow(wrap)
+pub fn free(heap: u32, p: u32) {
+    provide { idf.Words, Tlsf, Rom, idf.Rtos, idf.Libc } {
+        if heap == 0 || p == 0 { return }
+        assert_valid_block(heap, p - BLOCK_START)
+        lock(heap)
+        set(heap, FREE, get(heap, FREE) + Tlsf.block_bytes(p) + Tlsf.overhead())
+        Tlsf.free(get(heap, TLSF), p)
+        unlock(heap)
+    }
+}
+
+@export("multi_heap_realloc_impl")
+@overflow(wrap)
+pub fn realloc(heap: u32, p: u32, size: u32) -> u32 {
+    provide { idf.Words, Tlsf, Rom, Own, idf.Rtos, idf.Libc } {
+        not_null(heap, 239, c"multi_heap_realloc_impl")
+        if p == 0 { return Own.malloc(heap, size) }
+        assert_valid_block(heap, p - BLOCK_START)
+        if heap == 0 { return 0 }
+        lock(heap)
+        let before = Tlsf.block_bytes(p)
+        let resized = Tlsf.realloc(get(heap, TLSF), p, size)
+        // The block's overhead was counted when it was allocated.
+        if resized != 0 { now_free(heap, get(heap, FREE) + before - Tlsf.block_bytes(resized)) }
+        unlock(heap)
+        resized
+    }
+}
+
+@export("multi_heap_aligned_alloc_impl_offs")
+@overflow(wrap)
+pub fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 {
+    provide { idf.Words, Tlsf, idf.Rtos } {
+        if heap == 0 || size == 0 || alignment == 0 || alignment & (alignment - 1) != 0 { return 0 }
+        lock(heap)
+        let p = Tlsf.memalign(get(heap, TLSF), alignment, size, offset)
+        if p != 0 { now_free(heap, get(heap, FREE) - Tlsf.block_bytes(p) - Tlsf.overhead()) }
+        unlock(heap)
+        p
+    }
+}
+
+@export("multi_heap_aligned_alloc_impl")
+pub fn aligned_alloc(heap: u32, size: u32, alignment: u32) -> u32 { provide { Own } { Own.aligned_alloc_offs(heap, size, alignment, 0) } }
+
+/// The public name, when no poisoning wraps it: C calls the function above here too, with no alias.
+@export("multi_heap_aligned_alloc_offs")
+pub fn public_aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 { provide { Own } { Own.aligned_alloc_offs(heap, size, alignment, offset) } }
+
+/// What `tlsf_check` asks of each block's memory, when poisoning has something to say about it.
+@export("tlsf_check_hook")
+pub fn check_hook(start: u32, size: u32, is_free: bool) -> bool {
+    provide { std.Unsafe, Data, Poisoning } { Poisoning.check_block(start, size, is_free, idf.load(Data.print_errors().raw().to_u32()) != 0) }
+}
+
+@export("multi_heap_check")
+pub fn check(heap: u32, print_errors: bool) -> bool {
+    provide { std.Unsafe, idf.Words, Tlsf, Data, idf.Rtos, idf.Libc } {
+        not_null(heap, 334, c"multi_heap_check")
+        lock(heap)
+        if sdkconfig.HEAP_POISONING_DISABLED == 0 { idf.store(Data.print_errors().raw().to_u32(), if print_errors { 1 } else { 0 }) }
+        let lists = Tlsf.check(get(heap, TLSF))
+        let blocks = Tlsf.check_pool(Tlsf.pool(get(heap, TLSF)))
+        unlock(heap)
+        lists == 0 && blocks == 0
+    }
+}
+
+@export("multi_heap_dump_tlsf")
+pub fn dump_block(p: u32, size: u32, used: i32, user: u32) -> bool {
+    provide { Rom } { let _ = Rom.block(c"Block %p data, size: %d bytes, Free: %s \n", p, size, if used != 0 { c"No" } else { c"Yes" }) }
+    true
+}
+
+@export("multi_heap_dump")
+pub fn dump(heap: u32) {
+    provide { idf.Words, Tlsf, Data, Rom, idf.Rtos, idf.Libc } {
+        not_null(heap, 365, c"multi_heap_dump")
+        lock(heap)
+        let _ = Rom.heading(c"Showing data for heap: %p \n", heap)
+        Tlsf.walk(Tlsf.pool(get(heap, TLSF)), Data.dump_block().raw().to_u32(), 0)
+        unlock(heap)
+    }
+}
+
+@export("multi_heap_free_size_impl")
+pub fn free_size(heap: u32) -> u32 { provide { idf.Words } { if heap == 0 { 0 } else { get(heap, FREE) } } }
+@export("multi_heap_minimum_free_size_impl")
+pub fn minimum_free_size(heap: u32) -> u32 { provide { idf.Words } { if heap == 0 { 0 } else { get(heap, MINIMUM) } } }
+
+/// Counts one block into the `multi_heap_info_t` at `info`.
+@export("multi_heap_get_info_tlsf")
+@overflow(wrap)
+pub fn count_block(p: u32, size: u32, used: i32, info: u32) -> bool {
+    provide { idf.Words } {
+        let kind = if used != 0 { INFO_ALLOCATED_BLOCKS } else { INFO_FREE_BLOCKS }
+        set(info, kind, get(info, kind) + 1)
+        if used == 0 && size > get(info, INFO_LARGEST) { set(info, INFO_LARGEST, size) }
+        set(info, INFO_BLOCKS, get(info, INFO_BLOCKS) + 1)
+    }
+    true
+}
+
+@export("multi_heap_get_info_impl")
+@overflow(wrap)
+pub fn get_info(heap: u32, info: u32) {
+    provide { idf.Words, Tlsf, Data, idf.Rtos, idf.Libc } {
+        let _ = idf.Libc.fill(info, 0, INFO_BYTES)
+        if heap == 0 { return }
+        lock(heap)
+        let tlsf = get(heap, TLSF)
+        Tlsf.walk(Tlsf.pool(tlsf), Data.count_block().raw().to_u32(), info)
+        // A block's own overhead is neither free nor allocated.
+        let overhead = get(info, INFO_ALLOCATED_BLOCKS) * Tlsf.overhead()
+        set(info, INFO_ALLOCATED, get(heap, POOL_BYTES) - Tlsf.control_bytes(tlsf) - get(heap, FREE) - overhead)
+        set(info, INFO_MINIMUM, get(heap, MINIMUM))
+        set(info, INFO_FREE, get(heap, FREE))
+        set(info, INFO_LARGEST, Tlsf.fit(tlsf, get(info, INFO_LARGEST)))
+        unlock(heap)
+    }
+}
+
+@export("multi_heap_walk")
+pub fn walk(heap: u32, walker: u32, user: u32) {
+    provide { idf.Words, Tlsf, idf.Rtos, idf.Libc } {
+        not_null(heap, 433, c"multi_heap_walk")
+        lock(heap)
+        Tlsf.walk(Tlsf.pool(get(heap, TLSF)), walker, user)
+        unlock(heap)
+    }
+}
+
+@export("multi_heap_reset_minimum_free_bytes")
+pub fn reset_minimum(heap: u32) -> u32 {
+    provide { idf.Words, idf.Rtos } {
+        lock(heap)
+        let before = get(heap, MINIMUM)
+        set(heap, MINIMUM, get(heap, FREE))
+        unlock(heap)
+        before
+    }
+}
+
+/// Puts back a minimum [[reset_minimum]] answered, unless the heap has been lower since.
+@export("multi_heap_restore_minimum_free_bytes")
+pub fn restore_minimum(heap: u32, minimum: u32) {
+    provide { idf.Words, idf.Rtos } {
+        lock(heap)
+        if minimum < get(heap, MINIMUM) { set(heap, MINIMUM, minimum) }
+        unlock(heap)
+    }
+}
+
+pub fn root() {}

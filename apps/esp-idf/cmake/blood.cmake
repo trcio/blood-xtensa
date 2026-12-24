@@ -19,14 +19,15 @@ foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
 endforeach()
 
 # blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
-#               [CONFIG <sdkconfig option>...])
+#               [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...])
 #
 # Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
 # uses. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
-# switch, its value for a number.
+# switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
+# Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
 function(blood_replace)
-    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG" ${ARGN})
+    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG;WITHOUT;ALIASES" ${ARGN})
     idf_component_get_property(lib ${arg_COMPONENT} COMPONENT_LIB)
     if(NOT TARGET ${lib})
         message(STATUS "Blood: ${arg_COMPONENT} is not in this app, so ${arg_OBJECT} stays out")
@@ -58,8 +59,9 @@ function(blood_replace)
     # The copy is made here, so an edited source, or a new one, configures again.
     set_property(DIRECTORY ${CMAKE_SOURCE_DIR} APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${files} ${arg_PACKAGE})
     set(text "/// This build's sdkconfig, as far as the port asks for it.\nnamespace sdkconfig;\n\n")
-    # The first five are the shared module's.
-    foreach(option COMPILER_OPTIMIZATION_CHECKS_SILENT LOG_MAXIMUM_LEVEL LOG_COLORS
+    # The first seven are the shared module's.
+    foreach(option COMPILER_OPTIMIZATION_CHECKS_SILENT COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE
+                   COMPILER_OPTIMIZATION_ASSERTIONS_SILENT LOG_MAXIMUM_LEVEL LOG_COLORS
                    ESP_SYSTEM_SINGLE_CORE_MODE ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP ${arg_CONFIG})
         set(value ${CONFIG_${option}})
         if(value STREQUAL "y")
@@ -86,8 +88,16 @@ function(blood_replace)
         string(REGEX MATCHALL "@(export|c_static)\\(\"[^\"]+\"" found "${text}")
         foreach(line ${found})
             string(REGEX REPLACE ".*\"([^\"]+)\"" "\\1" name "${line}")
-            list(APPEND roots -u ${name})
+            if(NOT name IN_LIST arg_WITHOUT)
+                list(APPEND roots -u ${name})
+            endif()
         endforeach()
+    endforeach()
+    # An export starts its own section, .text.<name>.
+    set(aliases)
+    foreach(pair ${arg_ALIASES})
+        string(REGEX MATCH "^(.+)=(.+)$" _ ${pair})
+        list(APPEND aliases --add-symbol ${CMAKE_MATCH_1}=.text.${CMAKE_MATCH_2}:0,function,global)
     endforeach()
     # IDF's own choice between speed and size. Its two debugging levels, -Og and -O0, build for size here:
     # Blood's helpers are inlined at every level, and unoptimized they grow the code tenfold.
@@ -107,7 +117,7 @@ function(blood_replace)
         COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
         COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
-        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${object}
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${aliases} ${object}
         DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package
         COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"
