@@ -87,6 +87,10 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A string literal, not a `const` string, in code that runs with the flash cache off.** A `const` `CStr` is a record in flash, read before the branch that needs it.
 - **C's alias attribute is `ALIASES new=export` in `port.cmake`**, a second symbol at the same address, and `WITHOUT export` leaves out what this configuration's C doesn't define.
 - **A weak reference**, `if (hook != NULL) hook()`, is `@asm(".weak hook ; movi %0, hook") fn hook() -> u32;`, 0 when nothing defines it, and an `@indirect` call.
+- **Ports of one component that share a private header** share a Blood file the same way: `SHARED <file>` in `port.cmake` builds each with its own copy. The MCPWM driver's eight files have `ports/mcpwm_com/mcpwm.blood` for `mcpwm_private.h`, and each can still be swapped alone.
+- **A helper that `linker.lf` names, or that IDF's own names, is `@inline(never)`**: taken in line everywhere, it has no section left and ldgen stops the build. C keeps its `static` functions apart unless they are small, so the same mark on the helpers most exports call made `ports/ledc` 11% smaller.
+- **A struct in `...`** is read a word at a time. One that doesn't fit in the registers left is wholly in memory, so pass over those registers first (`ports/mcpwm_gen`). A struct of up to six words by value, as a named argument, is that many `u32` ones.
+- **`CStr.as_ptr` is not free**: it looks for the string in the thread's arenas, and brings 5 KB of runtime and 1 KB of RAM into the object.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
