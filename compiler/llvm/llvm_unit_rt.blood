@@ -801,7 +801,8 @@ priv fn push_blame_cstr_linkage(mut out: str, bsym: str, text: str, target: Llvm
         out.push("$bsym = $linkage unnamed_addr constant { i32, i32 } { i32 $WASM_COMPACT_BLAME_MAGIC, i32 $fid }, align 4\n")
         return
     }
-    let sec = target_blame_section(target)
+    let named = target_blame_section(target)
+    let sec = if named.len() > 0 { named } else { text_section(target, text) }
     if sec.len() > 0 {
         out.push("$bsym = $linkage unnamed_addr constant [${text.len() + 1} x i8] c\"${llvm_bytes(text)}\\00\", section \"$sec\", align 1\n")
     } else {

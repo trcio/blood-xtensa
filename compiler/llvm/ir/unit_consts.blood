@@ -96,7 +96,8 @@ priv fn const_rows_in_linkage(input: ConstUnitInput, m: BirModule, mut memo: Emi
             texts.push(s.text.clone())
             syms.push(if scoped { names.get_cloned(s.sym) ?? s.sym.clone() } else { s.sym.clone() })
         }
-        push_string_globals(mut rows, StaticStrings { texts, syms })
+        let target = target_from_triple(input.target) ?? fail BodyGap { reason: "unknown const unit target: ${input.target}" }
+        push_string_globals(mut rows, target, StaticStrings { texts, syms })
     }
     if input.side.len() > 0u64 {
         let sides: Vec<(str, ConstSide)> = Vec.with_capacity(input.side.len())

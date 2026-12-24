@@ -590,27 +590,41 @@ pub fn push_cstr_linked(mut out: str, sym: str, text: str, link: str, section: O
 
 pub fn push_cstr_global(mut out: str, sym: str, text: str) { push_cstr_section(mut out, sym, text, Option.None) }
 
+/// Where a string goes on the ESP32: a section of its own, named by its content. LLVM would put all of an
+/// object's strings in one `.rodata.str1.1`, which GNU ld keeps or drops whole, so an image paid for every
+/// message of a driver it calls one function of; gcc gives each function's strings a section. Still
+/// mergeable, so equal strings of two objects are one in the image. `""` on every other target.
+pub fn text_section(target: LlvmTarget, text: str) -> str {
+    if !target_is_esp_idf(target) { return "" }
+    ".rodata.str.${derive_hex64("blood.llvm.text.v1", text)}"
+}
+
 /// A private C string global `sym` holding `text`, as its record.
-pub fn cstr_row(sym: str, text: str) -> EmitRow {
+pub fn cstr_row(sym: str, text: str) -> EmitRow { cstr_row_in(sym, text, "") }
+
+/// [[cstr_row]] in `section`, or where LLVM puts it for `""`.
+pub fn cstr_row_in(sym: str, text: str, section: str) -> EmitRow {
     let line = str_cap_seed(sym.len() + text.len() + 64u64, sym)
     line.push(" = private unnamed_addr constant [")
     line.push_u64(text.len() + 1u64)
     line.push(" x i8] c\"")
     push_llvm_str_bytes(mut line, text)
-    line.push("\\00\", align 1\n")
+    line.push("\\00\"")
+    if section.len() > 0 { line.push(", section \""); line.push(section); line.push("\"") }
+    line.push(", align 1\n")
     EmitRow { kind: RowKind.Named, key: sym.clone(), text: line, local: true }
 }
 
 /// The unit's static strings, one private global each, in text order.
-pub fn push_string_globals(mut rows: Vec<EmitRow>, strings: StaticStrings) {
+pub fn push_string_globals(mut rows: Vec<EmitRow>, target: LlvmTarget, strings: StaticStrings) {
     let n = strings.texts.len()
     if n == 0 { return }
-    if n == 1 { rows.push(cstr_row(strings.syms[0], strings.texts[0])); return }
+    if n == 1 { rows.push(cstr_row_in(strings.syms[0], strings.texts[0], text_section(target, strings.texts[0]))); return }
     let order: Vec<u64> = Vec.with_capacity(n)
     for i in 0..n { order.push(i) }
     order.sort_by(|a: u64, b: u64| -> Ordering { strings.texts[a].cmp(strings.texts[b]) })
     rows.reserve(n)
-    for idx in order { rows.push(cstr_row(strings.syms[idx], strings.texts[idx])) }
+    for idx in order { rows.push(cstr_row_in(strings.syms[idx], strings.texts[idx], text_section(target, strings.texts[idx]))) }
 }
 
 /// Whether `b` stays verbatim inside an LLVM IR quoted string or `c"…"` body:

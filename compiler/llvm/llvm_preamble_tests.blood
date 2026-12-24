@@ -659,15 +659,15 @@ test "Windows 2-operand and variadic _setjmp/_setjmpex stay unrewritten across d
 
 test "push_string_globals sorts stably by byte order across empty, singleton, duplicate, UTF-8, and >256 inputs" {
     let empty_rows: Vec<EmitRow> = []
-    push_string_globals(mut empty_rows, static_strings())
+    push_string_globals(mut empty_rows, .Aarch64MacOs, static_strings())
     assert empty_rows.len() == 0
 
     let one_rows: Vec<EmitRow> = []
-    push_string_globals(mut one_rows, StaticStrings { texts: ["only"], syms: ["@.s0"] })
+    push_string_globals(mut one_rows, .Aarch64MacOs, StaticStrings { texts: ["only"], syms: ["@.s0"] })
     assert one_rows.len() == 1 && one_rows[0].key == "@.s0"
 
     let dup_rows: Vec<EmitRow> = []
-    push_string_globals(mut dup_rows, StaticStrings {
+    push_string_globals(mut dup_rows, .Aarch64MacOs, StaticStrings {
         texts: ["é", "a", "Z", "a", "", "aa", "a"],
         syms: ["@.s0", "@.s1", "@.s2", "@.s3", "@.s4", "@.s5", "@.s6"],
     })
@@ -683,7 +683,7 @@ test "push_string_globals sorts stably by byte order across empty, singleton, du
         syms.push("@.b_${i}")
     }
     let big_rows: Vec<EmitRow> = []
-    push_string_globals(mut big_rows, StaticStrings { texts, syms })
+    push_string_globals(mut big_rows, .Aarch64MacOs, StaticStrings { texts, syms })
     assert big_rows.len() == 320u64
     for b in 0..160u64 {
         let first = 319u64 - (b * 2u64 + 1u64)

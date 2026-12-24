@@ -155,6 +155,25 @@ test "the ESP-IDF runtime unit calls IDF and defines no private function" {
     assert !ir.contains("i64 sub (i64 ptrtoint")
 }
 
+test "on the ESP32 each string has a mergeable section of its own, so the linker drops the ones nothing uses" {
+    let rows: Vec<EmitRow> = []
+    push_string_globals(mut rows, .XtensaEsp32, StaticStrings { texts: ["b", "a", "b"], syms: ["@.s0", "@.s1", "@.s2"] })
+    let section = text_section(.XtensaEsp32, "b")
+    assert section.starts_with(".rodata.str.") && section != text_section(.XtensaEsp32, "a")
+    assert [r.text.contains(", section \"$section\", align 1\n") for r in rows] == [false, true, true]
+    let plain: Vec<EmitRow> = []
+    push_string_globals(mut plain, .Aarch64Linux, StaticStrings { texts: ["b"], syms: ["@.s0"] })
+    assert !plain[0].text.contains("section")
+}
+
+test "an ESP-IDF image keeps one panic function, however many Blood objects it links" {
+    let ir = unit_rt_ir(RtInput { target: "xtensa-esp-unknown-elf", arena_capacity_bytes: 4096, unchecked_bounds: false })?
+    // `weak` and not hidden, so blood.cmake's --localize-hidden leaves it to the linker, and in instruction RAM.
+    assert ir.contains("define weak void @__blood_esp_panic(i32 %kind, ptr %fn_name, i32 %expr_id) #1 section \".iram1.__blood_esp_panic\"")
+    // Its buffer and its texts are its own: they go when it does.
+    assert ir.contains("@__blood_esp_panic_text = internal global") && ir.contains("c\"use_after_free\\00\", section \".rodata.__blood_esp_trap_text\"")
+}
+
 test "an ESP32 C entry takes its body in line, and no other target's does" {
     let m = empty_module()
     m.refs = [tcallee(0xD101)]

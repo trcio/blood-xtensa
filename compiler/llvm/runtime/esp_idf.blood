@@ -8,6 +8,10 @@
 /// counterpart for (`mmap` and its kin, `dlsym`) is defined here, as a refusal.
 namespace compiler;
 
+/// Where the panic function's texts go. In a section of their own they leave the image with the copies of
+/// the function the linker drops: an object's other strings share one section, kept or dropped whole.
+priv const ESP_TRAP_TEXT: str = ".rodata.__blood_esp_trap_text"
+
 /// Bytes a trap message may take, its terminator included. Longer text is cut.
 priv const ESP_PANIC_BYTES: u64 = 192
 
@@ -165,29 +169,37 @@ priv fn push_esp_idf_parking(mut out: str, link: str) {
 /// little stack left or inside a critical section. The helpers are `internal`, never `private`:
 /// Espressif's LLVM (18.1.2 and 22.1.4) defines a `private` function as `.Lname` but calls it through
 /// a literal that says `name`, which no object defines.
+///
+/// An IDF image may link many Blood objects, each with its own runtime. `@__blood_esp_panic` is `weak` and not
+/// hidden, so the linker keeps one for all of them, and what only the others used, the 192-byte buffer included,
+/// goes with them. The one that is kept may serve code that runs with the flash cache off, so the three
+/// functions are in instruction RAM. The names and texts they read are not.
 priv fn push_esp_idf_traps(mut out: str, link: str) {
     out.push("define ${link}void @__blood_blame(ptr %party, ptr %fn_name, i32 %expr_id) cold noinline #0 {\nentry:\n  ret void\n}\n\n")
     out.push("@__blood_esp_panic_text = internal global [$ESP_PANIC_BYTES x i8] zeroinitializer, align 4\n")
     let names = trap_names()
     let rows: Vec<str> = ["ptr @.esp_failure"]
-    for i in 0..names.len() { rows.push("ptr @.trap_str_${i + 1}") }
+    for i in 0..names.len() {
+        rows.push("ptr @.esp_name_${i + 1}")
+        push_cstr_section(mut out, "@.esp_name_${i + 1}", names[i], Option.Some(ESP_TRAP_TEXT))
+    }
     out.push("@__blood_esp_trap_names = internal unnamed_addr constant [${rows.len()} x ptr] [${std.text.join(rows, ", ")}], align 4\n")
     for (sym, text) in [("@.esp_failure", "unhandled failure"), ("@.esp_head", "blood trap: "), ("@.esp_in", " in "), ("@.esp_expr", " (expr "), ("@.esp_end", ")")] {
-        push_cstr_global(mut out, sym, text)
+        push_cstr_section(mut out, sym, text, Option.Some(ESP_TRAP_TEXT))
     }
-    push_ir_fn(mut out, "define internal i32 @__blood_esp_put(i32 %at, ptr %s) cold noinline #0", [
+    push_ir_fn(mut out, "define internal i32 @__blood_esp_put(i32 %at, ptr %s) cold noinline #0 section \".iram1.__blood_esp_put\"", [
         ("entry", ["br label %loop"]),
         ("loop", ["%i = phi i32 [ 0, %entry ], [ %next, %copy ]", "%to = add i32 %at, %i", "%room = icmp ult i32 %to, ${ESP_PANIC_BYTES - 1}", "br i1 %room, label %read, label %done"]),
         ("read", ["%sp = getelementptr inbounds i8, ptr %s, i32 %i", "%b = load i8, ptr %sp, align 1", "%z = icmp eq i8 %b, 0", "br i1 %z, label %done, label %copy"]),
         ("copy", ["%dp = getelementptr inbounds [$ESP_PANIC_BYTES x i8], ptr @__blood_esp_panic_text, i32 0, i32 %to", "store i8 %b, ptr %dp, align 1", "%next = add i32 %i, 1", "br label %loop"]),
         ("done", ["%ep = getelementptr inbounds [$ESP_PANIC_BYTES x i8], ptr @__blood_esp_panic_text, i32 0, i32 %to", "store i8 0, ptr %ep, align 1", "ret i32 %to"]),
     ])
-    push_ir_fn(mut out, "define internal i32 @__blood_esp_put_u32(i32 %at, i32 %v) cold noinline #0", [
+    push_ir_fn(mut out, "define internal i32 @__blood_esp_put_u32(i32 %at, i32 %v) cold noinline #0 section \".iram1.__blood_esp_put_u32\"", [
         ("entry", ["%buf = alloca [12 x i8], align 4", "%last = getelementptr inbounds [12 x i8], ptr %buf, i32 0, i32 11", "store i8 0, ptr %last, align 1", "br label %loop"]),
         ("loop", ["%pos = phi i32 [ 11, %entry ], [ %p1, %loop ]", "%n = phi i32 [ %v, %entry ], [ %q, %loop ]", "%p1 = sub i32 %pos, 1", "%q = udiv i32 %n, 10", "%m = mul i32 %q, 10", "%d = sub i32 %n, %m", "%c = add i32 %d, 48", "%b = trunc i32 %c to i8", "%dp = getelementptr inbounds [12 x i8], ptr %buf, i32 0, i32 %p1", "store i8 %b, ptr %dp, align 1", "%more = icmp ne i32 %q, 0", "br i1 %more, label %loop, label %put"]),
         ("put", ["%s = getelementptr inbounds [12 x i8], ptr %buf, i32 0, i32 %p1", "%r = call i32 @__blood_esp_put(i32 %at, ptr %s)", "ret i32 %r"]),
     ])
-    push_ir_fn(mut out, "define internal void @__blood_esp_panic(i32 %kind, ptr %fn_name, i32 %expr_id) #1", [
+    push_ir_fn(mut out, "define weak void @__blood_esp_panic(i32 %kind, ptr %fn_name, i32 %expr_id) #1 section \".iram1.__blood_esp_panic\"", [
         ("entry", ["store volatile i32 %kind, ptr @__blood_last_trap, align 4", "%p1 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 1", "store volatile i32 %expr_id, ptr %p1, align 4", "%p2 = getelementptr inbounds { i32, i32, ptr, i32 }, ptr @__blood_last_trap, i32 0, i32 2", "store volatile ptr %fn_name, ptr %p2, align 4", "%known = icmp ule i32 %kind, ${names.len()}", "%row = select i1 %known, i32 %kind, i32 0", "%np = getelementptr inbounds [${rows.len()} x ptr], ptr @__blood_esp_trap_names, i32 0, i32 %row", "%name = load ptr, ptr %np, align 4", "%a0 = call i32 @__blood_esp_put(i32 0, ptr @.esp_head)", "%a1 = call i32 @__blood_esp_put(i32 %a0, ptr %name)", "%c0 = load i8, ptr %fn_name, align 1", "%c0u = zext i8 %c0 to i32", "%bare = icmp ult i32 %c0u, 64", "br i1 %bare, label %stop, label %where"]),
         ("where", ["%a2 = call i32 @__blood_esp_put(i32 %a1, ptr @.esp_in)", "%a3 = call i32 @__blood_esp_put(i32 %a2, ptr %fn_name)", "%a4 = call i32 @__blood_esp_put(i32 %a3, ptr @.esp_expr)", "%a5 = call i32 @__blood_esp_put_u32(i32 %a4, i32 %expr_id)", "%a6 = call i32 @__blood_esp_put(i32 %a5, ptr @.esp_end)", "br label %stop"]),
         ("stop", ["call void @esp_system_abort(ptr @__blood_esp_panic_text)", "unreachable"]),
