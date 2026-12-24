@@ -1,0 +1,7 @@
+# The handler i2c_slave.c marks IRAM_ATTR, and the message it keeps in RAM with ESP_DRAM_LOGE.
+[mapping:blood_i2c_slave]
+archive: libesp_driver_i2c.a
+entries:
+    i2c_slave: s_slave_isr_handle_default (noflash)
+    i2c_slave: blood_i2c_slave_tag (noflash)
+    i2c_slave: blood_i2c_slave_wrong_size (noflash)

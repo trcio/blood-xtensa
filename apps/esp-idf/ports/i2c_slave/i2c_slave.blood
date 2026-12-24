@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_i2c/i2c_slave.c, with parts of
+// components/hal/esp32/include/hal/i2c_ll.h.
+
+/// The first of the I2C driver's two slaves: every function `components/esp_driver_i2c/i2c_slave.c` exports on
+/// the ESP32, and its interrupt handler.
+///
+/// What the slave sends waits in a ring buffer, from which the interrupt fills the 32-byte FIFO. What it
+/// receives goes straight to the user's buffer. The ESP32's slave cannot hold the clock, so C's code for that
+/// is left out, with the code for a memory the master writes itself.
+///
+/// One thing differs. When a frame ends before the bytes the user asked for, C reads as many as are still
+/// missing through a buffer of 32 bytes, and writes past its end when there are more. Here only the bytes the
+/// FIFO has are read, and the rest of the user's buffer stays as it was. `layout.c` holds gcc to the numbers
+/// below.
+namespace i2c_slave;
+
+/// `i2c_bus_t`, by byte offset, which `i2c_common.c` makes.
+priv const PORT: u32 = 0
+priv const MUX: u32 = 8
+priv const HAL: u32 = 16
+priv const SDA: u32 = 28
+priv const SCL: u32 = 32
+priv const INTR: u32 = 40
+
+/// The slave, this file's own.
+priv const BUS: u32 = 0
+priv const RX_LOCK: u32 = 4
+priv const TX_LOCK: u32 = 8
+priv const TX_RING: u32 = 12
+/// Bytes in the ring buffer that the interrupt still has to take.
+priv const TO_SEND: u32 = 16
+priv const ON_RECEIVED: u32 = 20
+priv const USER: u32 = 24
+/// The user's buffer, how much of it is filled and how much is not.
+priv const BUFFER: u32 = 28
+priv const RECEIVED: u32 = 32
+priv const MISSING: u32 = 36
+priv const SLAVE_BYTES: u32 = 40
+
+/// A port's registers, from the address in the bus's `HAL`.
+priv const REG_STATUS: u32 = 0x08
+priv const REG_TIMEOUT: u32 = 0x0C
+priv const REG_ADDRESS: u32 = 0x10
+priv const REG_FIFO_CONF: u32 = 0x18
+priv const REG_FIFO: u32 = 0x1C
+priv const REG_INTR_CLEAR: u32 = 0x24
+priv const REG_INTR_ENABLE: u32 = 0x28
+priv const REG_INTR_STATUS: u32 = 0x2C
+priv const REG_SDA_HOLD: u32 = 0x30
+priv const REG_SDA_SAMPLE: u32 = 0x34
+priv const TEN_BITS: u32 = 1 << 31
+priv const INTR_TX_LOW: u32 = 1 << 1
+priv const INTR_COMPLETE: u32 = 1 << 7
+priv const INTR_RX_HIGH: u32 = 1 << 11
+priv const INTR_RECEIVES: u32 = INTR_COMPLETE | INTR_RX_HIGH
+priv const INTR_SLAVE: u32 = 0x883
+/// Where bytes are written to each port's FIFO: its address on the other bus.
+priv const FIFO_WRITE_0: u32 = 0x6001_301C
+priv const FIFO_WRITE_1: u32 = 0x6002_701C
+priv const FIFO_BYTES: u32 = 32
+priv const TIMEOUT_CLOCKS: u32 = 32000
+
+priv const PORTS: i32 = 2
+priv const PADS: u32 = 40
+priv const VALID: u64 = 0xFF_0EFF_FFFF
+/// `I2C_MEM_ALLOC_CAPS`, and the flags of `I2C_INTR_ALLOC_FLAG`.
+priv const CAPS: u32 = if sdkconfig.I2C_ISR_IRAM_SAFE != 0 { 0x804 } else { 0x1000 }
+priv const INTR_FLAGS: u32 = 1 << 8 | 14 | (if sdkconfig.I2C_ISR_IRAM_SAFE != 0 { 1 << 10 } else { 0 })
+priv const TIMEOUT: i32 = 0x107
+
+priv extern service Data {
+    @c_symbol("i2c_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+    @c_symbol("s_slave_isr_handle_default") fn handler() -> std.ffi.CFn<u64>;
+    /// "i2c.slave" and "E %s: I2C TX BUFFER SIZE ERROR\n", in RAM by `linker.lf`.
+    @c_static("blood_i2c_slave_tag", init: [0x2E63_3269, 0x7661_6C73, 0x0000_0065], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_i2c_slave_wrong_size", init: [0x7325_2045, 0x3249_203A, 0x5854_2043, 0x4655_4220, 0x2052_4546, 0x455A_4953, 0x5252_4520, 0x000A_524F],
+        const: true) fn wrong_size() -> std.ffi.Ptr<u32>;
+}
+
+/// A number a C function changes in its caller's variable, FreeRTOS's `BaseType_t` that says a task woke, and
+/// `i2c_slave_rx_done_event_data_t`, the address of the user's buffer.
+@repr(C) @derive(Copy)
+pub struct Count { value: u32 }
+
+priv extern service Driver {
+    fn acquire_bus(port: i32, out: u32, mode: u32) -> i32 = "i2c_acquire_bus_handle";
+    fn release_bus(bus: u32) -> i32 = "i2c_release_bus_handle";
+    fn set_pins(bus: u32) -> i32 = "i2c_common_set_pins";
+    fn deinit_pins(bus: u32) -> i32 = "i2c_common_deinit_pins";
+    fn hal_init(hal: u32) = "i2c_hal_slave_init";
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bits: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn create_semaphore(most: u32, first: u32, kind: u8, caps: u32) -> u32 = "xSemaphoreCreateGenericWithCaps";
+    fn delete_semaphore(semaphore: u32) = "vSemaphoreDeleteWithCaps";
+    fn give_from_isr(semaphore: u32, mut woken: Count) -> i32 = "xQueueGiveFromISR";
+}
+priv const BINARY_SEMAPHORE: u8 = 3
+
+priv extern service Ring {
+    fn create(bytes: u32, kind: u32, caps: u32) -> u32 = "xRingbufferCreateWithCaps";
+    fn delete(ring: u32) = "vRingbufferDeleteWithCaps";
+    fn send(ring: u32, from: u32, bytes: i32, ticks: u32) -> i32 = "xRingbufferSend";
+    fn receive_from_isr(ring: u32, mut bytes: Count, most: u32) -> u32 = "xRingbufferReceiveUpToFromISR";
+    fn return_from_isr(ring: u32, item: u32, mut woken: Count) = "vRingbufferReturnItemFromISR";
+}
+priv const RING_BYTES: u32 = 2
+
+priv extern service Callback { @indirect fn on_received(callback: u64, slave: u32, buffer: Count, user: u32) -> bool; }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"i2c.slave", func, line, text)
+    code
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+/// The address of one of a bus's registers.
+@inline(always) @overflow(wrap)
+priv fn reg(bus: u32, register: u32) -> u32 needs { std.Unsafe } { get(bus, HAL) + register }
+
+/// Moves up to `most` received bytes to the user's buffer. Reading the FIFO directly can lose bytes, as its
+/// pointer may jump, so each goes through the read that IDF has for the registers with that fault.
+@inline(always) @overflow(wrap)
+priv fn take_received(slave: u32, bus: u32) needs { std.Unsafe, Driver } {
+    let there = idf.reg_read(reg(bus, REG_STATUS)) >> 8 & 0x3F
+    let missing = get(slave, MISSING)
+    let bytes = if missing < there { missing } else { there }
+    let to = get(slave, BUFFER) + get(slave, RECEIVED)
+    for i in 0..bytes {
+        let word = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(reg(bus, REG_FIFO)) } else { Driver.dport_read(reg(bus, REG_FIFO)) }
+        idf.store_u8(to + i, word)
+    }
+    set(slave, RECEIVED, get(slave, RECEIVED) + bytes)
+    set(slave, MISSING, missing - bytes)
+}
+
+/// The master has ended the frame. Without a callback nobody is told, and as in C the next [[receive]] waits
+/// for ever.
+@inline(always)
+priv fn on_complete(slave: u32, bus: u32, mut woken: Count) needs { std.Unsafe, Driver, Callback } {
+    take_received(slave, bus)
+    let on_received = get(slave, ON_RECEIVED)
+    if on_received == 0 { return }
+    let _ = Callback.on_received(on_received.to_u64(), slave, Count { value: get(slave, BUFFER) }, get(slave, USER))
+    let _ = Driver.give_from_isr(get(slave, RX_LOCK), mut woken)
+    idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_RECEIVES)
+}
+
+/// The FIFO is running out: fills it from the ring buffer, and stops when that has given everything.
+@inline(always) @overflow(wrap)
+priv fn on_tx_low(slave: u32, bus: u32, mut woken: Count) needs { std.Unsafe, Data, Ring, idf.Rtos, idf.Early } {
+    let room = FIFO_BYTES - (idf.reg_read(reg(bus, REG_STATUS)) >> 18 & 0x3F)
+    let size = Count { value: 0 }
+    let item = Ring.receive_from_isr(get(slave, TX_RING), mut size, room)
+    let bytes = size.value
+    if item != 0 {
+        let fifo = if get(bus, PORT) == 0 { FIFO_WRITE_0 } else { FIFO_WRITE_1 }
+        for i in 0..bytes { idf.reg_write(fifo, idf.load_u8(item + i)) }
+        Ring.return_from_isr(get(slave, TX_RING), item, mut woken)
+    }
+    if bytes > get(slave, TO_SEND) {
+        idf.ram_error(Data.wrong_size().raw().to_u32(), Data.tag().raw().to_u32())
+        return
+    }
+    idf.enter(bus + MUX)
+    set(slave, TO_SEND, get(slave, TO_SEND) - bytes)
+    idf.exit(bus + MUX)
+    if get(slave, TO_SEND) == 0 { idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_TX_LOW) }
+}
+
+@export("s_slave_isr_handle_default")
+pub fn isr_handle_default(slave: u32) {
+    provide { std.Unsafe, Data, Driver, Ring, idf.Rtos, idf.Early } { provide { Callback } {
+        let bus = get(slave, BUS)
+        let woken = Count { value: 0 }
+        let active = idf.reg_read(reg(bus, REG_INTR_STATUS))
+        idf.reg_write(reg(bus, REG_INTR_CLEAR), active)
+        if active & INTR_RX_HIGH != 0 { take_received(slave, bus) }
+        if active & INTR_COMPLETE != 0 { on_complete(slave, bus, mut woken) }
+        if active & INTR_TX_LOW != 0 { on_tx_low(slave, bus, mut woken) }
+        if woken.value == 1 { Driver.switch_after_isr() }
+    } }
+}
+
+@inline
+priv fn valid(pad: u32) -> bool { pad < PADS && VALID >> pad.to_u64() & 1 != 0 }
+
+/// `i2c_slave_config_t`: `address` is a `uint16_t`, and padding after it.
+@repr(C) @derive(Copy)
+pub struct Config { port: i32, sda: u32, scl: u32, clock: u32, depth: u32, address: u32, ten_bits: u32, priority: u32, flags: u32 }
+
+/// The address as the register has it. Ten bits go out as two bytes, and so they lie there: the top two behind
+/// `11110`, then the low eight.
+@inline @overflow(wrap)
+priv fn address_word(c: Config) -> u32 {
+    let address = c.address & 0xFFFF
+    if c.ten_bits == 0 { address & 0x7FFF } else { TEN_BITS | (address & 0xFF) << 7 | (address & 0x300) >> 8 | 0x78 }
+}
+
+@overflow(wrap)
+priv fn set_up(slave: u32, c: Config) -> i32 needs { std.Unsafe, Data, Driver, Ring, idf.Rtos, idf.Log } {
+    let acquired = Driver.acquire_bus(c.port, slave + BUS, 1)
+    if acquired != idf.OK { return refuse(acquired, c"i2c_new_slave_device", 204, c"I2C bus acquire failed") }
+    let bus = get(slave, BUS)
+    set(bus, SCL, c.scl)
+    set(bus, SDA, c.sda)
+    let pins = Driver.set_pins(bus)
+    if pins != idf.OK { return refuse(pins, c"i2c_new_slave_device", 220, c"i2c slave set pins failed") }
+    set(slave, TX_RING, Ring.create(c.depth, RING_BYTES, CAPS))
+    if get(slave, TX_RING) == 0 { return refuse(idf.INVALID_STATE, c"i2c_new_slave_device", 223, c"ringbuffer create failed") }
+    set(slave, RX_LOCK, Driver.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    if get(slave, RX_LOCK) == 0 { return refuse(idf.NO_MEM, c"i2c_new_slave_device", 226, c"No memory for binary semaphore") }
+    set(slave, TX_LOCK, Driver.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    if get(slave, TX_LOCK) == 0 { return refuse(idf.NO_MEM, c"i2c_new_slave_device", 228, c"No memory for binary semaphore") }
+    let priority = if c.priority != 0 { 1u32 << (c.priority & 31) } else { 0 }
+    let source = idf.load_u8(Data.signals().raw().to_u32() + 6 * get(bus, PORT) + 5)
+    let installed = Driver.intr_alloc(source, INTR_FLAGS | priority, reg(bus, REG_INTR_STATUS), INTR_SLAVE, std.ffi.CFn.raw(Data.handler()).to_u32(), slave, bus + INTR)
+    if installed != idf.OK { return refuse(installed, c"i2c_new_slave_device", 237, c"install i2c slave interrupt failed") }
+    idf.enter_from_task(bus + MUX)
+    idf.reg_write(reg(bus, REG_INTR_CLEAR), INTR_SLAVE)
+    Driver.hal_init(bus + HAL)
+    idf.reg_field(reg(bus, REG_ADDRESS), TEN_BITS | 0x7FFF, address_word(c))
+    // Half the FIFO, either way: to send in bits 5 to 9, to receive in bits 0 to 4 and, for its second threshold, 14 to 19.
+    idf.reg_field(reg(bus, REG_FIFO_CONF), 31 << 5 | 63 << 14 | 31, 16 << 5 | 16 << 14 | 16)
+    idf.reg_field(reg(bus, REG_SDA_HOLD), 0x3FF, 10)
+    idf.reg_field(reg(bus, REG_SDA_SAMPLE), 0x3FF, 10)
+    idf.reg_field(reg(bus, REG_TIMEOUT), 0xF_FFFF, TIMEOUT_CLOCKS)
+    idf.exit_from_task(bus + MUX)
+    idf.OK
+}
+
+/// `i2c_slave_bus_destroy`.
+priv fn destroy(slave: u32) needs { std.Unsafe, Driver, Ring, idf.Libc } {
+    let bus = get(slave, BUS)
+    if bus != 0 {
+        idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_SLAVE)
+        let _ = Driver.deinit_pins(bus)
+        let _ = Driver.release_bus(bus)
+    }
+    if get(slave, RX_LOCK) != 0 { Driver.delete_semaphore(get(slave, RX_LOCK)) }
+    if get(slave, TX_LOCK) != 0 { Driver.delete_semaphore(get(slave, TX_LOCK)) }
+    if get(slave, TX_RING) != 0 { Ring.delete(get(slave, TX_RING)) }
+    idf.Libc.free(slave)
+}
+
+@export("i2c_new_slave_device")
+pub fn new_slave_device(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Ring, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 { Driver.log_level(c"i2c.slave", idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"i2c_new_slave_device", 189, c"invalid argument") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"i2c_new_slave_device", 189, c"invalid argument") }
+        let c = given.read_unchecked()
+        if !valid(c.sda) || !valid(c.scl) { return refuse(idf.INVALID_ARG, c"i2c_new_slave_device", 190, c"invalid SDA/SCL pin number") }
+        if c.port < -1 || c.port >= PORTS { return refuse(idf.INVALID_ARG, c"i2c_new_slave_device", 194, c"invalid i2c port number") }
+        if c.depth == 0 { return refuse(idf.INVALID_ARG, c"i2c_new_slave_device", 195, c"invalid SCL speed") }
+        let slave = idf.Libc.calloc(1, SLAVE_BYTES, CAPS)
+        if slave == 0 { return refuse(idf.NO_MEM, c"i2c_new_slave_device", 202, c"no memory for i2c slave bus") }
+        let ready = set_up(slave, c)
+        if ready != idf.OK {
+            destroy(slave)
+            return ready
+        }
+        let _ = idf.give(get(slave, RX_LOCK))
+        let _ = idf.give(get(slave, TX_LOCK))
+        idf.store(out, slave)
+        idf.OK
+    }
+}
+
+@export("i2c_del_slave_device")
+pub fn del_slave_device(slave: u32) -> i32 {
+    provide { std.Unsafe, Driver, Ring, idf.Libc, idf.Log } {
+        if slave == 0 { return refuse(idf.INVALID_ARG, c"i2c_del_slave_device", 325, c"i2c slave not initialized") }
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 { idf.Log.number(idf.DEBUG, c"i2c.slave", c"D (%lu) %s: del i2c bus(%d)\n", idf.Log.timestamp(), c"i2c.slave", get(get(slave, BUS), PORT)) }
+        destroy(slave)
+        idf.OK
+    }
+}
+
+/// Puts bytes in line for the master to read.
+@export("i2c_slave_transmit")
+@overflow(wrap)
+pub fn transmit(slave: u32, from: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Ring, idf.Rtos, idf.Semaphore, idf.Log } {
+        if slave == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_transmit", 334, c"i2c slave not initialized") }
+        if from == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_transmit", 335, c"invalid data buffer") }
+        let bus = get(slave, BUS)
+        // `pdMS_TO_TICKS`, in 32 bits as FreeRTOS has it.
+        let ticks = if ms == -1 { idf.FOREVER } else { ms.to_u32() * sdkconfig.FREERTOS_HZ / 1000 }
+        if idf.Semaphore.take(get(slave, TX_LOCK), ticks) != idf.TRUE { return refuse(TIMEOUT, c"i2c_slave_transmit", 341, c"transmit timeout") }
+        let sent = Ring.send(get(slave, TX_RING), from, bytes, ticks) == idf.TRUE
+        if sent {
+            idf.enter_from_task(bus + MUX)
+            set(slave, TO_SEND, get(slave, TO_SEND) + bytes.to_u32())
+            idf.reg_set(reg(bus, REG_INTR_ENABLE), INTR_TX_LOW)
+            idf.exit_from_task(bus + MUX)
+        } else {
+            let _ = refuse(idf.INVALID_STATE, c"i2c_slave_transmit", 342, c"no space in ringbuffer")
+        }
+        let _ = idf.give(get(slave, TX_LOCK))
+        if sent { idf.OK } else { idf.INVALID_STATE }
+    }
+}
+
+/// Takes the next frame into the user's buffer. The callback says when it is there.
+@export("i2c_slave_receive")
+pub fn receive(slave: u32, to: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, idf.Semaphore, idf.Log } {
+        if slave == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_receive", 354, c"i2c slave not initialized") }
+        if to == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_receive", 355, c"invalid data buffer") }
+        if sdkconfig.I2C_ISR_IRAM_SAFE != 0 && !idf.internal(to) { return refuse(idf.INVALID_ARG, c"i2c_slave_receive", 358, c"buffer must locate in internal RAM if IRAM_SAFE is enabled") }
+        let bus = get(slave, BUS)
+        let _ = idf.Semaphore.take(get(slave, RX_LOCK), idf.FOREVER)
+        set(slave, BUFFER, to)
+        set(slave, MISSING, bytes)
+        set(slave, RECEIVED, 0)
+        // What the bus did before this does not count.
+        idf.reg_write(reg(bus, REG_INTR_CLEAR), INTR_RECEIVES)
+        idf.reg_set(reg(bus, REG_INTR_ENABLE), INTR_RECEIVES)
+        idf.OK
+    }
+}
+
+@export("i2c_slave_register_event_callbacks")
+pub fn register_event_callbacks(slave: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if slave == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_register_event_callbacks", 422, c"i2c slave handle not initialized") }
+        if callbacks == 0 { return refuse(idf.INVALID_ARG, c"i2c_slave_register_event_callbacks", 423, c"invalid argument") }
+        let on_received = idf.load(callbacks)
+        if sdkconfig.I2C_ISR_IRAM_SAFE != 0 {
+            if on_received != 0 && !idf.in_iram(on_received) { return refuse(idf.INVALID_ARG, c"i2c_slave_register_event_callbacks", 432, c"i2c receive done callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"i2c_slave_register_event_callbacks", 435, c"user context not in internal RAM") }
+        }
+        set(slave, ON_RECEIVED, on_received)
+        set(slave, USER, user)
+        idf.OK
+    }
+}
+
+pub fn root() {}
