@@ -75,7 +75,7 @@ priv const CONFIG_KEY: u32 = 8
 priv const CAP_8BIT: u32 = 1 << 2
 priv const CAP_INTERNAL: u32 = 1 << 11
 priv const PRIORITIES: u32 = 25
-priv const ANY_CORE: u32 = 0x7FFF_FFFF
+priv const ANY_CORE: u32 = if sdkconfig.FREERTOS_SMP != 0 { 0xFFFF_FFFF } else { 0x7FFF_FFFF }
 priv const DEFAULT_CORE: u32 = if sdkconfig.PTHREAD_DEFAULT_CORE_0 != 0 { 0 } else if sdkconfig.PTHREAD_DEFAULT_CORE_1 != 0 { 1 } else { ANY_CORE }
 priv const TICK_MS: i64 = (1000 / sdkconfig.FREERTOS_HZ).to_i64()
 priv const CLOCK_REALTIME: u32 = 1

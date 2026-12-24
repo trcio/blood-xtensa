@@ -28,7 +28,12 @@ _Static_assert(sizeof(pthread_t) == 4 && sizeof(pthread_mutex_t) == 4 && (unsign
 _Static_assert(sizeof(_lock_t) == 4 && sizeof(pthread_key_t) == 4, "the file's own state");
 _Static_assert(sizeof(struct timespec) == 16 && sizeof(time_t) == 8 && offsetof(struct timespec, tv_nsec) == 8 && CLOCK_REALTIME == 1, "struct timespec");
 _Static_assert(sizeof(portMUX_TYPE) == 8 && portMUX_FREE_VAL == 0xB33FFFFF, "portMUX_TYPE");
-_Static_assert(sizeof(StackType_t) == 1 && configMAX_PRIORITIES == 25 && tskNO_AFFINITY == 0x7FFFFFFF, "tasks");
+#if CONFIG_FREERTOS_SMP
+#define ANY_CORE 0xffffffff
+#else
+#define ANY_CORE 0x7fffffff
+#endif
+_Static_assert(sizeof(StackType_t) == 1 && configMAX_PRIORITIES == 25 && (unsigned)tskNO_AFFINITY == ANY_CORE, "tasks");
 #if CONFIG_PTHREAD_DEFAULT_CORE_0
 _Static_assert(CONFIG_PTHREAD_TASK_CORE_DEFAULT == 0, "the default core");
 #elif CONFIG_PTHREAD_DEFAULT_CORE_1

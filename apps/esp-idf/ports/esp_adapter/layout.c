@@ -139,6 +139,11 @@ _Static_assert(ESP_WIFI_OS_ADAPTER_VERSION == 8 && ESP_WIFI_OS_ADAPTER_MAGIC == 
 _Static_assert(OSI_FUNCS_TIME_BLOCKING == 0xffffffff && portMAX_DELAY == 0xffffffff, "waits");
 _Static_assert(MALLOC_CAP_8BIT == 4 && MALLOC_CAP_DMA == 8 && MALLOC_CAP_SPIRAM == 1024 && MALLOC_CAP_INTERNAL == 2048 && MALLOC_CAP_DEFAULT == 4096, "heap");
 _Static_assert(PERIPH_WIFI_MODULE == 25 && PHY_MODEM_WIFI == 1 && COEX_STATUS_GET_WIFI_BITMAP == 1, "modules");
-_Static_assert(configMAX_PRIORITIES == 25 && tskNO_AFFINITY == 0x7FFFFFFF, "tasks");
+#if CONFIG_FREERTOS_SMP
+#define ANY_CORE 0xffffffff
+#else
+#define ANY_CORE 0x7fffffff
+#endif
+_Static_assert(configMAX_PRIORITIES == 25 && (unsigned)tskNO_AFFINITY == ANY_CORE, "tasks");
 _Static_assert(queueQUEUE_TYPE_BASE == 0 && queueQUEUE_TYPE_MUTEX == 1 && queueQUEUE_TYPE_RECURSIVE_MUTEX == 4 && queueSEND_TO_FRONT == 1, "queues");
 _Static_assert(offsetof(wifi_static_queue_t, storage) == 4 && sizeof(wifi_static_queue_t) == 8, "wifi_static_queue_t");

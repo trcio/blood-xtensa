@@ -31,7 +31,7 @@ priv const WIFI_MODULE: u32 = 25
 priv const PHY_FOR_WIFI: u32 = 1
 priv const COEX_WIFI_STATUS: u32 = 1
 priv const PRIORITIES: i32 = 25
-priv const ANY_CORE: u32 = 0x7FFF_FFFF
+priv const ANY_CORE: u32 = if sdkconfig.FREERTOS_SMP != 0 { 0xFFFF_FFFF } else { 0x7FFF_FFFF }
 
 priv extern service Table {
     @c_static("g_wifi_osi_funcs", init: [
