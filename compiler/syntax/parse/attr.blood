@@ -63,14 +63,38 @@ priv fn c_static_item(tree: Surface, id: SurfaceExprId, at: u32) -> StaticItem f
     fail parse_gap(at, "@c_static's `init` holds 32-bit words written as number literals, and C symbols written as strings")
 }
 
+/// The option `key: true` or `key: "text"` of an `@c_static` or `@export`, as written: `Option.Some` of the
+/// spelling, quotes and all. The one reader both attributes share.
+pub fn c_link_option(tree: Surface, arg: SurfaceAttrArg) -> Option<str> {
+    let i = arg.value.index()
+    if i < tree.exprs.len() && tree.exprs[i].kind is SurfaceExprKind.Lit { spelling } { Option.Some(spelling.clone()) } else { Option.None }
+}
+
+/// Reads one link option into `link`. The error says what is wrong with it, in terms of `attr`.
+pub fn c_link_read(attr: str, key: str, written: Option<str>, mut link: CLink) -> Option<str> {
+    let text = written ?? return Option.Some("@$attr's `$key` takes a literal")
+    if key == "section" {
+        if link.section != "" { return Option.Some("@$attr names its `section` once") }
+        let name: str = if is_plain_quoted(text) { text[1u64..text.len - 1].clone() } else { "" }
+        if !c_section_ok(name) { return Option.Some("@$attr's `section` is a linker section in quotes, such as \".rtc.data\"") }
+        return Option.Some("@$attr's `section` isn't built yet")
+    }
+    if text != "true" { return Option.Some("@$attr's `$key` takes only `true`; leave it out otherwise") }
+    if key == "const" { return Option.Some("@$attr's `const` isn't built yet") }
+    if key == "weak" { return Option.Some("@$attr's `weak` isn't built yet") }
+    if key == "variadic" { return Option.Some("@$attr's `variadic` isn't built yet") }
+    Option.Some("@$attr has no option `$key`")
+}
+
 /// `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: the `@c_symbol` binding whose address
-/// defines a writable object of those words ([[ffi_static_symbol]]). C sees it as `name`.
+/// defines a writable object of those words ([[ffi_static_symbol]]). C sees it as `name`. `section` and
+/// `const` may follow ([[CLink]]).
 priv fn parse_c_static(tree: Surface, a: SurfaceAttr) -> str fails { Rejected } {
     let at = a.span.lo
-    if a.args.len() != 2 || a.args[0].key != "" || a.args[1].key != "init" { fail parse_gap(at, "@c_static takes a name and its words: @c_static(\"s_ctx\", init: [0; 16])") }
+    if a.args.len() < 2 || a.args[0].key != "" || a.args[1].key != "init" { fail parse_gap(at, "@c_static takes a name and its words: @c_static(\"s_ctx\", init: [0; 16])") }
     let ni = a.args[0].value.index()
     let raw: str = if ni < tree.exprs.len() && tree.exprs[ni].kind is SurfaceExprKind.Lit { spelling } && is_plain_quoted(spelling) { spelling[1u64..spelling.len - 1].clone() } else { "" }
-    if !c_symbol_ok(raw) || raw.contains(C_STATIC_MARK) { fail parse_gap(at, "@c_static expects a C symbol name first") }
+    if !c_symbol_ok(raw) || raw.contains(C_STATIC_MARK) || raw.contains(C_LINK_MARK) { fail parse_gap(at, "@c_static expects a C symbol name first") }
     let items: Vec<StaticItem> = []
     let vi = a.args[1].value.index()
     if vi < tree.exprs.len() {
@@ -81,7 +105,13 @@ priv fn parse_c_static(tree: Surface, a: SurfaceAttr) -> str fails { Rejected } 
         }
     }
     if items.len() == 0 || items.len() > C_STATIC_MAX_WORDS { fail parse_gap(at, "@c_static's `init` is a list of 1 to $C_STATIC_MAX_WORDS items, `[w0, w1]` or `[0; n]`") }
-    ffi_binding_spell(FfiBinding.Address, ffi_static_symbol(raw, items))
+    let link = CLink {}
+    for i in 2..a.args.len() {
+        let key = a.args[i].key
+        if key != "section" && key != "const" { fail parse_gap(at, "@c_static takes `section` and `const` after its words") }
+        if c_link_read("c_static", key, c_link_option(tree, a.args[i]), mut link) is Option.Some(why) { fail parse_gap(at, why) }
+    }
+    ffi_binding_spell(FfiBinding.Address, ffi_static_symbol(c_link_spell(raw, link), items))
 }
 
 /// Scan an extern op's attributes for `@objc("sel:")`, `@objc_super("sel:")`, `@objc_class("Cls")`,

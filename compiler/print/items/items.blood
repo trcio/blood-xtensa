@@ -538,7 +538,14 @@ priv fn item_fn(d: blood.Def, p: blood.Presentation, name: str, f: blood.DefFn, 
     target_features_attr(mut o, f.target_features)?
     if f.export_name is Option.Some(value) {
         if f.signal_safe { put_word_attr("c_fn", "${quoted_item(value)}, signal_safe: true", mut o) }
-        else { put_str_attr("export", value, mut o) }
+        else if blood.c_link_plain(f.link) { put_str_attr("export", value, mut o) }
+        else {
+            let text = quoted_item(value)
+            if f.link.section != "" { text.push(", section: ${quoted_item(f.link.section)}") }
+            if f.link.weak { text.push(", weak: true") }
+            if f.link.variadic { text.push(", variadic: true") }
+            put_word_attr("export", text, mut o)
+        }
     }
     put(mut o, "${keyword_text(blood.Keyword.Fn)} ${escape_ident(name)}"); item_generics(d, p, f.type_params, tp_base, mut o)?
     let has_from = f.from_clause.rows.len() > 0

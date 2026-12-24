@@ -283,7 +283,8 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     if eff_mask != 0u16 { body_def.attr_group = 16u16 + eff_mask }
     body_def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
-    if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
+    if input.function.export_name is .Some(spelled) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
+        let c_name = blood.c_link_name(spelled)
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
         let need = unit_export_need(input, run.ctx.f, c_name)?

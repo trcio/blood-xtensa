@@ -265,7 +265,7 @@ priv fn collect_unit_c_decls_with_own_isa(m: BirModule, target: LlvmTarget, isa:
 /// and the linker keeps one. All zeros go to `.bss`.
 pub fn c_static_row(symbol: str) -> Option<EmitRow> {
     let at = symbol.find(blood.C_STATIC_MARK) ?? return Option.None
-    let name = symbol[0..at]
+    let name = blood.c_link_name(symbol)
     let spec: str = symbol[at + blood.C_STATIC_MARK.len..symbol.len()].clone()
     let body: str = if spec.starts_with("z") { "[${spec[1..spec.len()]} x i32] zeroinitializer" } else {
         let items: Vec<str> = [ if w.starts_with("$$") { "i32 ptrtoint (ptr @${w[1..w.len()]} to i32)" } else { "i32 ${std.num.parse_u64_radix(w, 16u8) ?? 0u64}" } for w in spec.split(".") ]

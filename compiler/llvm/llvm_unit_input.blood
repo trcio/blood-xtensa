@@ -362,7 +362,8 @@ pub fn verify_unit_input(input: UnitInput) fails { BodyGap } {
     let has_derived: bool = false
     claim_fn_syms_set(mut seen_syms, mut seen_names, mut has_derived, input.self_sym)?
     check_unit_body_invariants(input, n_tys)?
-    if input.function.export_name is Option.Some(c_name) {
+    if input.function.export_name is Option.Some(spelled) {
+        let c_name = blood.c_link_name(spelled)
         try { check_export_signature(nominal_unit_module(input.types, input.structs, input.enums, 1), input.function, c_name)? } catch {
             ExportFault { reason } => fail BodyGap { reason }
         }

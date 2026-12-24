@@ -137,6 +137,7 @@ priv fn a64l_export_pass(m: BirModule, mut memo: AbiMemo, ty: u32, layout: TypeL
 priv fn a64l_export_gate(m: BirModule, mut memo: AbiMemo, f: BirFunction, name: str, target: Arm64Target) fails { NativeGap } {
     // Its traps must be the bare `llvm.trap()` and its entry `hidden`, which only LLVM emits.
     if f.signal_safe { fail NativeGap.Call(.ExportGate("a signal_safe @c_fn lowers through LLVM")) }
+    if f.export_name is .Some(name) && !blood.c_link_plain(blood.c_link_of(name)) { fail NativeGap.Call(.ExportGate("an @export with link options lowers through LLVM")) }
     let on: LlvmTarget = if target is .AppleArm64 { .Aarch64MacOs } else { .Aarch64Linux }
     let plan = try { classify_export_signature(m, f, name)? } catch {
         ExportFault { reason } => fail NativeGap.Call(.ExportGate(reason))

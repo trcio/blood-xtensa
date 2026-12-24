@@ -468,7 +468,7 @@ priv fn native_image(m: BirModule, defs: Vec<u32>, syms: Vec<AsmSymbol>, on: Llv
             native_lookup_sym(mut c, syms, d)
         }
         let name = if c.x86() { x64_symbol(m, move supplied, d) } else {
-            let label = supplied ?? (f.export_name.clone() ?? continue)
+            let label = supplied ?? blood.c_link_name(f.export_name ?? continue)
             arm64_symbol(target, label)
         }
         symbols.push(ObjSymDef { name, kind: .Global, section: .Text, at })

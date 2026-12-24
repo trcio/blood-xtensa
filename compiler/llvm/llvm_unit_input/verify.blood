@@ -615,7 +615,8 @@ priv fn check_batch_unit_in(input: UnitInput, tables: UnitTableCheck, callees: V
     if !rt.defs.contains(self_def) {
         claim_batch_local(mut seen_syms, mut seen_names, mut fail_by_def, mut fail_by_sym, mut has_derived, rt, tables.const_syms, rec)?
     }
-    if f.export_name is Option.Some { value: c_name } {
+    if f.export_name is Option.Some { value: spelled } {
+        let c_name = blood.c_link_name(spelled)
         try { check_export_signature(export_mod, f, c_name)? } catch {
             ExportFault { reason } => fail BodyGap { reason }
         }

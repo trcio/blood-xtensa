@@ -67,6 +67,9 @@ pub struct DefFn {
     /// `@inline(never)`: keep the function out of line (emits `noinline` without `cold`, retaining loop `align 64`, and is never mirrored or spliced as a leaf).
     inline_never: bool = false
     export_name: Option<str> = Option<str>.None
+    /// `@export("sym", section: .., weak: true, variadic: true)`: how the C entry links. Set only
+    /// beside `export_name`; the emitter reads it back out of the name ([[c_link_spell]]).
+    link: CLink = CLink {}
     intrinsic: Option<str> = Option<str>.None
     /// `@target(os = ..)` on an `@export`/`@c_fn`: the OSes the C entry exists on, one bit per
     /// `TARGET_OS_WORDS` row (`255` is every OS). `Emit` cuts the body to a trap on any other.

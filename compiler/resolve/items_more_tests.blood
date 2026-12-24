@@ -1527,3 +1527,18 @@ test "items more: @derive on refined type gives DeriveAttr and format_show spans
     }
     assert spans.len() == 2u64 && spans[0] == "$$p" && spans[1] == "q"
 }
+
+/// The options `@export` and `@c_static` share are read in one place ([[blood.c_link_read]]).
+test "items more @export refuses unknown, malformed and repeated link options" {
+    for bad in [
+        "namespace app; @export(\"f\", colour: true) pub fn f() {}",
+        "namespace app; @export(\"f\", weak: false) pub fn f() {}",
+        "namespace app; @export(\"f\", section: rtc) pub fn f() {}",
+        "namespace app; @export(\"f\", section: \"a b\") pub fn f() {}",
+        "namespace app; @export(\"f\", const: true) pub fn f() {}",
+        "namespace app; @c_fn(\"f\", weak: true) fn f() {}",
+        "namespace app; @export(\"K\", weak: true) pub const K: u32 = 1",
+    ] {
+        assert try { let _ = spec_resolve(bad, spec_names([]))?; false } catch { _ => true }
+    }
+}

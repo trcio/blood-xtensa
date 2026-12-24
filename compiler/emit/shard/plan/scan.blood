@@ -228,7 +228,7 @@ priv fn emit_target_reach_scan(
     refs: Vec<Option<blood.link.DefRef>>,
     target: Option<compiler.LlvmTarget>,
 ) -> TargetReachScan {
-    let export_name = f.export_name.clone()
+    let export_name: Option<str> = match f.export_name { Option.Some(name) => Option.Some(blood.c_link_name(name)), Option.None => Option.None }
     let c_syms: Vec<str> = []
     let seen_c = Set.new<str>()
     let live_opt = match target {

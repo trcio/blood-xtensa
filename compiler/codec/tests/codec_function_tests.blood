@@ -965,3 +965,34 @@ test "decode_projected matches decode for service and trait with defaults" {
         assert encode(proj)? == raw
     }
 }
+
+/// An `@export`'s link options travel inside its name, behind the extension byte's link bit: no
+/// other function's bytes move, and the options stay out of `iface_stem`.
+test "an @export's link options round-trip beside its name and leave a plain export's bytes alone" {
+    let link = blood.CLink { section: ".rtc.text", constant: true, weak: true, variadic: true }
+    let spelled = blood.c_link_spell("wake_stub", link)
+    assert spelled == "wake_stub$$link$$cwv$$.rtc.text" && blood.c_symbol_ok(spelled)
+    assert blood.c_link_name(spelled) == "wake_stub" && blood.c_link_of(spelled) == link
+    let stored = blood.ffi_static_symbol(spelled, [blood.StaticItem.Word { value: 7u32 }])
+    assert blood.c_link_name(stored) == "wake_stub" && blood.c_link_of(stored) == link
+    assert blood.c_link_spell("plain", blood.CLink {}) == "plain" && blood.c_link_plain(blood.c_link_of("plain"))
+    let plain = fn_unit_def()
+    plain.kind = match plain.kind {
+        blood.DefKind.Fn { func } => blood.DefKind.Fn { func: blood.DefFn { export_name: Option<str>.Some { value: "wake_stub" }, ..func.clone() } }
+        other => other.clone()
+    }
+    let base = decode(encode(plain)?.view_of())?
+    assert match base.kind { blood.DefKind.Fn { func } => blood.c_link_plain(func.link), _ => false }
+    for options in [link, blood.CLink { weak: true }, blood.CLink { section: "init_fn" }] {
+        assert blood.c_link_of(blood.c_link_spell("f", options)) == options
+        let linked = plain.clone()
+        linked.kind = match linked.kind {
+            blood.DefKind.Fn { func } => blood.DefKind.Fn { func: blood.DefFn { link: options.clone(), ..func.clone() } }
+            other => other.clone()
+        }
+        let bytes = encode(linked)?
+        let back = decode(bytes.view_of())?
+        assert match back.kind { blood.DefKind.Fn { func } => func.link == options && func.export_name == Option<str>.Some { value: "wake_stub" }, _ => false }
+        assert encode(back)? == bytes && back.stem != base.stem && back.iface_stem == base.iface_stem
+    }
+}

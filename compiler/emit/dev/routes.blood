@@ -58,6 +58,7 @@ priv fn dev_type_route(ty: compiler.BirTypeNode) -> DevRoute {
 priv fn dev_route_gap(f: compiler.BirFunction) -> Option<str> {
     // A signal handler may run it: LLVM lowers its traps to `llvm.trap()` and its entry `hidden`.
     if f.signal_safe { return .Some("a signal_safe @c_fn lowers through LLVM") }
+    if f.export_name is .Some(name) && !blood.c_link_plain(blood.c_link_of(name)) { return .Some("an @export with link options lowers through LLVM") }
     for block in f.blocks {
         for inst in block.insts {
             match dev_route(inst.op) {

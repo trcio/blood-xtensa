@@ -521,6 +521,57 @@ pub fn ffi_csig_symbol(symbol: str) -> str {
     if ffi_binding(symbol) is FfiBinding.Address { ffi_binding_name(symbol, FfiBinding.Address) } else { symbol.clone() }
 }
 
+/// How an `@c_static` object or an `@export` function links into C, beside its name: the section it
+/// goes in (`""` for the default one), whether it is read-only, whether C's own definition replaces
+/// it, and whether C calls it with `...`.
+@derive(Eq)
+pub struct CLink { pub section: str = "", pub constant: bool = false, pub weak: bool = false, pub variadic: bool = false }
+
+/// Whether `link` asks for nothing: an ordinary definition.
+pub fn c_link_plain(link: CLink) -> bool { link.section == "" && !link.constant && !link.weak && !link.variadic }
+
+/// What separates a C symbol from its [[CLink]]. Like [[C_STATIC_MARK]], legal in a C symbol and
+/// written by no C compiler, so one string carries both to the emitter.
+pub const C_LINK_MARK: str = "$$link$$"
+
+/// `name` carrying `link`: `name$link$` and a letter per option (`c`, `w`, `v`), then `$` and the
+/// section when there is one. A `link` that asks for nothing leaves `name` as it is.
+pub fn c_link_spell(name: str, link: CLink) -> str {
+    if c_link_plain(link) { return name.clone() }
+    let out: str = "$name$C_LINK_MARK"
+    if link.constant { out.push("c") }
+    if link.weak { out.push("w") }
+    if link.variadic { out.push("v") }
+    if link.section != "" { out.push("$$"); out.push(link.section) }
+    out
+}
+
+/// The [[CLink]] that [[c_link_spell]] put in `symbol`, with or without storage after it.
+pub fn c_link_of(symbol: str) -> CLink {
+    let link = CLink {}
+    let at = symbol.find(C_LINK_MARK) ?? return link
+    let end = symbol.find(C_STATIC_MARK) ?? symbol.len
+    let spec: str = symbol[at + C_LINK_MARK.len..end].clone()
+    let letters = spec.find("$$") ?? spec.len
+    for i in 0..letters {
+        let b = spec.byte(i)
+        if b == 'c' { link.constant = true } else if b == 'w' { link.weak = true } else if b == 'v' { link.variadic = true }
+    }
+    if letters < spec.len { link.section = spec[letters + 1..spec.len].clone() }
+    link
+}
+
+/// The C name in `symbol`, without the [[CLink]] or the storage it may carry.
+pub fn c_link_name(symbol: str) -> str {
+    let at = symbol.find(C_LINK_MARK) ?? symbol.find(C_STATIC_MARK) ?? return symbol.clone()
+    symbol[0..at].clone()
+}
+
+/// Whether `text` names a linker section: a letter, digit, `_` or `.` throughout.
+pub fn c_section_ok(text: str) -> bool {
+    text.len > 0 && (for i in 0..text.len { let b = text.byte(i); if !(std.text.is_ascii_alnum(b) || b == '_' || b == '.') { break false } } else { true })
+}
+
 /// What separates a C symbol from the storage [[ffi_static_symbol]] gives it. `$` is legal in a C
 /// symbol and no C compiler writes this word, so the pair stays one `@c_symbol` name end to end.
 pub const C_STATIC_MARK: str = "$$storage$$"
@@ -547,12 +598,6 @@ pub fn ffi_static_symbol(name: str, items: Vec<StaticItem>) -> str {
         }
     }
     out
-}
-
-/// The C name `symbol` carries, without any storage [[ffi_static_symbol]] added.
-pub fn ffi_static_name(symbol: str) -> str {
-    let at = symbol.find(C_STATIC_MARK) ?? return symbol.clone()
-    symbol[0..at].clone()
 }
 
 /// Whether `text` is an `@asm` template: printable ASCII with no quote, backslash or `$`, each `%`

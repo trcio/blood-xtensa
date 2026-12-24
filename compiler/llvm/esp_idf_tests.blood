@@ -27,7 +27,7 @@ test "xtensa arguments take a2 to a7 whole, 64-bit ones on even registers, and a
 
 test "a C static defines its words, zeros in bss, and symbols by address" {
     let zero = blood.ffi_static_symbol("s_ctx", [blood.StaticItem.Word { value: 0u32 }, blood.StaticItem.Word { value: 0u32 }])
-    assert blood.ffi_static_name(zero) == "s_ctx" && blood.c_symbol_ok(zero)
+    assert blood.c_link_name(zero) == "s_ctx" && blood.c_symbol_ok(zero)
     let .Some(z) = c_static_row(zero) else { assert false; return }
     assert z.key == "@s_ctx" && z.text.contains("@s_ctx = weak global [2 x i32] zeroinitializer, align 8")
     let mixed = blood.ffi_static_symbol("t", [blood.StaticItem.Word { value: 0xB33F_FFFFu32 }, blood.StaticItem.Symbol { name: "esp_random" }])
@@ -35,7 +35,7 @@ test "a C static defines its words, zeros in bss, and symbols by address" {
     let .Some(m) = c_static_row(mixed) else { assert false; return }
     assert m.text.contains("[2 x i32] [i32 3007315967, i32 ptrtoint (ptr @esp_random to i32)]")
     assert c_static_refs(mixed) == ["esp_random"]
-    assert c_static_row("plain_symbol") is .None && blood.ffi_static_name("plain_symbol") == "plain_symbol"
+    assert c_static_row("plain_symbol") is .None && blood.c_link_name("plain_symbol") == "plain_symbol"
 }
 
 test "an asm template names only its own operands and can't end its string" {

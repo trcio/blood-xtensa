@@ -1766,6 +1766,7 @@ pub fn item_const_attrs(c: Ctx, attrs: Vec<blood.SurfaceAttr>) -> (Option<blood.
             budget = Option.Some { value: b }
             budget_span = Option.Some { value: a.span }
         } else if a.path == "export" {
+            if a.args.len() > 1 { fail word_reject(blood.Code.ExternSignature, a.span, "@export on a const takes only its symbol name") }
             export_name = Option.Some { value: item_export(c, a, export_name, export_span, ExportPolicy.Allowed)? }
             export_span = Option.Some { value: a.span }
         } else { refuse_attrs([a.clone()])? }

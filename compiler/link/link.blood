@@ -473,7 +473,8 @@ priv fn apply_rt_args_and_exports(mut m: compiler.BirModule, mut frames: Vec<Vec
     let seen_exports: Map<str, u32> = Map.new()
     for fi in 0..m.functions.len() {
         if m.functions[fi].function.uses_arena { m.uses_arena = true }
-        let .Some(c_name) = m.functions[fi].function.export_name else { continue }
+        let .Some(spelled) = m.functions[fi].function.export_name else { continue }
+        let c_name = blood.c_link_name(spelled)
         let before = seen_exports.len()
         let _ = seen_exports.ensure_str(c_name, m.functions[fi].def)
         if seen_exports.len() == before { fail compiler.BodyGap { reason: "duplicate @export symbol: $c_name" } }

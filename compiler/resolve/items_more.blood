@@ -51,7 +51,7 @@ pub enum ExportPolicy { Allowed, Forbidden }
 /// written once as bare `signal_safe` or keyed `signal_safe: true`.
 priv fn item_export_signal_safe(c: Ctx, a: blood.SurfaceAttr) -> bool fails { blood.Rejected, blood.Unsupported } {
     if a.args.len() <= 1 { return false }
-    if a.path != "c_fn" { fail word_reject(blood.Code.ExternSignature, a.span, "@export takes only its symbol name; `signal_safe: true` marks a @c_fn callback a signal handler runs, and an @export entry keeps its trap firewall") }
+    if a.path != "c_fn" { return false }
     let opt = a.args[1]
     if a.args.len() == 2 && opt.key == "" {
         if opt.value.index() >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
@@ -63,6 +63,20 @@ priv fn item_export_signal_safe(c: Ctx, a: blood.SurfaceAttr) -> bool fails { bl
         blood.SurfaceExprKind.Lit { spelling } if spelling == "true" => true
         _ => fail word_reject(blood.Code.ExternSignature, a.span, "signal_safe takes only `true`; leave it out for an ordinary @c_fn")
     }
+}
+
+/// `@export("sym", section: "..", weak: true, variadic: true)`'s options, in any order.
+priv fn item_export_link(c: Ctx, a: blood.SurfaceAttr) -> blood.CLink fails { blood.Rejected } {
+    let link = blood.CLink {}
+    if a.path != "export" { return link }
+    for i in 1..a.args.len() {
+        let key = a.args[i].key
+        if key != "section" && key != "weak" && key != "variadic" {
+            fail word_reject(blood.Code.ExternSignature, a.span, "@export takes `section`, `weak` and `variadic` after its symbol name; `signal_safe: true` marks a @c_fn callback a signal handler runs, and an @export entry keeps its trap firewall")
+        }
+        if blood.c_link_read("export", key, blood.c_link_option(c.s, a.args[i]), mut link) is Option.Some(why) { fail word_reject(blood.Code.ExternSignature, a.span, why) }
+    }
+    link
 }
 
 priv fn item_export(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span: Option<blood.TextSpan>, policy: ExportPolicy) -> str fails { blood.Rejected, blood.Unsupported } {
@@ -78,9 +92,6 @@ priv fn item_export(c: Ctx, a: blood.SurfaceAttr, prev: Option<str>, prev_span: 
     }
     if a.args.len() == 0 || a.args[0].key != "" {
         fail word_reject(blood.Code.ExternSignature, a.span, "@${a.path} requires a single string literal symbol name, e.g. @${a.path}(\"blood_ui_step\")")
-    }
-    if a.path != "c_fn" && a.args.len() != 1 {
-        fail word_reject(blood.Code.ExternSignature, a.span, "@export takes only its symbol name; `signal_safe: true` marks a @c_fn callback a signal handler runs, and an @export entry keeps its trap firewall")
     }
     if a.args[0].value.index() >= c.s.exprs.len() { fail gap(a.span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
     let name: str = match c.s.exprs[a.args[0].value.index()].kind {
@@ -155,6 +166,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
     let target_features: u16 = 0u16
     let target_features_span: Option<blood.TextSpan> = Option.None
     let signal_safe = false
+    let link = blood.CLink {}
     let interpolator = false
     let interpolator_span: Option<blood.TextSpan> = Option.None
     for a in it.attrs { match a.path {
@@ -216,6 +228,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             export_name = Option.Some(item_export(c, a, export_name, export_span, policy)?)
             export_span = Option.Some(a.span)
             signal_safe = item_export_signal_safe(c, a)?
+            link = item_export_link(c, a)?
         }
         "target" => {
             if target_span is Option.Some(prev) { fail dup_reject_at(a.span, prev, "duplicate @target attribute; list every OS in one @target") }
@@ -271,7 +284,7 @@ priv fn item_fn_head_owned(mut c: Ctx, it: blood.SurfaceItem, move sig: FnSigPar
             fail word_reject(blood.Code.UnsupportedType, at, "@target_feature cannot be placed on an @export or @c_fn function; C callers do not run Blood's runtime feature check")
         }
     }
-    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, target_mask, signal_safe, interpolator, target_features }, scope }
+    FnHead { func: blood.DefFn { type_params: move sig.generics, budget, todo, params, ret: rt, from_clause, errors, services, pre, post, body: std.meta.Expr { id: c.d.exprs.len() }, overflow, always_inline: inline_always, inline_hint, cold: cold_fn, inline_never, export_name, link, target_mask, signal_safe, interpolator, target_features }, scope }
 }
 
 /// The expression holding one `@target` argument's OS string: `os = "linux"` (`Assign`) or
