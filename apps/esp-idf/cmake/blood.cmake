@@ -76,11 +76,14 @@ function(blood_replace)
 
     # Every @export and @c_static is a root: what none of them reaches, strings included, stays out of the
     # object. C or the linker may be a static's only reader, so nothing in the archive need refer to it.
+    # Only names go into the list: CMake takes the `[` that opens a table for the start of a quoted item, and
+    # everything after it would be one element.
     set(roots)
     foreach(file ${files})
-        file(STRINGS ${file} lines REGEX "^[ \t]*@(export|c_static)\\(\"")
-        foreach(line ${lines})
-            string(REGEX REPLACE "^[ \t]*@(export|c_static)\\(\"([^\"]+)\".*" "\\2" name "${line}")
+        file(READ ${file} text)
+        string(REGEX MATCHALL "\n[ \t]*@(export|c_static)\\(\"[^\"]+\"" found "\n${text}")
+        foreach(line ${found})
+            string(REGEX REPLACE ".*\"([^\"]+)\"" "\\1" name "${line}")
             list(APPEND roots -u ${name})
         endforeach()
     endforeach()
