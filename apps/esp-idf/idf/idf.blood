@@ -286,14 +286,6 @@ pub fn early_error_number(tag: std.ffi.CStr, format: std.ffi.CStr, colored: std.
     if early_on() { Early.number(if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, n) }
 }
 
-/// `ESP_ERROR_CHECK(expr)`, in the same three forms as [[check]].
-@inline
-pub fn check_error(code: i32, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
-    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && code != OK {
-        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.abort() } else { Libc.error_check_failed(code, file, line, func, expr) }
-    }
-}
-
 /// What `ESP_RETURN_ON_FALSE_ISR` does when its condition is false, short of returning, and the same for a
 /// message that ends in a number.
 @cold

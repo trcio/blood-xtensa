@@ -90,7 +90,9 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **Ports of one component that share a private header** share a Blood file the same way: `SHARED <file>` in `port.cmake` builds each with its own copy. The MCPWM driver's eight files have `ports/mcpwm_com/mcpwm.blood` for `mcpwm_private.h`, and each can still be swapped alone.
 - **A helper that `linker.lf` names, or that IDF's own names, is `@inline(never)`**: taken in line everywhere, it has no section left and ldgen stops the build. C keeps its `static` functions apart unless they are small, so the same mark on the helpers most exports call made `ports/ledc` 11% smaller.
 - **A struct in `...`** is read a word at a time. One that doesn't fit in the registers left is wholly in memory, so pass over those registers first (`ports/mcpwm_gen`). A struct of up to six words by value, as a named argument, is that many `u32` ones.
-- **`CStr.as_ptr` is not free**: it looks for the string in the thread's arenas, and brings 5 KB of runtime and 1 KB of RAM into the object.
+- **A function that takes a `CStr` checks it**, and so does `c"..".as_ptr()`: that brings in the runtime's trap messages, or its arena, 0.6 to 6 KB. Make the function `@inline(always)`; or export it with `u32` parameters and call it through an `extern service` that says `CStr`, as `ports/task_wdt` does; or name the string with a `const` static. An `@indirect` call checks for a null function too, unless the code around it already has.
+- **A `bool` in a struct C fills in is checked when C returns.** Read C's flags as a word, as `Post` in `ports/esp_event` does.
+- **Another component's `linker.lf` may name a C file's private functions**, and the build stops when they are gone: `esp_pm` does so to `task_wdt.c` when `CONFIG_PM_SLP_IRAM_OPT` is on. Search every `linker.lf` for the file's name.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
