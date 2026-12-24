@@ -1,0 +1,6 @@
+# system_time.c marks these IRAM_ATTR.
+[mapping:blood_system_time]
+archive: libesp_timer.a
+entries:
+    system_time: esp_system_get_time (noflash)
+    system_time: esp_system_get_time_resolution (noflash)

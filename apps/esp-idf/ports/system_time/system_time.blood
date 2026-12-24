@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2017-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/system_time.c.
+
+/// The system's time, told by esp_timer: every function `components/esp_timer/src/system_time.c` exports
+/// with `CONFIG_ESP_TIME_FUNCS_USE_ESP_TIMER`. Without that option the C file is empty and this stays out.
+///
+/// `linker.lf` puts the two functions C marks `IRAM_ATTR` in IRAM.
+namespace system_time;
+
+priv extern service Time {
+    fn rtc() -> u64 = "esp_rtc_get_time_us";
+    fn early() -> i64 = "esp_timer_impl_get_time";
+    fn now() -> i64 = "esp_timer_get_time";
+    fn at_shutdown(handler: u32) -> i32 = "esp_register_shutdown_handler";
+    @c_symbol("g_startup_time") fn startup() -> std.ffi.Ptr<u32>;
+    @c_symbol("esp_sync_timekeeping_timers") fn sync() -> std.ffi.CFn<u64>;
+    /// What to add to esp_timer's time so that system time starts where the RTC says it did, 64 bits wide.
+    @c_static("blood_system_time_correction", init: [0; 2]) fn correction() -> std.ffi.MutPtr<u32>;
+}
+
+@export("esp_timer_impl_init_system_time")
+@overflow(wrap)
+pub fn init_system_time() {
+    provide { std.Unsafe, Time, idf.Log } {
+        idf.store_wide(Time.correction().raw().to_u32(), Time.rtc() - idf.load_wide(Time.startup().raw().to_u32()) - Time.early().to_u64())
+        if sdkconfig.ESP_TIME_FUNCS_USE_RTC_TIMER != 0 {
+            let e = Time.at_shutdown(std.ffi.CFn.raw(Time.sync()).to_u32())
+            if e != idf.OK && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: Register shutdown handler failed, err = 0x%x\u{1b}[0m\n" } else { c"W (%lu) %s: Register shutdown handler failed, err = 0x%x\n" }
+                idf.Log.number(idf.WARN, c"system_time", format, idf.Log.timestamp(), c"system_time", e.to_u32())
+            }
+        }
+    }
+}
+
+@export("esp_system_get_time")
+@overflow(wrap)
+pub fn get_time() -> i64 {
+    provide { std.Unsafe, Time } { Time.now() + idf.load_wide(Time.correction().raw().to_u32()).to_i64() }
+}
+
+/// In nanoseconds.
+@export("esp_system_get_time_resolution")
+pub fn get_time_resolution() -> u32 { 1000 }
+
+pub fn root() {}
