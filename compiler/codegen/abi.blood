@@ -1269,7 +1269,7 @@ pub fn body_captures_pointers(m: BirModule, mut memo: AbiMemo, f: BirFunction, m
 /// passed with `cached_row = None` must not collide with a different `m.functions[row].function`
 /// sharing `f.def`.
 priv fn body_captures_walk(m: BirModule, mut memo: AbiMemo, f: BirFunction, cached_row: Option<u64>, mut stack: Vec<u32>, mut clean: Vec<u32>, root_empty: bool) -> CaptureOutcome {
-    if f.blocks.len() == 0 || f.counted is Option.None {
+    if f.blocks.len() == 0 || f.counted is Option.None || fn_replaceable(f) {
         if root_empty && cached_row is Option.Some { value: row } { capture_memo_set(mut memo, m.functions.len(), row, CAPTURE_YES) }
         return CaptureOutcome.Captures
     }

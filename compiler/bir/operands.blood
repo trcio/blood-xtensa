@@ -797,9 +797,10 @@ pub fn leaf_budget_counts_steps(f: BirFunction) -> bool {
 /// [[blood.link.direct_leaf_eligible]] when it picks leaves and [[check_unit_leaves]] when it takes
 /// them. Op ceilings, call cycles and `Fn`/`Closure`-free types are the chooser's business.
 /// A `@cold` body is never a leaf: its author asked for it to stay out of line. `@inline(never)`
-/// and `@target_feature` bodies are never mirrored as leaves either.
+/// and `@target_feature` bodies are never mirrored as leaves either. An `@export` is none, but for a weak
+/// one, whose copy is its door ([[weak_export_door]]) and never its body.
 pub fn leaf_body_eligible(f: BirFunction) -> bool {
-    f.counted is Option.Some && f.blocks.len() > 0 && !f.cold && !f.inline_never && f.target_features == 0u16 && !f.uses_arena && f.export_name is Option.None && !leaf_budget_counts_steps(f)
+    f.counted is Option.Some && f.blocks.len() > 0 && !f.cold && !f.inline_never && f.target_features == 0u16 && !f.uses_arena && (f.export_name is Option.None || fn_replaceable(f)) && !leaf_budget_counts_steps(f)
 }
 
 /// Match an adjacent `CheckBounds(p, ia)`, `CheckBounds(p, ib)`, `SwapPlaces(p[ia], p[ib])` triple

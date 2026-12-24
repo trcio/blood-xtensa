@@ -339,7 +339,7 @@ pub fn fn_sym_is_crypto_or_tls(fn_sym: str) -> bool {
 /// `BufFilled`, `BufGrowU8`, `StrConcat`), constant-time / crypto barrier ops (`BlackBox`,
 /// `VolatileZero`, `CarryArith`, `Crypto*`), and functions containing a large switch or interrupt.
 pub fn body_switch_arm_inline(f: BirFunction) -> bool {
-    if f.cold || f.inline_never || f.always_inline || f.target_features != 0u16 || f.signal_safe || f.budget is Option.Some {
+    if f.cold || f.inline_never || f.always_inline || f.target_features != 0u16 || f.signal_safe || f.budget is Option.Some || fn_replaceable(f) {
         return false
     }
     let cap: u64 = if f.inline_hint { SWITCH_ARM_INLINE_HINT_MAX_WEIGHT } else { SWITCH_ARM_INLINE_MAX_WEIGHT }

@@ -1502,3 +1502,15 @@ test "ct_seed_row traps when worklist already had pop or mark_seen" {
         })
     }
 }
+
+test "a constant may not be folded through a weak @export, which C may replace when it links" {
+    let zero = pt_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } })
+    let call_1 = pt_inst(.Call { dst: 0u32, callee: 1u32, args: [] })
+    for (name, faults) in [("hook", false), (blood.c_link_spell("hook", blood.CLink { weak: true }), true)] {
+        let hook = pt_fn(1u32, [zero.clone()], [0u32], 0u32, 0u32)
+        hook.export_name = Option.Some(name.clone())
+        let m = pt_mod([compiler.BirFunctionEntry { def: 1u32, function: hook }], [.Scalar { scalar: .U64 }], [])
+        m.consts = [nondet_const_def(0u32, pt_fn(0u32, [call_1.clone()], [0u32], 0u32, 0u32))]
+        assert (comptime_const_nondet_fault(m, [0u64]) is Option.Some((_, why)) && why.contains("weak @export")) == faults
+    }
+}

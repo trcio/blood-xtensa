@@ -1,0 +1,80 @@
+/// `@export("name", weak: true)`: a C entry the linker drops for C's own definition of `name`.
+///
+/// Its unit holds three functions. The body, internal, under the unit's symbol with
+/// [[WEAK_BODY_SUFFIX]]. The C entry `name`, weak, which runs the body. And under the unit's own symbol, the
+/// one every Blood caller and function value names, the door: [[weak_export_door]], a C call of `name`,
+/// which the linker has bound to whichever definition won. A shard that calls the export from another unit
+/// takes a copy of the door ([[weak_export_shell]]), so the call there is a C call too.
+///
+/// Nothing may be read out of the body for a caller: [[fn_replaceable]] is what each analysis asks first.
+namespace compiler;
+
+pub const WEAK_BODY_SUFFIX: str = ".default"
+
+/// Whether the linker may put C's definition in place of `f`'s, so a caller may assume nothing of its body.
+pub fn fn_replaceable(f: BirFunction) -> bool {
+    match f.export_name { Option.Some(spelled) => blood.c_link_of(spelled).weak, Option.None => false }
+}
+
+/// What a shard copies of a weak export it calls: the signature, and a body that says nothing. The copy is
+/// always taken in line, whatever the size of the body it stands for; [[weak_export_door]] fills it in once
+/// the unit has the record types a C signature is made of.
+pub fn weak_export_shell(f: BirFunction) -> BirFunction { weak_export_with(f, [], f.export_name.clone()) }
+
+/// `f`'s signature over one block of `insts`, which returns register 0.
+priv fn weak_export_with(f: BirFunction, move insts: Vec<BirInst>, move export_name: Option<str>) -> BirFunction {
+    let plain = RcFlags { borrowed: false, needs_zero: false }
+    let slots: Vec<BirSlot> = []
+    let params: Vec<BirParam> = []
+    for i in 0..f.params.len() {
+        let p = f.params[i]
+        slots.push(BirSlot { id: i.to_u32(), ..f.slots[p.slot.to_u64()].clone() })
+        params.push(BirParam { slot: i.to_u32(), ..p.clone() })
+    }
+    let entry: Vec<SlotState> = Vec.filled(params.len(), SlotState.Init)
+    let own = FnOwnership { regs: [plain], slots: Vec.filled(params.len(), plain), blocks: [BlockOwnership { dead_on_entry: [], entry, insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] } for _: u64 in 0..insts.len()] }] }
+    BirFunction {
+        counted: Option.Some(own), def: f.def, always_inline: !f.cold, cold: f.cold, budget: Option.None, overflow: f.overflow,
+        params, return_type: f.return_type, slots, reg_types: [f.return_type],
+        blocks: [BirBlock { id: 0, label: "entry", insts, term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name, target_mask: f.target_mask,
+    }
+}
+
+/// `f`'s signature as a C call of the symbol it exports. Every parameter and result an `@export` takes has one
+/// shape as an extern op's, which is what makes the door possible: C reads the same registers and memory
+/// either way. A `mut Ptr<T>` crosses as the cell that holds it, as the C entry reads it.
+pub fn export_call_signature(plan: ExportSigPlan, c_name: str) -> CSignature {
+    let params: Vec<CParam> = [match p {
+        ExportParam.Scalar { scalar } => if is_float(scalar) { CParam.Float { scalar } } else { CParam.Int { scalar } }
+        ExportParam.Bool => CParam.Int { scalar: BirScalar.U8 }
+        ExportParam.ScalarPtr { scalar } => CParam.ScalarPtr { scalar, nullable: false }
+        ExportParam.BoolPtr => CParam.ScalarPtr { scalar: BirScalar.U8, nullable: false }
+        ExportParam.EnumTag { tag } => CParam.Int { scalar: tag.scalar }
+        ExportParam.EnumTagPtr { tag } => CParam.ScalarPtr { scalar: tag.scalar, nullable: false }
+        ExportParam.Handle { nullable } => CParam.Handle { nullable }
+        ExportParam.StructPtr { writable, nullable, .. } => CParam.StructPtr { writable, nullable }
+        ExportParam.StructVal { def, .. } => CParam.StructVal { def }
+        ExportParam.Slice { writable } => CParam.Slice { writable }
+        ExportParam.TargetInt { kind, signed } => CParam.TargetInt { kind, signed }
+    } for p in plan.params]
+    let ret: CRet = match plan.ret {
+        ExportRet.Void => CRet.Void
+        ExportRet.Scalar { scalar } => if is_float(scalar) { CRet.Float { scalar } } else { CRet.Int { scalar } }
+        ExportRet.Bool => CRet.Int { scalar: BirScalar.U8 }
+        ExportRet.EnumTag { scalar } => CRet.Int { scalar }
+        ExportRet.Handle { nullable } => CRet.Handle { nullable }
+        ExportRet.StructVal { def } => CRet.StructVal { def }
+        ExportRet.TargetInt { kind, signed } => CRet.TargetInt { kind, signed }
+    }
+    CSignature { symbol: c_name.clone(), kind: FfiKind.Plain, params, ret, errno: false, variadic_from: Option.None, callbacks: [] }
+}
+
+/// What Blood calls when it calls the weak export `f`: a function of `f`'s own signature whose body is one C
+/// call of the exported symbol. `m` holds the record types `f` names.
+pub fn weak_export_door(m: BirModule, f: BirFunction) -> BirFunction fails { ExportFault } {
+    let c_name = blood.c_link_name(f.export_name ?? fail ExportFault { reason: "only an @export has a door" })
+    let sig = export_call_signature(classify_export_signature(m, f, c_name)?, c_name)
+    let args: Vec<BirCallArg> = [BirCallArg.ByPlace { place: BirPlace { root: i.to_u32(), projections: [] }, convention: f.params[i].convention } for i in 0..f.params.len()]
+    weak_export_with(f, [BirInst { ownership: Option.None, origin: Option.None, op: BirOp.CCall { dst: 0, errno: Option.None, sig, args }, body_start: 0, body_len: 0 }], Option.None)
+}

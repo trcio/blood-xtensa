@@ -1,0 +1,2 @@
+/// Weak exports, driven by the Unity cases in ../main/test_weak.c.
+Package { name: "weak", entry: "weak.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -388,6 +388,8 @@ priv fn scan_unit_rt_needs(f: BirFunction, steps: StepCount, policy: BoundsPolic
     if f.export_name is Option.Some {
         lo = lo.with(RtLoBit.ArenaBase).with(RtLoBit.ArenaWm).with(RtLoBit.ArenaCap).with(RtLoBit.ArenaRestore).with(RtLoBit.ArenaForeignExit)
             .with(RtLoBit.TrapArenaOutOfMemory).with(RtLoBit.TrapAssertionFailed).with(RtLoBit.ExportEnter).with(RtLoBit.ExportLeave)
+        // Its door is a `BirOp.CCall`.
+        if fn_replaceable(f) { lo = lo.with(RtLoBit.TrapUtf8Boundary).with(RtLoBit.BufEmpty).union(RT_LO_ALLOC_MASK) }
     }
     let enum_groups = UnitEnumGroupIndex {}
     for ti in 0..types.len() {

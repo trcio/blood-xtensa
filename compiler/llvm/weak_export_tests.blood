@@ -1,0 +1,125 @@
+/// `@export("name", weak: true)`: what a caller may know of one, the C call its door makes, and where it is
+/// refused. `compiler/drive/weak_export_e2e_tests.blood` builds it from source, and
+/// `apps/esp-idf/features/weak` links it against gcc's C.
+namespace compiler;
+
+/// `fn f(p: &Pair) -> u32 { 7 }`: a body with no effect, that keeps nothing it is lent and always returns.
+priv fn wx_fn(name: Option<str>) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "x", slot: 0, ty: 0, convention: ParamConvention.Inout }], return_type: 0,
+        slots: [BirSlot { id: 0, name: "x", ty: 0, kind: BirSlotKind.ParamInout }], reg_types: [0],
+        blocks: [BirBlock { id: 0, label: "entry", insts: [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U32, bits: 7 })], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: name.clone(),
+        counted: Option.Some(FnOwnership { slots: [no_rc], regs: [no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [SlotState.Init], insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }] }] }),
+    }
+}
+priv fn wx_module(f: BirFunction) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(0xD101)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U32 }]
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    m
+}
+priv fn wx_nocapture(f: BirFunction) -> bool {
+    let m = wx_module(f)
+    let memo = emit_memo_for(m, .XtensaEsp32)
+    body_nocapture(m, mut memo.abi, f)
+}
+priv fn wx_memory(f: BirFunction) -> FnEffect {
+    let read = f.clone()
+    // By value: a `mut` parameter alone already says the body may write.
+    read.params[0].convention = ParamConvention.Read
+    read.slots[0].kind = BirSlotKind.ParamValue
+    fn_effect_of_module(wx_module(read), read, BoundsPolicy.Checked, StepCount.Off)
+}
+priv fn wx_allocs(f: BirFunction) -> bool { body_first_alloc_cause(wx_module(f).types.view_of(), f, [false], [false], [], [], [], [], true) is Option.Some }
+
+priv const WX_WEAK: blood.CLink = blood.CLink { weak: true }
+
+test "a weak export's body tells a caller nothing, where a strong one's tells it everything" {
+    let strong = wx_fn(Option.Some("hook"))
+    let weak_fn = wx_fn(Option.Some(blood.c_link_spell("hook", WX_WEAK)))
+    assert !fn_replaceable(wx_fn(Option.None)) && !fn_replaceable(strong) && fn_replaceable(weak_fn)
+    assert !fn_replaceable(wx_fn(Option.Some(blood.c_link_spell("hook", blood.CLink { section: ".rtc.text" }))))
+    assert fn_replaceable(wx_fn(Option.Some(blood.c_link_spell("hook", blood.CLink { section: ".rtc.text", weak: true }))))
+    assert wx_nocapture(strong) && !wx_nocapture(weak_fn)
+    let known = wx_memory(strong)
+    assert known.memory is FnMemory.None && known.willreturn
+    let unknown = wx_memory(weak_fn)
+    assert unknown.memory is FnMemory.Impure && !unknown.willreturn
+    assert body_switch_arm_inline(strong) && !body_switch_arm_inline(weak_fn)
+    // A caller with a heap budget may not drop its deadline because the default allocates nothing.
+    assert !wx_allocs(strong) && wx_allocs(weak_fn)
+    // Only the weak one may be copied into another shard, and only its shell is.
+    assert !leaf_body_eligible(strong) && leaf_body_eligible(weak_fn)
+    let shell = weak_export_shell(weak_fn)
+    assert shell.blocks.len() == 1 && shell.blocks[0].insts.len() == 0 && shell.always_inline && leaf_body_eligible(shell)
+}
+
+test "a weak export's door is one C call of its symbol, and keeps the OSes it exists on" {
+    let f = wx_fn(Option.Some(blood.c_link_spell("hook", WX_WEAK)))
+    f.target_mask = 1u8
+    let door = weak_export_door(wx_module(f), f)?
+    assert door.export_name is Option.None && door.def == f.def && door.target_mask == 1u8
+    let BirOp.CCall { sig, args, .. } = door.blocks[0].insts[0].op else { assert false; return }
+    assert sig.symbol == "hook" && sig.kind is FfiKind.Plain && sig.variadic_from is Option.None && args.len() == 1
+    assert sig.params[0] is CParam.ScalarPtr { scalar: BirScalar.U32, nullable: false } && sig.ret is CRet.Int { scalar: BirScalar.U32 }
+    let refused = try { let _ = weak_export_door(wx_module(f), wx_fn(Option.None))?; "" } catch { ExportFault { reason } => reason }
+    assert refused.contains("only an @export")
+}
+
+test "every parameter and result an @export takes has its C call" {
+    let tag = ExportTagCheck { scalar: BirScalar.U8, variants: 3 }
+    let sig = export_call_signature(ExportSigPlan {
+        params: [
+            ExportParam.Scalar { scalar: BirScalar.I16 }, ExportParam.Scalar { scalar: BirScalar.F32 }, ExportParam.Bool, ExportParam.BoolPtr,
+            ExportParam.EnumTag { tag }, ExportParam.EnumTagPtr { tag }, ExportParam.Handle { nullable: true },
+            ExportParam.StructPtr { def: 4, writable: true, nullable: false, tag: Option.None }, ExportParam.StructVal { def: 5, tag: Option.None },
+            ExportParam.Slice { writable: true }, ExportParam.TargetInt { kind: CTargetIntKind.Size, signed: false },
+        ],
+        ret: ExportRet.StructVal { def: 6 },
+    }, "hook")
+    let p = sig.params
+    assert p[0] is CParam.Int { scalar: BirScalar.I16 } && p[1] is CParam.Float { scalar: BirScalar.F32 } && p[2] is CParam.Int { scalar: BirScalar.U8 }
+    assert p[3] is CParam.ScalarPtr { scalar: BirScalar.U8, nullable: false } && p[4] is CParam.Int { scalar: BirScalar.U8 } && p[5] is CParam.ScalarPtr { scalar: BirScalar.U8, nullable: false }
+    assert p[6] is CParam.Handle { nullable: true } && p[7] is CParam.StructPtr { writable: true, nullable: false } && p[8] is CParam.StructVal { def: 5 }
+    assert p[9] is CParam.Slice { writable: true } && p[10] is CParam.TargetInt { kind: CTargetIntKind.Size, signed: false }
+    assert sig.ret is CRet.StructVal { def: 6 }
+    for (from, float) in [(ExportRet.Scalar { scalar: BirScalar.F64 }, true), (ExportRet.Scalar { scalar: BirScalar.U64 }, false)] {
+        assert (export_call_signature(ExportSigPlan { params: [], ret: from }, "f").ret is CRet.Float) == float
+    }
+    assert export_call_signature(ExportSigPlan { params: [], ret: ExportRet.Void }, "f").ret is CRet.Void
+    assert export_call_signature(ExportSigPlan { params: [], ret: ExportRet.Handle { nullable: true } }, "f").ret is CRet.Handle { nullable: true }
+}
+
+priv fn wx_refusal(name: str, target: LlvmTarget) -> str {
+    let f = wx_fn(Option.Some(blood.c_link_spell(name, WX_WEAK)))
+    try { let _ = unit_weak_door(wx_module(f), f, target)?; "" } catch { BodyGap { reason } => reason }
+}
+
+test "a weak export is refused with a reason off the ESP32, and for a name Blood's runtime calls its own way" {
+    assert wx_refusal("hook", .XtensaEsp32) == ""
+    for (target, why) in [
+        (LlvmTarget.X86_64Linux, "comes back"), (.Aarch64MacOs, "comes back"), (.X86_64Windows, "COFF"), (.Aarch64Windows, "COFF"),
+        (.Wasm32Unknown, "wasm linker"), (.Wasm32Wasi, "wasm linker"),
+    ] {
+        let said = wx_refusal("hook", target)
+        assert said.contains("@export(\"hook\", weak: true) is built for esp32 only") && said.contains(if why == "comes back" { "as a zero" } else { why })
+    }
+    for name in ["calloc", "__errno_location", "epoll_wait", "free"] { assert wx_refusal(name, .XtensaEsp32).contains("can't be replaced") }
+}
+
+test "a weak C entry says weak, and a strong one's header has not moved" {
+    for weak_entry in [true, false] {
+        let f = wx_fn(Option.Some("hook"))
+        let m = wx_module(f)
+        let e = Emit { memo: emit_memo_for(m, .XtensaEsp32), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
+        let abi = for_function(m, mut e.memo.abi, f)
+        let ir = emit_export_wrapper_frame_at(m, mut e, .XtensaEsp32, f, abi, "@body", "u", "hook", StepCount.Off, [], RtMode.Library, .Lean, false, if weak_entry { .Weak } else { .Strong })?
+        assert ir.starts_with(if weak_entry { "define weak ccc i32 @hook(" } else { "define ccc i32 @hook(" })
+        // `weak_odr` and `linkonce` would let LLVM take this body for whichever one links.
+        assert !ir.contains("weak_odr") && !ir.contains("linkonce")
+    }
+}

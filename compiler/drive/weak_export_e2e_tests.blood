@@ -1,0 +1,114 @@
+/// `@export("name", weak: true)` from source to ESP32 LLVM IR, and each source it is refused for.
+namespace blood.drive;
+
+priv const WE_HOOKS: str = """
+namespace app.hooks
+
+@export("hook", weak: true)
+pub fn hook(x: u32) -> u32 { x + 1 }
+/// Too long for any copy into another file's shard to be its body.
+@export("strong_hook")
+pub fn strong_hook(x: u32) -> u32 { x + 2 }
+@export("near")
+pub fn near(x: u32) -> u32 { hook(x) }
+"""
+priv const WE_CALLS: str = """
+namespace app
+
+extern service C { fn touch(x: u32) = "touch"; }
+
+@export("needy", weak: true)
+pub fn needy(x: u32) -> u32 needs { C } { C.touch(x); x + 100 }
+
+@inline(never)
+priv fn twice(f: |u32| -> u32, x: u32) -> u32 { f(f(x)) }
+
+@export("far")
+pub fn far(x: u32) -> u32 { app.hooks.hook(x) + app.hooks.strong_hook(x) }
+@export("valued")
+pub fn valued(x: u32) -> u32 { provide { C } { twice(needy, x) } }
+
+pub fn root() {}
+"""
+
+/// The text of `define .. @name(..) .. }` in any of the shards of `out`, once.
+priv fn we_body(out: str, head: str) -> str needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let found: str = ""
+    for shard in tgt_manifest_shards(tgt_read("$out/MANIFEST.txt")?) {
+        let ir = tgt_read("$out/$shard")?
+        let start = ir.find(head) ?? continue
+        let end = ir.find_sub_in(start, ir.len(), "\n}") ?? continue
+        assert found == ""
+        found = ir[start..end].clone()
+    }
+    assert found != ""
+    found
+}
+
+@timeout(secs: 180)
+test "a weak @export: C sees a weak entry, and every Blood caller goes through its symbol" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }\n" } else { "Workspace { members: [\"app\", \"std\"] }\n" })?
+        tgt_write("$dir/app/package.blood", "Package { name: \"app\", entry: \"app.root\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+        tgt_write("$dir/app/hooks.blood", WE_HOOKS)?
+        tgt_write("$dir/app/app.blood", WE_CALLS)?
+        let build = Command.Build { entry: "app", out: "$dir/ir", target: "esp32", kind: .StaticLib, emit_ir: true }
+        k2_build_expect_ok_std(dir, "$dir/db", build, mut lib, id)?
+        let entry = we_body("$dir/ir", "define weak ccc i32 @hook(")?
+        assert entry.contains(".default\"(i32 %p0)") || entry.contains(".default(i32 %p0)")
+        assert we_body("$dir/ir", "define weak ccc i32 @needy(")?.contains(".default")
+        // A strong export has neither.
+        assert !we_body("$dir/ir", "define ccc i32 @strong_hook(")?.contains(".default")
+        // The bodies are nobody's to call but the C entry's, and a door calls the symbol.
+        let calls: u64 = 0; let defaults: u64 = 0; let doors: u64 = 0
+        for shard in tgt_manifest_shards(tgt_read("$dir/ir/MANIFEST.txt")?) {
+            for line in std.text.lines(tgt_read("$dir/ir/$shard")?) {
+                if line.contains(" call ") && line.contains(" @hook(") { calls += 1 }
+                if line.contains(" call ") && line.contains(".default") { defaults += 1 }
+                if line.contains(".default") && line.starts_with("define ") { assert line.starts_with("define internal ") }
+                // A door every caller took in line is dropped, so it shares no section with the C entry.
+                if line.starts_with("define hidden ") && line.contains(".hooks.hook$$") { doors += 1; assert !line.contains(" section ") }
+            }
+        }
+        assert calls > 0 && defaults == 2 && doors == 1
+    }
+}
+
+/// Asserts the compiler refuses `source`, in a package of its own built for `target`, saying `want`.
+priv fn we_refused(dir: str, name: str, source: str, target: str, want: str, mut lib: QueryStd, id: blood.emit.BinaryIdentity) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { std.os.Errno, std.Malformed, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError } {
+    tgt_write("$dir/$name/package.blood", "Package { name: \"$name\", entry: \"$name.root\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+    tgt_write("$dir/$name/$name.blood", "namespace $name\n$source\npub fn root() {}\n")?
+    let build = Command.Build { entry: name.clone(), out: "$dir/ir-$name", target: target.clone(), kind: .StaticLib, emit_ir: true }
+    let (done, said) = build_capture_with_std(mut lib, id, "$dir/db", dir, .Compact, build, "$dir/said-$name")?
+    if !done.text.contains(want) && !said.contains(want) { std.os.eprint("$name: exit ${done.code}\n${done.text}\n$said\n")? }
+    assert done.code != 0u8 && (done.text.contains(want) || said.contains(want))
+}
+
+@timeout(secs: 180)
+test "a weak @export is refused where a replacement could break what its callers were told" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        let names = "\"refined\", \"requires1\", \"ensures1\", \"again\", \"both\", \"mixed\", \"linux\""
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [$names] }\n" } else { "Workspace { members: [$names, \"std\"] }\n" })?
+        // Every member has to be there before the first is built.
+        for name in ["refined", "requires1", "ensures1", "again", "both", "mixed", "linux"] {
+            tgt_write("$dir/$name/package.blood", "Package { name: \"$name\", entry: \"$name.root\" }\n")?
+            tgt_write("$dir/$name/$name.blood", "namespace $name\npub fn root() {}\n")?
+        }
+        let hook = "@export(\"hook\", weak: true)\n"
+        we_refused(dir, "refined", "pub type Small = u32 where self < 10\n${hook}pub fn f() -> Small { 3 }", "esp32", "return the plain type", mut lib, id)?
+        we_refused(dir, "requires1", "${hook}pub fn f(x: u32) -> u32 requires x > 1 { x }", "esp32", "no `requires` or `ensures`", mut lib, id)?
+        we_refused(dir, "ensures1", "${hook}pub fn f(x: u32) -> u32 ensures { r => r > 0 } { x }", "esp32", "no `requires` or `ensures`", mut lib, id)?
+        // In one image the names collide whichever of them is weak.
+        we_refused(dir, "both", "${hook}pub fn f() {}\n${hook}pub fn g() {}", "esp32", "duplicate @export symbol: hook", mut lib, id)?
+        we_refused(dir, "mixed", "${hook}pub fn f() {}\n@export(\"hook\")\npub fn g() {}", "esp32", "duplicate @export symbol: hook", mut lib, id)?
+        we_refused(dir, "linux", "${hook}pub fn f() {}", "x86_64-unknown-linux-gnu", "is built for esp32 only", mut lib, id)?
+        // Last: no package of a workspace loads once one of them doesn't parse.
+        we_refused(dir, "again", "@export(\"hook\", weak: true, weak: true)\npub fn f() {}", "esp32", "says `weak` once", mut lib, id)?
+    }
+}

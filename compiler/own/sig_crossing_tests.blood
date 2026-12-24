@@ -3780,3 +3780,21 @@ test "sg_exit_site: Term.Interrupt exit names its terminator span, not the entry
     blood.Column.append(mut g.blocks, blood.cfg.Block { ops: [], term: blood.cfg.Term.Interrupt, loop_head: Option<u32>.None, term_span: Option<u32>.Some(77u32) })
     assert sg_exit_site(g) is blood.Site.Expr { id: 77u32 }
 }
+
+/// C's definition may run in place of a weak `@export`'s, so its summary is the signature's, not the body's.
+test "a weak @export's facts are its signature's, whatever its body does" {
+    let word = blood.TyNode.Int { signed: false, bits: 64 }
+    let lit = blood.cfg.Op.Pure { dst: blood.Ordinal.of(0), scalar: blood.cfg.Scalar.Lit { bits: 0 }, args: [], traps: false }
+    for (name, weak_one) in [("hook", false), (blood.c_link_spell("hook", blood.CLink { weak: true }), true)] {
+        let g = sct_cfg([word.clone()], [0], [lit.clone()], 0)
+        for binder in [blood.Binder.Mut, blood.Binder.View] { blood.Column.append(mut g.locals, blood.cfg.CfgLocal { ty: sct_ty(0), binder }) }
+        g.header.param_count = 2
+        g.header.export_name = Option.Some(name.clone())
+        let s = solve_scc_sigs([sct_mi_input(g, blood.Sigs.empty(), [])])?[0].facts.sig.clone()
+        assert s.total != weak_one && s.deterministic != weak_one && s.worker_sync != weak_one
+        assert (s.transient.len() == 0) == weak_one && (s.lent_only.len() == 0) == weak_one
+        assert s.reads[0] == (if weak_one { [sg_whole(0)] } else { [] }) && s.reads[1] == (if weak_one { [sg_whole(1)] } else { [] })
+        assert (s.changes[0].len() > 0) == weak_one && s.changes[1].len() == 0
+        assert s.hash.eq(sig_hash(s))
+    }
+}

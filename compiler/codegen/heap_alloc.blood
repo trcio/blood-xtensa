@@ -850,6 +850,8 @@ pub fn body_first_alloc_cause(
     clean: [u32],
     defer_direct_calls: bool,
 ) -> Option<AllocCause> {
+    // C's replacement may call back into Blood that allocates, whatever the default does.
+    if fn_replaceable(f) { return Option.Some(AllocCause { block: 0, inst: 0, reason: AllocReason.IndirectOrForeign }) }
     let cache = AllocScanCache {}
     for bi in 0..f.blocks.len() {
         let insts = f.blocks[bi].insts

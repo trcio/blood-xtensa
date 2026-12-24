@@ -1,0 +1,12 @@
+/// See `package.blood`.
+namespace twin
+
+@export("wk_twin_strong")
+pub fn strong() -> u32 { 2 }
+@export("wk_twin_weak", weak: true)
+pub fn soft() -> u32 { 2 }
+/// What a Blood caller in this object gets.
+@export("wk_twin_calls")
+pub fn calls() -> u32 { strong() * 16 + soft() }
+
+pub fn root() {}

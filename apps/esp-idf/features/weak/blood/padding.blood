@@ -1,0 +1,4 @@
+/// Replaced in the `sharded` build by a few hundred functions, which `port.cmake` writes.
+namespace weak.padding
+
+pub fn pad(x: u32) -> u32 { x }

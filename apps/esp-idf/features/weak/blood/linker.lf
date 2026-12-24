@@ -1,0 +1,7 @@
+# A caller, and the default it calls, that run with the flash cache off. C's replacement of the other one
+# says IRAM_ATTR for itself.
+[mapping:blood_weak]
+archive: libmain.a
+entries:
+    weak: wk_call_iram (noflash)
+    weak: wk_def_iram (noflash)

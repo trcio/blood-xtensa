@@ -282,14 +282,23 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     }
     if eff_mask != 0u16 { body_def.attr_group = 16u16 + eff_mask }
     body_def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
+    // Blood's calls of a weak export go to its door, under the unit's symbol; the body moves aside.
+    let exported = (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0
+    let door: Option<BirFunction> = if exported && fn_replaceable(input.function) { Option.Some(unit_weak_door(m, run.ctx.f, target)?) } else { Option.None }
+    let body_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
+    if door is Option.Some {
+        body_sym.push(WEAK_BODY_SUFFIX)
+        body_def.sym = body_sym.clone()
+        body_def.linkage = IrLinkage.Internal
+        body_def.decl_attrs = ""
+    }
     let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
-    if input.function.export_name is .Some(spelled) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
+    if input.function.export_name is .Some(spelled) && exported {
         if c_section_refusal(target, "export", spelled) is .Some(reason) { fail BodyGap { reason } }
         let c_name = blood.c_link_name(spelled)
         let wasm_internal = is_internal_export_sym(c_name)
-        let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
         let need = unit_export_need(input, run.ctx.f, c_name)?
-        let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, fn_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc)? }
+        let wrap_ir = if need is ExportFrameNeed.Full && input.steps is StepCount.Off && input.leaves.len() == 0 && input.rt_mode is RtMode.Program && !input.apple_objc && door is Option.None { emit_export_wrapper(m, mut e, target, run.ctx.f, run.ctx.abi, body_sym, input.self_sym.unit_name, c_name)? } else { emit_export_wrapper_frame_at(m, mut e, target, run.ctx.f, run.ctx.abi, body_sym, input.self_sym.unit_name, c_name, input.steps, input.leaves, input.rt_mode, need, input.apple_objc, if door is Option.Some { ExportLinkage.Weak } else { ExportLinkage.Strong })? }
         // The wrapper is its own function: a boundary check it emits (`tramp_nonnull`, an enum tag
         // range, a slice extent, a disjoint-region promise) is the export's trap even when the
         // inner body has none. Its `@.site_*` rows compact into the same `(fn_id, expr)` ids as
@@ -314,6 +323,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     // `emit_function` only reads its strings: the table `scan_unit_ops` interned comes back whole.
     strings = move run.ctx.strings
     let own_ops_len = all_ops.len()
+    if door is Option.Some(d) { bodies.push(emit_weak_door(input, m, target, move d, mut strings, mut refs, mut all_ops, mut e)?) }
     let leaf_defs = emit_unit_leaves(input, m, target, mut strings, clean, no_buf.view_of(), run.ctx.with_cap_defs, move leaf_ops, mut all_ops, mut e, mut bodies)?
     collect_unit_glue_types(m, mut e.memo.abi, mut e.glue, mut refs, seen)
     let tags = unit_glue_tags_in(m, e.memo, e.glue)?
@@ -327,6 +337,40 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
     let em = finish_fn_unit_in(input, m, mut e, mut render, native_checks)?
     for key in move fresh_glue { shard_glue.insert(move key); () }
     em
+}
+
+/// The door of the weak export `f`, refused where a Blood caller could not count on what it gets through C, or
+/// C's name has a meaning of its own to the emitter.
+priv fn unit_weak_door(m: BirModule, f: BirFunction, target: LlvmTarget) -> BirFunction fails { BodyGap } {
+    let c_name = blood.c_link_name(f.export_name ?? "")
+    if !target_is_esp_idf(target) {
+        let why = if target_profile(target).obj_format is ObjFormat.Coff { "COFF has no weak definition, only an undefined symbol with a fallback" }
+            else if target_is_wasm(target) { "no wasm linker has been shown to put C's definition over one that is also a wasm export" }
+            else { "a library's C entry catches traps for its host, so a trap in the default would come back to a Blood caller as a zero" }
+        fail BodyGap { reason: "@export(\"$c_name\", weak: true) is built for esp32 only: $why" }
+    }
+    if target_c_symbol_alias(target, c_name) is Option.Some || target_lacks_c_symbol(target, c_name) || c_b32_narrow(c_name, f.params.len()) is Option.Some {
+        fail BodyGap { reason: "@export(\"$c_name\", weak: true): Blood's runtime calls `$c_name` by rules of its own, so it can't be replaced" }
+    }
+    try { weak_export_door(m, f)? } catch { ExportFault { reason } => fail BodyGap { reason } }
+}
+
+/// Writes a weak export's door under the unit's own symbol, taken in line by every caller in the shard.
+priv fn emit_weak_door(input: UnitInput, m: BirModule, target: LlvmTarget, move door: BirFunction, mut strings: StaticStrings, mut refs: UnitRefs, mut all_ops: Vec<BirOp>, mut e: Emit) -> EmitRow fails { Malformed, BodyGap } {
+    let ops = body_ops(door)
+    scan_unit_ops(m, mut e.memo, door, ops, mut strings, mut refs)?
+    let abi = for_function(m, mut e.memo.abi, door)
+    let ownership = match move door.counted { Option.Some(value) => value, Option.None => fail Malformed { at: 4 } }
+    door.counted = Option<FnOwnership>.None
+    let inline_attr = if door.always_inline { InlineAttr.Always } else { InlineAttr.Auto }
+    e.out = ""
+    let run = FnEmit { ctx: FnCtx { f: move door, target, abi, ownership: move ownership, strings: static_strings(), recoverable_handles: input.recoverable_handles, simd_isa: input.simd_isa, rt_mode: input.rt_mode, target_attrs: input.target_attrs.clone(), monotonic_contracts: input.monotonic_contracts }, key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: StepCount.Off, ops, scan: check_scan(), loop_hint: LoopHint.Normal, inline_attr, source: input.source.clone() }
+    let def = emit_function(mut e, mut run, m)?
+    def.ret = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
+    // Nothing calls a door that is taken in line, and in a section named as C's entry it could not be dropped.
+    if run.ctx.f.always_inline { def.dbg = def.dbg[esp_idf_section(target, run.ctx.f, def.sym).len()..def.dbg.len()].clone() }
+    all_ops.append_move(move run.ops)
+    fn_def_row(move def)
 }
 
 @derive(Copy)

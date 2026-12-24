@@ -239,8 +239,18 @@ priv fn emit_direct_leaf_prefilter(fu: DirectFnUnit) -> bool {
     !(fu.counted || !(fu.id is blood.link.UnitId.Symbol) || fu.unit.body.len() > DIRECT_LEAF_MAX_BODY_BYTES || emit_direct_has_owning_fn_type(fu.unit.types))
 }
 
+/// The body a caller's shard copies of a decoded unit: a weak export's is only what its callers may know.
+priv fn emit_leaf_copy(move dec: blood.link.DecodedClosed) -> blood.link.DecodedClosed {
+    if compiler.fn_replaceable(dec.function) { dec.function = compiler.weak_export_shell(dec.function) }
+    dec
+}
+
 /// What leaf selection reads of a decoded body, or None when `direct_leaf_eligible` refuses it.
 priv fn emit_direct_leaf_summary(id: blood.link.UnitId, dec: blood.link.DecodedClosed) -> Option<LeafCandSummary> {
+    if compiler.fn_replaceable(dec.function) { emit_leaf_copy_summary(id, emit_leaf_copy(dec.clone())) } else { emit_leaf_copy_summary(id, dec) }
+}
+
+priv fn emit_leaf_copy_summary(id: blood.link.UnitId, dec: blood.link.DecodedClosed) -> Option<LeafCandSummary> {
     if !blood.link.direct_leaf_eligible(dec.function, dec.types) { return .None }
     let wops = blood.link.direct_leaf_op_count(dec.function)
     Option.Some { value: LeafCandSummary {

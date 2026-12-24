@@ -1,0 +1,3 @@
+config TEST_WEAK_SHARDED
+    bool "Pad the Blood package until it takes several LLVM modules"
+    default n

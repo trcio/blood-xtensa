@@ -290,6 +290,16 @@ priv fn summarize_body(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, 
             origins[e].push(paths)
         }
     }
+    if g.header.export_name is Option.Some(spelled) && blood.c_link_of(spelled).weak {
+        // C's definition may run instead, and only the signature binds it: it may read every argument, change
+        // every `mut` one whole, never return, and answer differently each time.
+        for i: u64 in 0..pc {
+            reads[i] = [sg_whole(i)]
+            if g.locals.rows[i].binder is blood.Binder.Mut { changes[i] = mut_formal_changes(g, env, i, g.locals.rows[i].ty) }
+        }
+        total = false; deterministic = false; worker_sync = false
+        transient = []; lent_only = []
+    }
     let out = blood.FactsSig { hash: blood.zero_hash(), reads, changes, origins, total, deterministic, worker_sync, transient, lent_only, slot_bounds: sorted_slot_bounds(slot_bounds), result_origins: results, escapes, unshared_extern, host_reach, may_interrupt }
     out.hash = sig_hash(out)
     out

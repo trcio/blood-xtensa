@@ -1,0 +1,2 @@
+/// A second Blood object that exports two of the first one's names, one of them weak.
+Package { name: "twin", entry: "twin.root", ffi: Ffi { symbols: ["*", "@asm"] } }

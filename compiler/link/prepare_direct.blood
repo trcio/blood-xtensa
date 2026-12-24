@@ -842,6 +842,9 @@ pub fn direct_unit_input_with_leaf_pool(
                 let ltm: Vec<Option<u32>> = std.mem.take(mut leaf_ty_maps[si])
                 db_fill_fails_types(b, leaf_pool[ci].function.fails, leaf_pool[ci].types, leaf_pool[ci].refs, mut ltm, mut lk)
                 let luf = db_remap_unit_fn_gap(move ltm, db_def_map(b, leaf_pool[ci].refs), leaf_pool[ci].function.clone())?
+                if compiler.fn_replaceable(luf) {
+                    luf = try { compiler.weak_export_door(compiler.nominal_unit_module(b.layout.types, structs, enums, 1), luf)? } catch { compiler.ExportFault { reason } => fail compiler.BodyGap { reason } }
+                }
                 if db_leaf_matches_callee(luf, callees[cidx]) {
                     let ldecl = match env.callee_by_id.get_view(cand_id) {
                         Option.Some(ca) => compiler.render_effect_attrs(compiler.FnEffect { memory: ca.memory, willreturn: ca.willreturn }),

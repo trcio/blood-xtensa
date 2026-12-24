@@ -350,6 +350,11 @@ pub fn sn_export_check(deps: blood.Sigs, func: blood.DefFn, intrinsic: Option<st
     } catch {
         r => fail sn_export_reject(blood.check.export_refusal_text(c_name, params, r))
     }
+    if func.link.weak {
+        if func.link.variadic { fail sn_export_reject("@export(\"$c_name\", weak: true): a variadic function can't be weak: Blood reaches a weak export through C, and can't pass `...` on") }
+        if func.pre.len() != 0 || func.post.len() != 0 { fail sn_export_reject("@export(\"$c_name\", weak: true): C's replacement would keep no `requires` or `ensures`; check with `assert` in the body") }
+        if !blood.check.extern_result_ok(deps, types, ret) { fail sn_export_reject("@export(\"$c_name\", weak: true): C's replacement could return a value the result type refuses; return the plain type") }
+    }
 }
 
 /// A `signal_safe` `@c_fn` runs inside a signal handler through a bare C entry. Its signature is

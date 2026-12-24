@@ -214,7 +214,7 @@ priv fn emit_direct_specs_ctx(
 
 /// One release leaf decoded against `rt_by_name`, with its direct callees and source.
 priv fn emit_direct_decode_leaf(lfu: DirectFnUnit, rt_by_name: Map<str, blood.link.UnitId>) -> WorkerDecodedLeaf fails { EmitFault } {
-    let ldec = emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, lfu.refs.clone(), rt_by_name)?
+    let ldec = emit_leaf_copy(emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, lfu.refs.clone(), rt_by_name)?)
     let calls = blood.link.direct_fn_call_targets(ldec.function, ldec.refs)
     let cand = blood.link.DirectLeafCandidate { id: lfu.id, function: ldec.function, refs: ldec.refs, types: ldec.types }
     WorkerDecodedLeaf { cand, calls, source: lfu.source.clone() }

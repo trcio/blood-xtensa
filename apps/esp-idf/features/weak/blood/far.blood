@@ -1,0 +1,29 @@
+/// A second caller of the hooks whose bodies would mislead one, in a file of its own. The `sharded` build pads
+/// this file until the compiler puts it in another LLVM module than the first caller, so that one of the two
+/// has only what crosses modules to go by.
+namespace weak.far
+
+@export("wk_far_count")
+pub fn count() -> u32 {
+    let _ = weak.hooks.win_count()
+    let a = weak.hooks.win_count()
+    a * 100 + weak.hooks.win_count()
+}
+@export("wk_far_rare")
+pub fn rare() -> u32 {
+    let _ = weak.hooks.win_rare()
+    let a = weak.hooks.win_rare()
+    a * 100 + weak.hooks.win_rare()
+}
+@export("wk_far_fill")
+pub fn fill() -> u32 {
+    let p = weak.hooks.Pair { a: 1, b: 2 }
+    weak.hooks.win_fill(mut p)
+    p.a * 100 + p.b
+}
+@export("wk_far_stop")
+pub fn stop() -> u32 { weak.hooks.win_stop(); 6 }
+@export("wk_far_byte")
+pub fn byte(x: u32) -> u32 { weak.hooks.def_byte(x).to_u32() * 256 + weak.hooks.win_byte(x).to_u32() }
+@export("wk_far_pad")
+pub fn pad(x: u32) -> u32 { weak.padding.pad(x) }

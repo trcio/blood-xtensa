@@ -6,7 +6,7 @@ Blood's `esp32` target builds static archives that link into an ESP-IDF 5.4.2 ap
 |---|---|
 | `cmake/blood.cmake` | swaps a component's C file for a Blood object, without editing IDF |
 | `idf/` | the module every port shares: memory at C addresses, registers, critical sections, atomics, `assert`, `ESP_LOGE` |
-| `ports/<name>/` | one IDF C file in Blood, with `layout.c` (gcc checks every C offset and constant the Blood spells out), `port.cmake`, and `linker.lf` where ldgen needs telling |
+| `ports/<name>/` | one IDF C file in Blood, with `layout.c` (gcc checks every C offset and constant the Blood spells out), `port.cmake`, `linker.lf` where ldgen needs telling, and `test/` where IDF's own tests don't reach it |
 | `features/<name>/` | an app whose Unity cases, compiled by gcc, check one language feature from C's side |
 | `runtime/` | an app whose Unity cases test Blood's runtime on FreeRTOS |
 | `same/` | one report, printed on arm64, wasm32 and the ESP32, that must come out equal |
@@ -38,6 +38,17 @@ What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: defines a writable C global of 32-bit words and symbol addresses, and answers a `MutPtr`. The name is one object per linked image. An archive defines every one its package declares, called from Blood or not, so an object only C or the linker reads needs nothing but its declaration, and a package of tables alone needs no `@export`.
 - `@c_static(.., const: true)`: the same, read-only, and it answers a `Ptr`. It stays in flash as C's `const` does, in `.rodata.<name>`, so ldgen places it like C's. A write faults. C's own definition replaces it, and Blood reads C's words then. ELF and Apple targets have it, 64-bit ones without addresses in `init`. Windows and WebAssembly refuse it.
 - `@asm("rsr.prid %0") fn prid() -> u32;` on an extern op: C's `asm volatile` with a `memory` clobber. Operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
+- `@export("name", weak: true)`: a function C may define again, as `__attribute__((weak))` is. ESP32 only; see below.
+
+## Weak exports
+
+`@export("esp_reset_hook", weak: true)` is a default. C's ordinary definition of the name replaces it, from an object the app links or from an archive's object that is linked for another reason; an archive's object is never linked just to replace it, as in C. Two exports of one name in one Blood package are refused, weak or not. Between two Blood objects the linker decides: a strong export wins over a weak one, and of two weak ones the first linked stays.
+
+Blood's own calls get the replacement too, from any file and through a function value. Each is a C call of the symbol, so it costs what C pays: a `call` and the callee's stack frame, where a Blood function would have been taken in line, and the checks a C entry makes of its arguments. The compiler takes nothing from the default's body. That is why a weak export refuses `requires`, `ensures` and a refined result, which C's replacement would not keep.
+
+A caller that runs with the flash cache off needs both in RAM: the default through `linker.lf`, by its C name, and the replacement through `IRAM_ATTR`. A `@cold` one is reached through a small function in between, in `.text.<Blood name>`, which `linker.lf` has to name as well.
+
+`features/weak/` tests every kind of parameter and result. A weak *reference*, `extern __attribute__((weak)) f` compared with `NULL`, has no Blood form yet.
 
 ## Data and code in a named section
 
@@ -72,7 +83,7 @@ What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 
 ## What it costs a task
 
-A Blood file that allocates, opens an arena or takes a closure brings the runtime's thread-locals, 332 bytes in `runtime/`, and FreeRTOS carves them out of every task's stack, the 1 KiB ones too. Raise `CONFIG_ESP_IPC_TASK_STACK_SIZE` for such code. The ports use none of it and cost nothing per task.
+A Blood file that allocates, opens an arena or takes a closure brings the runtime's thread-locals, 332 bytes in `runtime/`, and FreeRTOS carves them out of every task's stack, the 1 KiB ones too. Raise `CONFIG_ESP_IPC_TASK_STACK_SIZE` for such code. No port uses any of it, so they cost nothing per task.
 
 ## Chip errata
 

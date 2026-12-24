@@ -307,7 +307,7 @@ pub fn emit_direct_run_bucket(ctx: DirectWorkerCtx, move job: DirectBucketJob) -
     for lfu in move leaf_units {
         if !skip_leaf_ids.contains(lfu.id) {
             let refs = lfu.refs
-            let ldec = emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, move refs, ctx.rt_by_name)?
+            let ldec = emit_leaf_copy(emit_decode_fn_unit(lfu.content, lfu.unit, lfu.unit_refs, move refs, ctx.rt_by_name)?)
             let calls = blood.link.direct_fn_call_targets(ldec.function, ldec.refs)
             let cand = blood.link.DirectLeafCandidate { id: lfu.id, function: ldec.function, refs: ldec.refs, types: ldec.types }
             raw_idxs.push(pool.cands.len())

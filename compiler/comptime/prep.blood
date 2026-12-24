@@ -514,6 +514,7 @@ priv fn ct_fn_nondet_scan(
     mut callees: Vec<u32>,
     mut consts: Vec<u32>,
 ) -> Option<str> {
+    if compiler.fn_replaceable(f) { return Option.Some("a weak @export, which C may replace when it links") }
     for blk in f.blocks {
         for inst in blk.insts {
             if prep_nondet_const_op(inst.op) is Option.Some(why) { return Option.Some(why) }

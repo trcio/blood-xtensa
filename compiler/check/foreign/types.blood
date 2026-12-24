@@ -159,6 +159,13 @@ pub fn export_signature(env: blood.Sigs, types: blood.Types, params: Vec<blood.S
     ExportSig { params: out, ret: c_abi_ret_seen(env, std.u32.MAX, types, ret, CrossingDir.Export, 0, mut seen)? }
 }
 
+/// Whether C may produce `ret` for Blood, as an extern op's result: no refined value, which only Blood's own
+/// code can promise.
+pub fn extern_result_ok(env: blood.Sigs, types: blood.Types, ret: blood.TyId) -> bool {
+    let seen = foreign_walk()
+    try { let _ = c_abi_ret_seen(env, std.u32.MAX, types, ret, CrossingDir.Extern, 0, mut seen)?; true } catch { ForeignRefused {} => false }
+}
+
 priv fn foreign_runtime_arg(params: Vec<ForeignParam>, ret: ForeignRet, errno: bool, variadic_from: Option<u8>) -> bool {
     params.len() == 1 && params[0] is ForeignParam.C { param } && param is compiler.CParam.Int { scalar } && scalar is compiler.BirScalar.U64 && ret is ForeignRet.C { ret: r } && r is compiler.CRet.NullableCStr && !errno && variadic_from is .None
 }

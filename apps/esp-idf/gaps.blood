@@ -131,7 +131,7 @@ priv fn note(k: Kind) -> (str, str) {
         Kind.Asm => ("`esp_hw_support/include/esp_fault.h:44`", "**New:** `@asm(\"rsr.prid %0\")` on an extern op, with at most one result, register operands only. It can't move the stack pointer, which FreeRTOS's port and the panic handler do.")
         Kind.VarargsDef => ("`log/src/os/log_write.c:38`", "**Missing.** A `std.ffi.VaList` parameter that an `@export` may end with, read with `next_u32`, `next_u64` and `next_f64`.")
         Kind.VarargsCall => ("`esp_driver_gpio/src/gpio.c:404`", "**Works.** One extern op per combination of argument types.")
-        Kind.WeakFn => ("`esp_system/panic.c:493`", "**Missing.** `@export(\"name\", weak: true)`.")
+        Kind.WeakFn => ("`esp_system/panic.c:493`", "**New:** `@export(\"name\", weak: true)`, which Blood's own calls go through as well. A weak reference, `extern` and tested against `NULL`, is still missing.")
         Kind.WeakData => ("`esp_app_format/esp_app_desc.c:26`", "**New:** every `@c_static` is a weak definition. IDF's weak constants also need `section:`.")
         Kind.MutZero => ("`esp_timer/src/esp_timer.c:88`", "**New:** `@c_static(\"s_ctx\", init: [0; 16])`, which is one linker symbol: two ports must not reuse a name.")
         Kind.MutInit => ("`esp_driver_uart/src/uart.c:207`", "**New:** `@c_static`, with words and symbol addresses in `init`.")

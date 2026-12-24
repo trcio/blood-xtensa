@@ -1,0 +1,198 @@
+/// Every kind of parameter and result an `@export` takes, on weak ones. Each comes twice: C defines the
+/// `wk_win_` one again and leaves the `wk_def_` one be. A default marks what it folds with 1, C's with 2.
+namespace weak.hooks
+
+@repr(C, u8)
+@derive(Eq, Copy)
+pub enum Color { Red, Green, Blue }
+
+@repr(C)
+@derive(Copy)
+pub struct Pair { pub a: u32, pub b: u32 }
+@repr(C)
+@derive(Copy)
+pub struct Wide { pub at: u64, pub n: u16, pub on: bool }
+@repr(C)
+@derive(Copy)
+pub struct Big { pub words: [u32; 9] }
+@repr(C)
+@derive(Copy)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+@repr(transparent)
+@derive(Copy)
+pub struct Meters { pub n: f32 }
+@repr(C, u32)
+@derive(Copy)
+pub enum Shape { Dot, Line { to: Pair }, Disc { r: f32 } }
+@repr(C, union)
+@derive(Copy)
+pub struct Word { pub all: u32, pub bytes: [u8; 4] }
+
+@overflow(wrap)
+pub fn fold(h: u64, v: u64) -> u64 { h * 31 + v }
+@overflow(wrap)
+priv fn fold_signed(h: u64, v: i64) -> u64 { h * 31 + v.to_u64() }
+
+priv fn narrow(m: u64, a: u8, b: i8, c: u16, d: i16, e: bool, f: i8, g: u8, h: i16) -> i8 {
+    let x = fold(fold_signed(fold(fold_signed(fold(m, a.to_u64()), b.to_i64()), c.to_u64()), d.to_i64()), if e { 1 } else { 0 })
+    fold_signed(fold(fold_signed(x, f.to_i64()), g.to_u64()), h.to_i64()).to_i8()
+}
+@export("wk_def_narrow", weak: true)
+pub fn def_narrow(a: u8, b: i8, c: u16, d: i16, e: bool, f: i8, g: u8, h: i16) -> i8 { narrow(1, a, b, c, d, e, f, g, h) }
+@export("wk_win_narrow", weak: true)
+pub fn win_narrow(a: u8, b: i8, c: u16, d: i16, e: bool, f: i8, g: u8, h: i16) -> i8 { narrow(1, a, b, c, d, e, f, g, h) }
+
+@export("wk_def_byte", weak: true)
+pub fn def_byte(x: u32) -> u8 { (x & 127).to_u8() }
+@export("wk_win_byte", weak: true)
+pub fn win_byte(x: u32) -> u8 { (x & 127).to_u8() }
+@export("wk_def_half", weak: true)
+pub fn def_half(x: i32) -> i16 { (x / 2).to_i16() }
+@export("wk_win_half", weak: true)
+pub fn win_half(x: i32) -> i16 { (x / 2).to_i16() }
+@export("wk_def_flag", weak: true)
+pub fn def_flag(x: u32) -> bool { x > 10 }
+@export("wk_win_flag", weak: true)
+pub fn win_flag(x: u32) -> bool { x > 10 }
+
+priv fn wide(m: u64, a: u32, b: u64, c: f32, d: f64, e: i64, f: u32) -> u64 {
+    fold(fold_signed(fold_signed(fold_signed(fold(fold(m, a.to_u64()), b), c.to_i64()), d.to_i64()), e), f.to_u64())
+}
+@export("wk_def_wide", weak: true)
+pub fn def_wide(a: u32, b: u64, c: f32, d: f64, e: i64, f: u32) -> u64 { wide(1, a, b, c, d, e, f) }
+@export("wk_win_wide", weak: true)
+pub fn win_wide(a: u32, b: u64, c: f32, d: f64, e: i64, f: u32) -> u64 { wide(1, a, b, c, d, e, f) }
+
+@export("wk_def_f32", weak: true)
+pub fn def_f32(x: f32) -> f32 { x + 1.0 }
+@export("wk_win_f32", weak: true)
+pub fn win_f32(x: f32) -> f32 { x + 1.0 }
+@export("wk_def_f64", weak: true)
+pub fn def_f64(x: f64) -> f64 { x + 1.0 }
+@export("wk_win_f64", weak: true)
+pub fn win_f64(x: f64) -> f64 { x + 1.0 }
+
+@export("wk_def_outs", weak: true)
+pub fn def_outs(mut a: u32, mut b: bool, mut c: i64, mut d: Color, mut e: u8) { a += 1; b = !b; c -= 1; d = Color.Green; e += 1 }
+@export("wk_win_outs", weak: true)
+pub fn win_outs(mut a: u32, mut b: bool, mut c: i64, mut d: Color, mut e: u8) { a += 1; b = !b; c -= 1; d = Color.Green; e += 1 }
+
+@export("wk_def_color", weak: true)
+pub fn def_color(c: Color) -> Color { if c is Color.Red { Color.Green } else { Color.Red } }
+@export("wk_win_color", weak: true)
+pub fn win_color(c: Color) -> Color { if c is Color.Red { Color.Green } else { Color.Red } }
+
+@overflow(wrap)
+priv fn records(p: Pair, mut q: Wide, move r: Pair, move s: Big) -> Pair {
+    q.at += p.a.to_u64(); q.n += 1; q.on = !q.on
+    Pair { a: p.b + r.a + s.words[8], b: r.b + 1 }
+}
+@export("wk_def_records", weak: true)
+pub fn def_records(p: Pair, mut q: Wide, move r: Pair, move s: Big) -> Pair { records(p, mut q, move r, move s) }
+@export("wk_win_records", weak: true)
+pub fn win_records(p: Pair, mut q: Wide, move r: Pair, move s: Big) -> Pair { records(p, mut q, move r, move s) }
+
+@export("wk_def_big", weak: true)
+pub fn def_big(x: u32) -> Big { Big { words: [x + 1; 9] } }
+@export("wk_win_big", weak: true)
+pub fn win_big(x: u32) -> Big { Big { words: [x + 1; 9] } }
+@export("wk_def_rgb", weak: true)
+pub fn def_rgb(move c: Rgb) -> Rgb { Rgb { r: c.b, g: c.g, b: c.r } }
+@export("wk_win_rgb", weak: true)
+pub fn win_rgb(move c: Rgb) -> Rgb { Rgb { r: c.b, g: c.g, b: c.r } }
+@export("wk_def_meters", weak: true)
+pub fn def_meters(m: Meters) -> Meters { Meters { n: m.n + 1.0 } }
+@export("wk_win_meters", weak: true)
+pub fn win_meters(m: Meters) -> Meters { Meters { n: m.n + 1.0 } }
+
+priv fn shape(a: Shape, b: Shape) -> Shape {
+    let size: f32 = match a { Shape.Dot => 0.0, Shape.Line { to } => to.a.to_f32(), Shape.Disc { r } => r }
+    match b { Shape.Dot => Shape.Disc { r: size }, Shape.Line { to } => Shape.Line { to: Pair { a: to.b, b: to.a } }, Shape.Disc { .. } => Shape.Dot }
+}
+@export("wk_def_shape", weak: true)
+pub fn def_shape(move a: Shape, b: Shape) -> Shape { shape(a, b) }
+@export("wk_win_shape", weak: true)
+pub fn win_shape(move a: Shape, b: Shape) -> Shape { shape(a, b) }
+
+@export("wk_def_union", weak: true)
+pub fn def_union(move w: Word) -> Word { Word { all: w.all ^ 1 } }
+@export("wk_win_union", weak: true)
+pub fn win_union(move w: Word) -> Word { Word { all: w.all ^ 1 } }
+
+@overflow(wrap)
+priv fn slices(a: [u8], mut b: [u32], c: [u16]) -> u32 {
+    let sum: u32 = c.len().to_u32()
+    for x in a { sum += x.to_u32() }
+    for x in mut b { x += 1 }
+    sum
+}
+@export("wk_def_slices", weak: true)
+pub fn def_slices(a: [u8], mut b: [u32], c: [u16]) -> u32 { slices(a, mut b, c) }
+@export("wk_win_slices", weak: true)
+pub fn win_slices(a: [u8], mut b: [u32], c: [u16]) -> u32 { slices(a, mut b, c) }
+
+@export("wk_def_handles", weak: true)
+pub fn def_handles(p: std.ffi.Ptr<u32>, q: Option<std.ffi.Ptr<u32>>, r: Option<std.ffi.Ptr<u32>>) -> Option<std.ffi.Ptr<u32>> { if r is .None { .Some(p) } else { q } }
+@export("wk_win_handles", weak: true)
+pub fn win_handles(p: std.ffi.Ptr<u32>, q: Option<std.ffi.Ptr<u32>>, r: Option<std.ffi.Ptr<u32>>) -> Option<std.ffi.Ptr<u32>> { if r is .None { .Some(p) } else { q } }
+@export("wk_def_cell", weak: true)
+pub fn def_cell(mut p: std.ffi.Ptr<u32>) { p = std.ffi.Ptr.null() }
+@export("wk_win_cell", weak: true)
+pub fn win_cell(mut p: std.ffi.Ptr<u32>) { p = std.ffi.Ptr.null() }
+
+@export("wk_def_sizes", weak: true)
+pub fn def_sizes(a: std.ffi.CULong, b: std.ffi.CSize, c: std.ffi.CLong) -> std.ffi.CSsize { std.ffi.CSsize.from_i64(a.to_u64().to_i64() - b.to_u64().to_i64() + c.to_i64()) }
+@export("wk_win_sizes", weak: true)
+pub fn win_sizes(a: std.ffi.CULong, b: std.ffi.CSize, c: std.ffi.CLong) -> std.ffi.CSsize { std.ffi.CSsize.from_i64(a.to_u64().to_i64() - b.to_u64().to_i64() + c.to_i64()) }
+
+@export("wk_def_maybe", weak: true)
+pub fn def_maybe(p: Option<Pair>, q: Option<Pair>) -> u32 { (if p is .Some(x) { x.a } else { 1000 }) + (if q is .Some(x) { x.b } else { 2000 }) }
+@export("wk_win_maybe", weak: true)
+pub fn win_maybe(p: Option<Pair>, q: Option<Pair>) -> u32 { (if p is .Some(x) { x.a } else { 1000 }) + (if q is .Some(x) { x.b } else { 2000 }) }
+
+/// Three whose bodies would mislead a caller that read them: one with no effect and one answer, one that
+/// leaves its `mut` argument alone, and one that never returns.
+@export("wk_win_count", weak: true)
+pub fn win_count() -> u32 { 7 }
+/// The same from a cold one, which callers reach by a call in place of a copy of that call.
+@cold
+@export("wk_win_rare", weak: true)
+pub fn win_rare() -> u32 { 7 }
+@export("wk_win_fill", weak: true)
+pub fn win_fill(mut p: Pair) {}
+@export("wk_win_stop", weak: true)
+pub fn win_stop() { assert false }
+
+@export("wk_def_sum", weak: true)
+pub fn def_sum(n: u32) -> u32 { if n == 0 { 0 } else { n + def_sum(n - 1) } }
+
+/// Calls from the file that defines them.
+@export("wk_near")
+pub fn near(x: u32) -> u32 { def_byte(x).to_u32() * 256 + win_byte(x).to_u32() }
+
+extern service Elsewhere { fn touched(x: u32) = "wk_touched"; }
+
+/// One that needs a C service, which is what lets a plain Blood function call it and pass it on.
+@export("wk_def_needy", weak: true)
+pub fn def_needy(x: u32) -> u32 needs { Elsewhere } { Elsewhere.touched(x); x + 100 }
+@export("wk_win_needy", weak: true)
+pub fn win_needy(x: u32) -> u32 needs { Elsewhere } { Elsewhere.touched(x); x + 100 }
+
+/// C defines these two again in another component's archive, one object of which the app links for something
+/// else in it, and the other for nothing: the first loses to C and the second stands.
+@export("wk_win_pulled", weak: true)
+pub fn win_pulled() -> u32 { 1 }
+@export("wk_def_unpulled", weak: true)
+pub fn def_unpulled() -> u32 { 1 }
+
+/// Defined again by the other Blood object, ../twin: this one weak and strong there, and both weak.
+@export("wk_twin_strong", weak: true)
+pub fn twin_strong() -> u32 { 1 }
+@export("wk_twin_weak", weak: true)
+pub fn twin_weak() -> u32 { 1 }
+
+/// These run with the flash cache off, as `linker.lf` says.
+@export("wk_def_iram", weak: true)
+pub fn def_iram(x: u32) -> u32 { x ^ 1 }
+@export("wk_win_iram", weak: true)
+pub fn win_iram(x: u32) -> u32 { x ^ 1 }
