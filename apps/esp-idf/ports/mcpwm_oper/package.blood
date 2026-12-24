@@ -1,0 +1,2 @@
+/// `components/esp_driver_mcpwm/src/mcpwm_oper.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "mcpwm_oper", entry: "mcpwm_oper.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
