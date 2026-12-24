@@ -1,0 +1,2 @@
+/// `components/newlib/heap.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "heap", entry: "heap.root", ffi: Ffi { symbols: ["*", "@asm"] } }

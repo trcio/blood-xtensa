@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/newlib/heap.c.
+
+/// `malloc`, `free` and the rest of C's allocator, on IDF's heap: every function
+/// `components/newlib/heap.c` exports.
+///
+/// This is the allocator Blood's own runtime calls, so nothing here may allocate through Blood: each
+/// function makes one plain call into the heap component. IDF's `newlib.lf` puts the whole object in IRAM,
+/// since code that runs with the flash cache off may use the heap.
+///
+/// Blood's compiler keeps five of these names for itself and refuses an `@export` of them, so they are
+/// exported with `blood_` in front and `port.cmake` has objcopy take it off.
+namespace heap;
+
+priv extern service Caps {
+    fn malloc(bytes: u32) -> u32 = "heap_caps_malloc_default";
+    fn realloc(block: u32, bytes: u32) -> u32 = "heap_caps_realloc_default";
+    fn aligned(alignment: u32, bytes: u32) -> u32 = "heap_caps_aligned_alloc_default";
+    fn free(block: u32) = "heap_caps_free";
+    /// In ROM, as `memset` is.
+    fn zero(at: u32, bytes: u32) = "bzero";
+}
+
+/// `struct mallinfo`.
+@repr(C) @derive(Copy)
+pub struct Info { arena: u32, ordblks: u32, smblks: u32, hblks: u32, hblkhd: u32, usmblks: u32, fsmblks: u32, uordblks: u32, fordblks: u32, keepcost: u32 }
+
+@inline(always) @overflow(wrap)
+priv fn zeroed(n: u32, bytes: u32) -> u32 needs { Caps } {
+    let total = n.to_u64() * bytes.to_u64()
+    if total > 0xFFFF_FFFF { return 0 }
+    let block = Caps.malloc(total.to_u32())
+    if block != 0 { Caps.zero(block, total.to_u32()) }
+    block
+}
+
+@export("blood_malloc")
+pub fn malloc(bytes: u32) -> u32 { provide { Caps } { Caps.malloc(bytes) } }
+@export("blood_calloc")
+pub fn calloc(n: u32, bytes: u32) -> u32 { provide { Caps } { zeroed(n, bytes) } }
+@export("blood_realloc")
+pub fn realloc(block: u32, bytes: u32) -> u32 { provide { Caps } { Caps.realloc(block, bytes) } }
+@export("blood_free")
+pub fn free(block: u32) { provide { Caps } { Caps.free(block) } }
+
+// newlib's reentrant forms. `struct _reent` has nothing the heap needs.
+
+@export("_malloc_r")
+pub fn malloc_r(_reent: u32, bytes: u32) -> u32 { provide { Caps } { Caps.malloc(bytes) } }
+@export("_free_r")
+pub fn free_r(_reent: u32, block: u32) { provide { Caps } { Caps.free(block) } }
+@export("_realloc_r")
+pub fn realloc_r(_reent: u32, block: u32, bytes: u32) -> u32 { provide { Caps } { Caps.realloc(block, bytes) } }
+@export("_calloc_r")
+pub fn calloc_r(_reent: u32, n: u32, bytes: u32) -> u32 { provide { Caps } { zeroed(n, bytes) } }
+
+@export("memalign")
+pub fn memalign(alignment: u32, bytes: u32) -> u32 { provide { Caps } { Caps.aligned(alignment, bytes) } }
+@export("aligned_alloc")
+pub fn aligned_alloc(alignment: u32, bytes: u32) -> u32 { provide { Caps } { Caps.aligned(alignment, bytes) } }
+
+/// Stores the block's address at `out`, or leaves `out` alone and answers `ENOMEM`: not in `errno`, by the
+/// standard. No bytes are no error, and a null block.
+@export("blood_posix_memalign")
+pub fn posix_memalign(out: u32, alignment: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Caps } {
+        let block = if bytes == 0 { 0 } else { Caps.aligned(alignment, bytes) }
+        if block == 0 && bytes != 0 { return idf.ENOMEM }
+        idf.store(out, block)
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object and not newlib's heap.
+@export("newlib_include_heap_impl")
+pub fn include() {}
+
+// What else newlib's heap offers. IDF's has nothing like these: they are here so that a program naming one
+// does not bring newlib's heap in with it, and each says it did nothing.
+
+@export("malloc_trim")
+pub fn malloc_trim(_pad: u32) -> i32 { 0 }
+@export("malloc_usable_size")
+pub fn malloc_usable_size(_block: u32) -> u32 { 0 }
+@export("malloc_stats")
+pub fn malloc_stats() {}
+@export("mallopt")
+pub fn mallopt(_parameter: i32, _value: i32) -> i32 { 0 }
+@export("mallinfo")
+pub fn mallinfo() -> Info { Info { arena: 0, ordblks: 0, smblks: 0, hblks: 0, hblkhd: 0, usmblks: 0, fsmblks: 0, uordblks: 0, fordblks: 0, keepcost: 0 } }
+
+// Aliases of `malloc` and `free` in C.
+
+@export("valloc")
+pub fn valloc(bytes: u32) -> u32 { provide { Caps } { Caps.malloc(bytes) } }
+@export("pvalloc")
+pub fn pvalloc(bytes: u32) -> u32 { provide { Caps } { Caps.malloc(bytes) } }
+@export("cfree")
+pub fn cfree(block: u32) { provide { Caps } { Caps.free(block) } }
+
+pub fn root() {}
