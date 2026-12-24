@@ -1,0 +1,211 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/newlib/stdatomic.c and the macros of
+// components/newlib/priv_include/esp_stdatomic.h.
+
+/// The atomic operations the ESP32 has no instruction for, which gcc and clang call by name: every
+/// function `components/newlib/stdatomic.c` exports for 8-byte integers, and for objects of any size.
+///
+/// Each holds one spinlock, with interrupts off, for as long as it touches the memory. C reads and writes
+/// that memory `volatile`, and so do these, a word at a time. IDF's `newlib.lf` puts the object in IRAM.
+///
+/// With `CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND` C defines the smaller sizes too, by hardware or by the
+/// lock as the address asks. `port.cmake` leaves C's file in such a build.
+namespace stdatomic;
+
+/// The operations of `ATOMIC_OP_FUNCTIONS`.
+priv const ADD: u32 = 0
+priv const SUB: u32 = 1
+priv const AND: u32 = 2
+priv const OR: u32 = 3
+priv const XOR: u32 = 4
+priv const NAND: u32 = 5
+
+/// `__ATOMIC_SEQ_CST`. Every order gets the strongest.
+priv const SEQUENTIAL: i32 = 5
+
+priv extern service Lock {
+    @c_static("blood_atomic_lock", init: [0xB33F_FFFF, 0]) fn word() -> std.ffi.MutPtr<u32>;
+    fn compare(a: u32, b: u32, bytes: u32) -> i32 = "memcmp";
+}
+
+/// `portENTER_CRITICAL_SAFE` and `portEXIT_CRITICAL_SAFE`: in a task or in an interrupt.
+@inline(always)
+priv fn begin() needs { Lock, idf.Rtos } { idf.enter(Lock.word().raw().to_u32()) }
+@inline(always)
+priv fn end() needs { Lock, idf.Rtos } { idf.exit(Lock.word().raw().to_u32()) }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32) -> u64 needs { std.Unsafe } { idf.reg_read(at).to_u64() | idf.reg_read(at + 4).to_u64() << 32 }
+@inline(always) @overflow(wrap)
+priv fn put(at: u32, value: u64) needs { std.Unsafe } {
+    idf.reg_write(at, value.to_u32())
+    idf.reg_write(at + 4, (value >> 32).to_u32())
+}
+
+@inline(always) @overflow(wrap)
+priv fn apply(op: u32, old: u64, value: u64) -> u64 {
+    if op == ADD { old + value }
+    else if op == SUB { old - value }
+    else if op == AND { old & value }
+    else if op == OR { old | value }
+    else if op == XOR { old ^ value }
+    else { ~(old & value) }
+}
+
+/// Changes the integer at `at` and answers what it was.
+@inline(always)
+priv fn change(op: u32, at: u32, value: u64) -> u64 needs { std.Unsafe, Lock, idf.Rtos } {
+    begin()
+    let old = get(at)
+    put(at, apply(op, old, value))
+    end()
+    old
+}
+
+@inline(always)
+priv fn exchange(at: u32, value: u64) -> u64 needs { std.Unsafe, Lock, idf.Rtos } {
+    begin()
+    let old = get(at)
+    put(at, value)
+    end()
+    old
+}
+
+/// Writes `desired` if the integer at `at` is `expected`. What it was.
+@inline(always)
+priv fn compare_and_swap(at: u32, expected: u64, desired: u64) -> u64 needs { std.Unsafe, Lock, idf.Rtos } {
+    begin()
+    let old = get(at)
+    if old == expected { put(at, desired) }
+    end()
+    old
+}
+
+@export("__atomic_exchange_8")
+pub fn exchange_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { exchange(at, value) } }
+
+/// Writes `desired` if the integer is the one at `expected`, and otherwise stores what it is there.
+@export("__atomic_compare_exchange_8")
+pub fn compare_exchange_8(at: u32, expected: u32, desired: u64, _weak: bool, _success: i32, _failure: i32) -> bool {
+    provide { std.Unsafe, Lock, idf.Rtos } {
+        begin()
+        let old = get(at)
+        let same = old == get(expected)
+        if same { put(at, desired) } else { put(expected, old) }
+        end()
+        same
+    }
+}
+
+@export("__atomic_load_8")
+pub fn load_8(at: u32, _order: i32) -> u64 {
+    provide { std.Unsafe, Lock, idf.Rtos } {
+        begin()
+        let value = get(at)
+        end()
+        value
+    }
+}
+
+@export("__atomic_store_8")
+pub fn store_8(at: u32, value: u64, _order: i32) {
+    provide { std.Unsafe, Lock, idf.Rtos } {
+        begin()
+        put(at, value)
+        end()
+    }
+}
+
+// Each operation twice, answering the old value and the new, and again under gcc's older names.
+
+@export("__atomic_fetch_add_8")
+pub fn fetch_add_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(ADD, at, value) } }
+@export("__atomic_add_fetch_8")
+pub fn add_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(ADD, change(ADD, at, value), value) } }
+@export("__sync_fetch_and_add_8")
+pub fn sync_fetch_and_add_8(at: u32, value: u64) -> u64 { fetch_add_8(at, value, SEQUENTIAL) }
+@export("__sync_add_and_fetch_8")
+pub fn sync_add_and_fetch_8(at: u32, value: u64) -> u64 { add_fetch_8(at, value, SEQUENTIAL) }
+@export("__atomic_fetch_sub_8")
+pub fn fetch_sub_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(SUB, at, value) } }
+@export("__atomic_sub_fetch_8")
+pub fn sub_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(SUB, change(SUB, at, value), value) } }
+@export("__sync_fetch_and_sub_8")
+pub fn sync_fetch_and_sub_8(at: u32, value: u64) -> u64 { fetch_sub_8(at, value, SEQUENTIAL) }
+@export("__sync_sub_and_fetch_8")
+pub fn sync_sub_and_fetch_8(at: u32, value: u64) -> u64 { sub_fetch_8(at, value, SEQUENTIAL) }
+@export("__atomic_fetch_and_8")
+pub fn fetch_and_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(AND, at, value) } }
+@export("__atomic_and_fetch_8")
+pub fn and_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(AND, change(AND, at, value), value) } }
+@export("__sync_fetch_and_and_8")
+pub fn sync_fetch_and_and_8(at: u32, value: u64) -> u64 { fetch_and_8(at, value, SEQUENTIAL) }
+@export("__sync_and_and_fetch_8")
+pub fn sync_and_and_fetch_8(at: u32, value: u64) -> u64 { and_fetch_8(at, value, SEQUENTIAL) }
+@export("__atomic_fetch_or_8")
+pub fn fetch_or_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(OR, at, value) } }
+@export("__atomic_or_fetch_8")
+pub fn or_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(OR, change(OR, at, value), value) } }
+@export("__sync_fetch_and_or_8")
+pub fn sync_fetch_and_or_8(at: u32, value: u64) -> u64 { fetch_or_8(at, value, SEQUENTIAL) }
+@export("__sync_or_and_fetch_8")
+pub fn sync_or_and_fetch_8(at: u32, value: u64) -> u64 { or_fetch_8(at, value, SEQUENTIAL) }
+@export("__atomic_fetch_xor_8")
+pub fn fetch_xor_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(XOR, at, value) } }
+@export("__atomic_xor_fetch_8")
+pub fn xor_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(XOR, change(XOR, at, value), value) } }
+@export("__sync_fetch_and_xor_8")
+pub fn sync_fetch_and_xor_8(at: u32, value: u64) -> u64 { fetch_xor_8(at, value, SEQUENTIAL) }
+@export("__sync_xor_and_fetch_8")
+pub fn sync_xor_and_fetch_8(at: u32, value: u64) -> u64 { xor_fetch_8(at, value, SEQUENTIAL) }
+@export("__atomic_fetch_nand_8")
+pub fn fetch_nand_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { change(NAND, at, value) } }
+@export("__atomic_nand_fetch_8")
+pub fn nand_fetch_8(at: u32, value: u64, _order: i32) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { apply(NAND, change(NAND, at, value), value) } }
+@export("__sync_fetch_and_nand_8")
+pub fn sync_fetch_and_nand_8(at: u32, value: u64) -> u64 { fetch_nand_8(at, value, SEQUENTIAL) }
+@export("__sync_nand_and_fetch_8")
+pub fn sync_nand_and_fetch_8(at: u32, value: u64) -> u64 { nand_fetch_8(at, value, SEQUENTIAL) }
+
+@export("__sync_bool_compare_and_swap_8")
+pub fn sync_bool_compare_and_swap_8(at: u32, expected: u64, desired: u64) -> bool { provide { std.Unsafe, Lock, idf.Rtos } { compare_and_swap(at, expected, desired) == expected } }
+@export("__sync_val_compare_and_swap_8")
+pub fn sync_val_compare_and_swap_8(at: u32, expected: u64, desired: u64) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { compare_and_swap(at, expected, desired) } }
+@export("__sync_lock_test_and_set_8")
+pub fn sync_lock_test_and_set_8(at: u32, value: u64) -> u64 { provide { std.Unsafe, Lock, idf.Rtos } { exchange(at, value) } }
+@export("__sync_lock_release_8")
+pub fn sync_lock_release_8(at: u32) { store_8(at, 0, SEQUENTIAL) }
+
+// Objects of any size, which clang calls these for above 4 bytes.
+
+@export("__atomic_load")
+pub fn load_any(bytes: u32, from: u32, to: u32, _order: i32) {
+    provide { Lock, idf.Rtos, idf.Libc } {
+        begin()
+        let _ = idf.Libc.copy(to, from, bytes)
+        end()
+    }
+}
+@export("__atomic_store")
+pub fn store_any(bytes: u32, to: u32, from: u32, _order: i32) {
+    provide { Lock, idf.Rtos, idf.Libc } {
+        begin()
+        let _ = idf.Libc.copy(to, from, bytes)
+        end()
+    }
+}
+@export("__atomic_compare_exchange")
+pub fn compare_exchange_any(bytes: u32, at: u32, expected: u32, desired: u32, _success: i32, _failure: i32) -> bool {
+    provide { Lock, idf.Rtos, idf.Libc } {
+        begin()
+        let same = Lock.compare(at, expected, bytes) == 0
+        let _ = if same { idf.Libc.copy(at, desired, bytes) } else { idf.Libc.copy(expected, at, bytes) }
+        end()
+        same
+    }
+}
+
+pub fn root() {}

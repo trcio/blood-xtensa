@@ -1,0 +1,5 @@
+if(CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND)
+    message(STATUS "Blood: stdatomic.c stays C with CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND")
+else()
+    blood_replace(COMPONENT newlib OBJECT stdatomic SOURCES stdatomic.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
+endif()
