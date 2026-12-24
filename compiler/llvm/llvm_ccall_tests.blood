@@ -1341,8 +1341,8 @@ priv fn cc_merge_shard(target_triple: str, first: Vec<EmitRow>, second: Vec<Emit
 }
 
 /// C's definition may win the link with other words at a smaller alignment, so LLVM must learn neither from
-/// Blood's. A writable static's address is emitted as it always was.
-test "a constant @c_static's address is opaque to LLVM, and is refused where the option is" {
+/// Blood's. The address of a symbol Blood only names has nothing to hide.
+test "an @c_static's address is opaque to LLVM, and is refused where the option is" {
     let words: Vec<blood.StaticItem> = [blood.StaticItem.Word { value: 7u32 }]
     let fixed = cc_addr_sig(blood.ffi_static_symbol(blood.c_link_spell("T", blood.CLink { constant: true }), words))
     let writable = cc_addr_sig(blood.ffi_static_symbol("T", words))
@@ -1352,7 +1352,10 @@ test "a constant @c_static's address is opaque to LLVM, and is refused where the
     assert hidden.contains(" = call ptr asm \"\", \"=r,0\"(ptr @T) nounwind willreturn memory(none)\n") && !hidden.contains("ptrtoint ptr @T")
     let plain = ""
     c_call(mut plain, mut fe, c, m, mut memo, 0, Option.None, writable, [])?
-    assert plain.contains(" = ptrtoint ptr @T to i64\n") && !plain.contains("asm")
+    assert plain.contains(" = call ptr asm \"\", \"=r,0\"(ptr @T) nounwind willreturn memory(none)\n") && !plain.contains("ptrtoint ptr @T")
+    let named = ""
+    c_call(mut named, mut fe, c, m, mut memo, 0, Option.None, cc_addr_sig("T"), [])?
+    assert named.contains(" = ptrtoint ptr @T to i64\n") && !named.contains("asm")
     let (wc, wfe, wmemo, wm): (FnCtx, FnEmitter, EmitMemo, BirModule) = cc_missing_addr_ctx(LlvmTarget.Wasm32Unknown)
     let refused = try { c_call(mut plain, mut wfe, wc, wm, mut wmemo, 0, Option.None, fixed, [])?; "" } catch { BodyGap { reason } => reason }
     assert refused.contains("no read-only memory")

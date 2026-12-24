@@ -512,14 +512,14 @@ priv fn c_objc_class_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
 /// `@export`'s entry point. Missing symbols (`target_lacks_c_symbol`) trap in `c_call` via
 /// [[missing_c_stub_call]] before reaching here so the canonical stub's address never escapes.
 ///
-/// A constant `@c_static`'s address passes through an empty `asm`, which costs no instruction: C may
+/// An `@c_static`'s address passes through an empty `asm`, which costs no instruction: C may
 /// replace the definition LLVM sees with other words at a smaller alignment, and LLVM trusts the
 /// alignment of a weak definition (`T + 4` became `T | 4`, which read word 0 of a table C had put 4
 /// bytes past a multiple of 8).
 priv fn c_symbol_addr_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, name: str) fails { BodyGap } {
     let id = fresh_tmp(mut fe); let dptr: str = "%areg_$dst"
     let at: str = "@${blood.c_link_name(name)}"
-    if blood.c_link_of(name).constant {
+    if name.contains(blood.C_STATIC_MARK) {
         emit_ir1(mut out, fe, "  %cfo_~n = call ptr asm \"\", \"=r,0\"(ptr ~0) nounwind willreturn memory(none)\n", id, at)
         at = "%cfo_$id"
     }
