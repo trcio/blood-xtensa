@@ -1,0 +1,667 @@
+// SPDX-FileCopyrightText: 2006-2016 Matthew Conte
+// SPDX-FileCopyrightText: 2024 Matthew Conte
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/tlsf/tlsf.c, tlsf_control_functions.h and tlsf_block_functions.h.
+
+/// TLSF, the two-level segregated fit allocator: every function `components/heap/tlsf/tlsf.c` exports,
+/// with its behaviour and its layout in memory. `malloc` and `free` take the same time however many
+/// blocks there are.
+///
+/// A pool is a row of blocks. Each starts with the address of the block before it, which counts only
+/// while that one is free and lies in its last word, then its own size. A free block also carries its
+/// links in the list of free blocks of about its size: the first level has a list for each power of two,
+/// and the second divides that range evenly. Two levels of bitmaps say which lists hold anything.
+///
+/// The control block and every block header may lie in instruction RAM, so all of them go through
+/// [[idf.word_at]] and its kin. A pool ends in a used block of no bytes.
+namespace tlsf;
+
+/// `block_header_t`.
+priv const PREV_PHYSICAL: u32 = 0
+priv const SIZE: u32 = 4
+priv const NEXT_FREE: u32 = 8
+priv const PREV_FREE: u32 = 12
+priv const HEADER: u32 = 16
+/// From a block's address to the memory it hands out, and the part of that which is the block's cost.
+priv const START: u32 = 8
+priv const OVERHEAD: u32 = 4
+priv const SMALLEST: u32 = 12
+
+/// The low bits of a block's size.
+priv const IS_FREE: u32 = 1
+priv const PREV_IS_FREE: u32 = 2
+priv const FLAGS: u32 = 3
+
+/// `control_t`: the block an empty list points at, five numbers packed in a word, the bytes of all the
+/// bookkeeping, the bitmaps and the lists.
+priv const SHAPE: u32 = 16
+priv const CONTROL_BYTES: u32 = 20
+priv const FIRST_MAP: u32 = 24
+priv const SECOND_MAPS: u32 = 28
+priv const LISTS: u32 = 32
+priv const CONTROL: u32 = 36
+
+priv const ALIGN: u32 = 4
+priv const ALIGN_LOG2: u32 = 2
+
+/// Two functions a program may define, which C declares weak: their addresses, 0 for one that nothing
+/// does. Heap poisoning defines both.
+priv extern service Hooks {
+    @asm(".weak tlsf_check_hook ; movi %0, tlsf_check_hook") fn check() -> u32;
+    @asm(".weak block_absorb_post_hook ; movi %0, block_absorb_post_hook") fn absorbed() -> u32;
+}
+
+priv extern service Callback {
+    @indirect fn check(hook: u64, start: u32, size: u32, is_free: bool) -> bool;
+    @indirect fn absorbed(hook: u64, start: u32, size: u32, is_free: bool);
+    @indirect fn walk(walker: u64, p: u32, size: u32, used: i32, user: u32) -> bool;
+}
+
+priv extern service Out {
+    fn align(format: std.ffi.CStr, ...bytes: u32) -> i32 = "printf";
+    fn sizes(format: std.ffi.CStr, ...least: u32, most: u32) -> i32 = "printf";
+    fn block(format: std.ffi.CStr, ...p: u32, state: std.ffi.CStr, size: u32, block: u32) -> i32 = "printf";
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { idf.Words } { idf.word_at(at, field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { idf.Words } { idf.set_word_at(at, field, value) }
+
+// The file names are literals, not `const`s: a `const` string is a record in flash that is read before the
+// condition is, and these functions run with the flash cache off.
+@inline(always)
+priv fn in_control(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"tlsf_control_functions.h", line, func, expr) }
+@inline(always)
+priv fn in_tlsf(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"tlsf.c", line, func, expr) }
+
+/// `control_t`'s packed word: `fl_index_count`, `fl_index_shift`, `fl_index_max`, `sl_index_count`,
+/// `sl_index_count_log2` and `small_block_size`, from the lowest bit up.
+@derive(Copy)
+priv struct Shape { firsts: u32, shift: u32, largest_log2: u32, seconds: u32, seconds_log2: u32, small: u32 }
+
+@inline(always) @overflow(wrap)
+priv fn shape(control: u32) -> Shape needs { idf.Words } {
+    let w = get(control, SHAPE)
+    Shape { firsts: w & 31, shift: w >> 5 & 7, largest_log2: w >> 8 & 63, seconds: w >> 14 & 63, seconds_log2: w >> 20 & 7, small: w >> 23 & 255 }
+}
+
+/// Where a list is: its first and second level.
+@derive(Copy)
+priv struct Place { first: u32, second: u32 }
+
+/// `tlsf_fls` of a number that isn't 0: the place of its highest bit.
+@inline(always) @overflow(wrap)
+priv fn highest_bit(n: u32) -> u32 needs { idf.Bits } { 31 - idf.leading_zeros(n) }
+/// `tlsf_ffs`, likewise the lowest.
+@inline(always) @overflow(wrap)
+priv fn lowest_bit(n: u32) -> u32 needs { idf.Bits } { highest_bit(n & (0 - n)) }
+
+@inline(always) @overflow(wrap)
+priv fn power_of_two(align: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } {
+    in_control(align & (align - 1) == 0, line, func, c"0 == (align & (align - 1)) && \"must align to a power of two\"")
+}
+@inline(always) @overflow(wrap)
+priv fn up(n: u32, align: u32) -> u32 { (n + (align - 1)) & ~(align - 1) }
+
+/// An allocation's size, whole in `align` and no less than the smallest block, or 0 for one that is
+/// nothing or too big: C's `adjust_request_size`.
+@inline(always) @overflow(wrap)
+priv fn adjusted(control: u32, size: u32, align: u32) -> u32 needs { idf.Words, idf.Libc } {
+    if size == 0 { return 0 }
+    if align != ALIGN { power_of_two(align, 243, c"align_up") }
+    let whole = up(size, align)
+    if whole >= largest(control) { 0 } else if whole > SMALLEST { whole } else { SMALLEST }
+}
+@inline(always) @overflow(wrap)
+priv fn largest(control: u32) -> u32 needs { idf.Words } { if control == 0 { 0 } else { 1u32 << shape(control).largest_log2 } }
+
+/// The list a block of `size` bytes belongs in: C's `mapping_insert`.
+@inline(always) @overflow(wrap)
+priv fn place_of(s: Shape, size: u32) -> Place needs { idf.Bits } {
+    if size < s.small { return Place { first: 0, second: size >> ALIGN_LOG2 } }
+    let bit = highest_bit(size)
+    Place { first: bit - (s.shift - 1), second: size >> (bit - s.seconds_log2) ^ 1u32 << s.seconds_log2 }
+}
+/// The size from which on every block of a list is big enough for `size` bytes: `mapping_search`.
+@inline(always) @overflow(wrap)
+priv fn rounded(control: u32, size: u32) -> u32 needs { idf.Words, idf.Bits } {
+    let s = shape(control)
+    if size < s.small { size } else { up(size, 1u32 << (highest_bit(size) - s.seconds_log2)) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn list_at(control: u32, s: Shape, at: Place) -> u32 needs { idf.Words } { get(control, LISTS) + 4 * ((at.first << s.seconds_log2) + at.second) }
+@inline(always) @overflow(wrap)
+priv fn map_at(control: u32, first: u32) -> u32 needs { idf.Words } { get(control, SECOND_MAPS) + 4 * first }
+
+@inline(always)
+priv fn size_of(block: u32) -> u32 needs { idf.Words } { get(block, SIZE) & ~FLAGS }
+@inline(always)
+priv fn is_free(block: u32) -> bool needs { idf.Words } { get(block, SIZE) & IS_FREE != 0 }
+@inline(always)
+priv fn raise(block: u32, flag: u32) needs { idf.Words } { set(block, SIZE, get(block, SIZE) | flag) }
+@inline(always)
+priv fn lower(block: u32, flag: u32) needs { idf.Words } { set(block, SIZE, get(block, SIZE) & ~flag) }
+
+@inline(always) @overflow(wrap)
+priv fn first_of(pool: u32) -> u32 { pool - OVERHEAD }
+/// The block after one whose size word is `word`: C's `block_next`.
+///
+/// C reads a block's size word again for each thing it asks of it. Here the word is read once and handed
+/// on, and written once: under the heap's lock nobody can tell.
+@inline(always) @overflow(wrap)
+priv fn after(block: u32, word: u32) -> u32 needs { idf.Libc } {
+    idf.check(word & ~FLAGS != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
+    block + OVERHEAD + (word & ~FLAGS)
+}
+@inline(always)
+priv fn next_of(block: u32) -> u32 needs { idf.Words, idf.Libc } { after(block, get(block, SIZE)) }
+
+/// Takes a free block out of the list at `at`: C's `remove_free_block`.
+@inline(always) @overflow(wrap)
+priv fn unlink(control: u32, s: Shape, block: u32, at: Place) needs { idf.Words, idf.Libc } {
+    let (prev, next) = (get(block, PREV_FREE), get(block, NEXT_FREE))
+    in_control(prev != 0, 372, c"remove_free_block", c"prev && \"prev_free field can not be null\"")
+    in_control(next != 0, 373, c"remove_free_block", c"next && \"next_free field can not be null\"")
+    set(next, PREV_FREE, prev)
+    set(prev, NEXT_FREE, next)
+    let list = list_at(control, s, at)
+    if idf.word(list) != block { return }
+    idf.set_word(list, next)
+    // The list's end is the control block itself, whose first field is the null block.
+    if next != control { return }
+    let map = map_at(control, at.first)
+    let left = idf.word(map) & ~(1u32 << at.second)
+    idf.set_word(map, left)
+    if left == 0 { set(control, FIRST_MAP, get(control, FIRST_MAP) & ~(1u32 << at.first)) }
+}
+
+/// Puts a free block of `size` bytes at the head of its list: C's `block_insert`.
+@inline(never) @overflow(wrap)
+priv fn insert(control: u32, block: u32, size: u32) needs { idf.Words, idf.Bits, idf.Libc } {
+    let s = shape(control)
+    let at = place_of(s, size)
+    let list = list_at(control, s, at)
+    let head = idf.word(list)
+    in_control(head != 0, 400, c"insert_free_block", c"current && \"free list cannot have a null entry\"")
+    in_control(block != 0, 401, c"insert_free_block", c"block && \"cannot insert a null entry into the free list\"")
+    set(block, NEXT_FREE, head)
+    set(block, PREV_FREE, control)
+    set(head, PREV_FREE, block)
+    in_control(block & (ALIGN - 1) == 0, 406, c"insert_free_block", c"block_to_ptr(block) == align_ptr(block_to_ptr(block), ALIGN_SIZE) && \"block not aligned properly\"")
+    idf.set_word(list, block)
+    set(control, FIRST_MAP, get(control, FIRST_MAP) | 1u32 << at.first)
+    let map = map_at(control, at.first)
+    idf.set_word(map, idf.word(map) | 1u32 << at.second)
+}
+
+/// Takes a free block of `size` bytes out of its list: C's `block_remove`.
+@inline(never)
+priv fn remove(control: u32, block: u32, size: u32) needs { idf.Words, idf.Bits, idf.Libc } {
+    let s = shape(control)
+    unlink(control, s, block, place_of(s, size))
+}
+
+@inline(always) @overflow(wrap)
+priv fn can_split(word: u32, size: u32) -> bool { word & ~FLAGS >= HEADER + size }
+
+/// Cuts a block, whose size word is `word`, to `size` bytes and the flags in `word`. Answers the rest of
+/// it, a block with `flags` and in no list yet.
+@inline(always) @overflow(wrap)
+priv fn split(block: u32, word: u32, size: u32, flags: u32) -> u32 needs { idf.Words, idf.Libc } {
+    let rest = block + OVERHEAD + size
+    let left = (word & ~FLAGS) - (size + OVERHEAD)
+    in_control(rest & (ALIGN - 1) == 0, 452, c"block_split", c"block_to_ptr(remaining) == align_ptr(block_to_ptr(remaining), ALIGN_SIZE) && \"remaining block not aligned properly\"")
+    in_control(left >= SMALLEST, 457, c"block_split", c"block_size(remaining) >= block_size_min && \"block split with invalid size\"")
+    set(rest, SIZE, left | flags)
+    set(block, SIZE, size | word & FLAGS)
+    let next = rest + OVERHEAD + left
+    set(next, PREV_PHYSICAL, rest)
+    raise(next, PREV_IS_FREE)
+    rest
+}
+
+/// Adds a block of `size` bytes to the free or just freed one in front of it, whose size word is `word`
+/// and becomes the one answered: C's `block_absorb`.
+@inline(always) @overflow(wrap)
+priv fn absorb(prev: u32, word: u32, block: u32, size: u32) -> u32 needs { std.Unsafe, idf.Words, Hooks, Callback, idf.Libc } {
+    in_control(word & ~FLAGS != 0, 501, c"block_absorb", c"!block_is_last(prev) && \"previous block can't be last\"")
+    let whole = word + size + OVERHEAD
+    set(prev, SIZE, whole)
+    set(prev + OVERHEAD + (whole & ~FLAGS), PREV_PHYSICAL, prev)
+    let hook = Hooks.absorbed()
+    if hook != 0 { Callback.absorbed(hook.to_u64(), block, HEADER, true) }
+    whole
+}
+/// Merges the block after this one into it, if that is free, and answers this one's size word.
+@inline(always)
+priv fn merge_next(control: u32, block: u32, word: u32) -> u32 needs { std.Unsafe, idf.Words, idf.Bits, Hooks, Callback, idf.Libc } {
+    // [[after]] has asserted that `block` isn't the last, so C's two asserts here can't fail.
+    let next = after(block, word)
+    let next_word = get(next, SIZE)
+    if next_word & IS_FREE == 0 { return word }
+    remove(control, next, next_word & ~FLAGS)
+    absorb(block, word, next, next_word & ~FLAGS)
+}
+
+/// Gives what a used block has past `size` bytes back to the pool.
+@inline(always)
+priv fn trim_used(control: u32, block: u32, word: u32, size: u32) needs { std.Unsafe, idf.Words, idf.Bits, Hooks, Callback, idf.Libc } {
+    in_control(word & IS_FREE == 0, 561, c"block_trim_used", c"!block_is_free(block) && \"block must be used\"")
+    if can_split(word, size) {
+        let rest = split(block, word, size, IS_FREE)
+        insert(control, rest, merge_next(control, rest, get(rest, SIZE)) & ~FLAGS)
+    }
+}
+
+/// Gives the first `size` bytes of a free block back to the pool, and answers the rest of it.
+@inline(always) @overflow(wrap)
+priv fn trim_leading(control: u32, block: u32, size: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
+    let word = get(block, SIZE)
+    if !can_split(word, size) { return block }
+    let rest = split(block, word, size - OVERHEAD, IS_FREE | PREV_IS_FREE)
+    set(rest, PREV_PHYSICAL, block)
+    insert(control, block, size - OVERHEAD)
+    rest
+}
+
+/// Takes a block of at least `size` bytes, a size [[rounded]] answered, out of its list, or answers 0:
+/// C's `block_locate_free` and `search_suitable_block`.
+@inline(never) @overflow(wrap)
+priv fn locate_free(control: u32, size: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
+    if size == 0 { return 0 }
+    let s = shape(control)
+    let at = place_of(s, size)
+    // Rounding can carry a very large size past the last list.
+    if at.first >= s.firsts { return 0 }
+    let map = idf.word(map_at(control, at.first)) & 0xFFFF_FFFFu32 << at.second
+    if map == 0 {
+        // Nothing in this range: the next larger one that has anything. C shifts by 32 if this is range 31.
+        let larger = get(control, FIRST_MAP) & 0xFFFF_FFFEu32 << at.first
+        if larger == 0 { return 0 }
+        at.first = lowest_bit(larger)
+        map = idf.word(map_at(control, at.first))
+    }
+    in_control(map != 0, 359, c"search_suitable_block", c"sl_map && \"internal error - second level bitmap is null\"")
+    at.second = lowest_bit(map)
+    let block = idf.word(list_at(control, s, at))
+    if block != 0 {
+        in_control(size_of(block) >= size, 618, c"block_locate_free", c"block_size(block) >= *size")
+        unlink(control, s, block, at)
+    }
+    block
+}
+
+/// Trims a free block, in no list, to `size` bytes, marks it used and answers its memory.
+@inline(never) @overflow(wrap)
+priv fn prepare_used(control: u32, block: u32, size: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
+    if block == 0 { return 0 }
+    let word = get(block, SIZE)
+    in_control(size != 0, 630, c"block_prepare_used", c"size && \"size must be non-zero\"")
+    in_control(word & IS_FREE != 0, 548, c"block_trim_free", c"block_is_free(block) && \"block must be free\"")
+    if can_split(word, size) {
+        // The rest follows a used block, once this one is marked.
+        let rest = split(block, word & ~IS_FREE, size, IS_FREE)
+        set(rest, PREV_PHYSICAL, block)
+        insert(control, rest, get(rest, SIZE) & ~FLAGS)
+    } else {
+        lower(after(block, word), PREV_IS_FREE)
+        set(block, SIZE, word & ~IS_FREE)
+    }
+    block + START
+}
+
+/// Lays out the control block for a pool of `bytes`: C's `control_construct`.
+@overflow(wrap)
+priv fn construct(control: u32, bytes: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
+    if bytes < CONTROL { return 0 }
+    let largest_log2 = 32 - idf.leading_zeros(bytes)
+    let seconds_log2: u32 = if bytes <= 16 * 1024 { 3 } else if bytes <= 256 * 1024 { 4 } else { 5 }
+    let shift = seconds_log2 + ALIGN_LOG2
+    let seconds = 1u32 << seconds_log2
+    let firsts = largest_log2 - shift + 1 & 31
+    let total = CONTROL + 4 * firsts + 4 * (firsts << seconds_log2)
+    set(control, SHAPE, firsts | shift << 5 | largest_log2 << 8 | seconds << 14 | seconds_log2 << 20 | (1u32 << shift) << 23)
+    set(control, CONTROL_BYTES, total)
+    if bytes < total + SMALLEST { return 0 }
+    set(control, NEXT_FREE, control)
+    set(control, PREV_FREE, control)
+    set(control, FIRST_MAP, 0)
+    let maps = control + CONTROL
+    let lists = maps + 4 * firsts
+    set(control, SECOND_MAPS, maps)
+    set(control, LISTS, lists)
+    // C's two asserts here hold for each of the three shapes above.
+    let at = maps
+    while at < lists { idf.set_word(at, 0); at += 4 }
+    let end = control + total
+    while at < end { idf.set_word(at, control); at += 4 }
+    control
+}
+
+@export("tlsf_check")
+@overflow(wrap)
+pub fn check(control: u32) -> i32 {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        let s = shape(control)
+        let wrong: i32 = 0
+        for i in 0..s.firsts {
+            let map = idf.word(map_at(control, i))
+            for j in 0..s.seconds {
+                let first = get(control, FIRST_MAP) & 1u32 << i != 0
+                let second = map & 1u32 << j != 0
+                let block = idf.word(list_at(control, s, Place { first: i, second: j }))
+                if !first && second { wrong -= 1 }
+                if !second {
+                    if block != control { wrong -= 1 }
+                    continue
+                }
+                if block == control { wrong -= 1 }
+                while block != control {
+                    let next = next_of(block)
+                    if !is_free(block) { wrong -= 1 }
+                    // Two free neighbours should be one block.
+                    if get(block, SIZE) & PREV_IS_FREE != 0 { wrong -= 1 }
+                    if is_free(next) { wrong -= 1 }
+                    if get(next, SIZE) & PREV_IS_FREE == 0 { wrong -= 1 }
+                    if size_of(block) < SMALLEST { wrong -= 1 }
+                    let at = place_of(s, size_of(block))
+                    if at.first != i || at.second != j { wrong -= 1 }
+                    block = get(block, NEXT_FREE)
+                }
+            }
+        }
+        wrong
+    }
+}
+
+@export("tlsf_walk_pool")
+@overflow(wrap)
+pub fn walk_pool(pool: u32, walker: u32, user: u32) {
+    provide { std.Unsafe, idf.Words, Out, idf.Libc } { provide { Callback } {
+        let block = first_of(pool)
+        while block != 0 && size_of(block) != 0 {
+            let (p, size, used) = (block + START, size_of(block), !is_free(block))
+            if walker == 0 { let _ = Out.block(c"\t%p %s size: %x (%p)\n", p, if used { c"used" } else { c"free" }, size, block) }
+            else if !Callback.walk(walker.to_u64(), p, size, if used { 1 } else { 0 }, user) { break }
+            block = next_of(block)
+        }
+    } }
+}
+
+@export("tlsf_block_size")
+@overflow(wrap)
+pub fn block_size(p: u32) -> u32 { provide { idf.Words } { if p == 0 { 0 } else { size_of(p - START) } } }
+
+/// Walks the pool as C's `integrity_walker` does: each block must say of the one before it what that one
+/// says of itself, and the hook, if there is one, must accept the block's memory.
+@export("tlsf_check_pool")
+@overflow(wrap)
+pub fn check_pool(pool: u32) -> i32 {
+    provide { std.Unsafe, idf.Words, Hooks, idf.Libc } { provide { Callback } {
+        let (block, hook) = (first_of(pool), Hooks.check())
+        let (wrong, was_free): (i32, bool) = (0, false)
+        while block != 0 && size_of(block) != 0 {
+            let free = is_free(block)
+            if (get(block, SIZE) & PREV_IS_FREE != 0) != was_free { wrong -= 1 }
+            if hook != 0 {
+                // A free block's memory starts after its links and ends before the next block's first word.
+                let good = if free { Callback.check(hook.to_u64(), block + HEADER, size_of(block) - NEXT_FREE - OVERHEAD, true) }
+                    else { Callback.check(hook.to_u64(), block + START, size_of(block), false) }
+                if !good { wrong -= 1 }
+            }
+            was_free = free
+            block = next_of(block)
+        }
+        wrong
+    } }
+}
+
+/// The largest allocation a free block of `size` bytes is sure to serve.
+@export("tlsf_fit_size")
+@overflow(wrap)
+pub fn fit_size(control: u32, size: u32) -> u32 {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        if size == 0 || control == 0 { return 0 }
+        let s = shape(control)
+        if size < s.small { return adjusted(control, size, ALIGN) }
+        size & ~((1u32 << (highest_bit(size) - s.seconds_log2)) - 1)
+    }
+}
+
+@export("tlsf_size")
+pub fn control_bytes(control: u32) -> u32 { provide { idf.Words } { if control == 0 { 0 } else { get(control, CONTROL_BYTES) } } }
+@export("tlsf_pool_overhead")
+pub fn pool_overhead() -> u32 { 2 * OVERHEAD }
+@export("tlsf_alloc_overhead")
+pub fn alloc_overhead() -> u32 { OVERHEAD }
+
+@inline(always) @overflow(wrap)
+priv fn add(control: u32, at: u32, bytes: u32) -> u32 needs { idf.Words, idf.Bits, Out, idf.Libc } {
+    let size = (bytes - 2 * OVERHEAD) & ~(ALIGN - 1)
+    if at & (ALIGN - 1) != 0 {
+        let _ = Out.align(c"tlsf_add_pool: Memory must be aligned by %u bytes.\n", ALIGN)
+        return 0
+    }
+    if size < SMALLEST || size > largest(control) {
+        let _ = Out.sizes(c"tlsf_add_pool: Memory size must be between %u and %u bytes.\n", 2 * OVERHEAD + SMALLEST, 2 * OVERHEAD + largest(control))
+        return 0
+    }
+    // One free block of everything, whose first word lies before the pool and is never used, then the
+    // last block.
+    let block = first_of(at)
+    set(block, SIZE, size | IS_FREE)
+    insert(control, block, size)
+    let last = block + OVERHEAD + size
+    set(last, PREV_PHYSICAL, block)
+    set(last, SIZE, PREV_IS_FREE)
+    at
+}
+@export("tlsf_add_pool")
+pub fn add_pool(control: u32, at: u32, bytes: u32) -> u32 { provide { idf.Words, idf.Bits, Out, idf.Libc } { add(control, at, bytes) } }
+
+@export("tlsf_remove_pool")
+pub fn remove_pool(control: u32, pool: u32) {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        let block = first_of(pool)
+        in_tlsf(is_free(block), 348, c"tlsf_remove_pool", c"block_is_free(block) && \"block should be free\"")
+        in_tlsf(!is_free(next_of(block)), 349, c"tlsf_remove_pool", c"!block_is_free(block_next(block)) && \"next block should not be free\"")
+        in_tlsf(size_of(next_of(block)) == 0, 350, c"tlsf_remove_pool", c"block_size(block_next(block)) == 0 && \"next block size should be zero\"")
+        remove(control, block, size_of(block))
+    }
+}
+
+@inline(always)
+priv fn make(at: u32, bytes: u32) -> u32 needs { idf.Words, idf.Bits, Out, idf.Libc } {
+    if at == 0 { return 0 }
+    if at & (ALIGN - 1) != 0 {
+        let _ = Out.align(c"tlsf_create: Memory must be aligned to %u bytes.\n", ALIGN)
+        return 0
+    }
+    construct(at, bytes)
+}
+@export("tlsf_create")
+pub fn create(at: u32, bytes: u32) -> u32 { provide { idf.Words, idf.Bits, Out, idf.Libc } { make(at, bytes) } }
+
+/// `most` is the largest the heap can get, 0 for what it has now.
+@export("tlsf_create_with_pool")
+@overflow(wrap)
+pub fn create_with_pool(at: u32, bytes: u32, most: u32) -> u32 {
+    provide { idf.Words, idf.Bits, Out, idf.Libc } {
+        let control = make(at, if most != 0 { most } else { bytes })
+        if control != 0 {
+            let used = get(control, CONTROL_BYTES)
+            let _ = add(control, at + used, bytes - used)
+        }
+        control
+    }
+}
+
+@export("tlsf_destroy")
+pub fn destroy(control: u32) {}
+
+@export("tlsf_get_pool")
+@overflow(wrap)
+pub fn get_pool(control: u32) -> u32 { provide { idf.Words } { if control == 0 { 0 } else { control + get(control, CONTROL_BYTES) } } }
+
+@export("tlsf_malloc")
+pub fn malloc(control: u32, size: u32) -> u32 {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        let whole = adjusted(control, size, ALIGN)
+        if whole == 0 { return 0 }
+        // C trims the block to the size it searched for, not to the one asked for.
+        let searched = rounded(control, whole)
+        prepare_used(control, locate_free(control, searched), searched)
+    }
+}
+
+/// Allocates `size` bytes at `address`, if a free block has them.
+@export("tlsf_malloc_addr")
+@overflow(wrap)
+pub fn malloc_at(control: u32, size: u32, address: u32) -> u32 {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        let start = address & ~(ALIGN - 1)
+        let wanted = up(size + (address - start), ALIGN)
+        let end = start + wanted
+        let (block, found) = (first_of(control + get(control, CONTROL_BYTES)), false)
+        loop {
+            let from = block + START
+            let to = from + size_of(block)
+            if from <= start && to > start {
+                if to < end || !is_free(block) { break }
+                found = true
+            } else if size_of(block) != 0 {
+                block = next_of(block)
+            }
+            if size_of(block) == 0 || found { break }
+        }
+        if !found { return 0 }
+        remove(control, block, size_of(block))
+        // Space in front becomes a block of its own, or goes with the allocation when it is too small.
+        let front = start - (block + START)
+        if front >= SMALLEST { prepare_used(control, trim_leading(control, block, front), wanted) } else { prepare_used(control, block, wanted + front) }
+    }
+}
+
+/// Allocates `size` bytes in which the byte at `offset` is aligned to `align`.
+@export("tlsf_memalign_offs")
+@overflow(wrap)
+pub fn memalign_offs(control: u32, align: u32, size: u32, offset: u32) -> u32 {
+    provide { idf.Words, idf.Bits, idf.Libc } {
+        let whole = adjusted(control, size, ALIGN)
+        let before = up(offset, ALIGN)
+        // A gap in front of the aligned memory must hold a free block of its own, for the block before it
+        // is in use and can't grow.
+        let least = HEADER + before
+        let roomy = adjusted(control, whole + align + least - before, align)
+        let over_aligned = align > ALIGN
+        let block = locate_free(control, rounded(control, if whole != 0 && over_aligned { roomy } else { whole }))
+        if block != 0 {
+            let p = block + START
+            let aligned = up(p, align)
+            let gap = aligned - p
+            if gap != 0 && gap < least || gap == 0 && before != 0 && over_aligned {
+                let short = least - gap
+                aligned = up(aligned + (if short > align { short } else { align }), align)
+                gap = aligned - p
+            }
+            if gap != 0 {
+                in_tlsf(gap >= least, 604, c"tlsf_memalign_offs", c"gap >= gap_minimum && \"gap size too small\"")
+                block = trim_leading(control, block, gap - before)
+            }
+        }
+        prepare_used(control, block, whole)
+    }
+}
+
+/// The exports this file calls, by their C names: a direct call would give Blood a second copy of the
+/// body, under a name no linker fragment places.
+priv extern service Own {
+    fn malloc(control: u32, size: u32) -> u32 = "tlsf_malloc";
+    fn memalign_offs(control: u32, align: u32, size: u32, offset: u32) -> u32 = "tlsf_memalign_offs";
+    fn free(control: u32, p: u32) = "tlsf_free";
+}
+
+@export("tlsf_memalign")
+pub fn memalign(control: u32, align: u32, size: u32) -> u32 { provide { Own } { Own.memalign_offs(control, align, size, 0) } }
+
+@export("tlsf_free")
+@overflow(wrap)
+pub fn free(control: u32, p: u32) {
+    provide { std.Unsafe, idf.Words, idf.Bits, Hooks, idf.Libc } { provide { Callback } {
+        if p == 0 { return }
+        let block = p - START
+        let word = get(block, SIZE)
+        in_tlsf(word & IS_FREE == 0, 630, c"tlsf_free", c"!block_is_free(block) && \"block already marked as free\"")
+        let next = after(block, word)
+        set(next, PREV_PHYSICAL, block)
+        raise(next, PREV_IS_FREE)
+        word = word | IS_FREE
+        set(block, SIZE, word)
+        if word & PREV_IS_FREE != 0 {
+            // C's `block_merge_prev`.
+            let prev = get(block, PREV_PHYSICAL)
+            in_control(prev != 0, 520, c"block_merge_prev", c"prev && \"prev physical block can't be null\"")
+            let prev_word = get(prev, SIZE)
+            in_control(prev_word & IS_FREE != 0, 521, c"block_merge_prev", c"block_is_free(prev) && \"prev block is not free though marked as such\"")
+            remove(control, prev, prev_word & ~FLAGS)
+            word = absorb(prev, prev_word, block, word & ~FLAGS)
+            block = prev
+        }
+        insert(control, block, merge_next(control, block, word) & ~FLAGS)
+    } }
+}
+
+/// Resizes in place when the block, with the free one after it, has the room, and moves otherwise. No
+/// memory is lost when that fails.
+@export("tlsf_realloc")
+@overflow(wrap)
+pub fn realloc(control: u32, p: u32, size: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, idf.Bits, Own, Hooks, idf.Libc } { provide { Callback } {
+        if p == 0 { return Own.malloc(control, size) }
+        if size == 0 {
+            Own.free(control, p)
+            return 0
+        }
+        let block = p - START
+        let word = get(block, SIZE)
+        let next_word = get(after(block, word), SIZE)
+        let now = word & ~FLAGS
+        let whole = adjusted(control, size, ALIGN)
+        if whole == 0 { return 0 }
+        in_tlsf(word & IS_FREE == 0, 681, c"tlsf_realloc", c"!block_is_free(block) && \"block already marked as free\"")
+        if whole > now {
+            if next_word & IS_FREE == 0 || whole > now + (next_word & ~FLAGS) + OVERHEAD {
+                let moved = Own.malloc(control, size)
+                if moved != 0 {
+                    let _ = idf.Libc.copy(moved, p, if now < size { now } else { size })
+                    Own.free(control, p)
+                }
+                return moved
+            }
+            word = merge_next(control, block, word)
+            lower(after(block, word), PREV_IS_FREE)
+        }
+        trim_used(control, block, word, whole)
+        p
+    } }
+}
+
+@export("tlsf_find_containing_block")
+@overflow(wrap)
+pub fn containing_block(pool: u32, p: u32) -> u32 {
+    provide { idf.Words, idf.Libc } {
+        let block = first_of(pool)
+        while block != 0 && size_of(block) != 0 {
+            let start = block + START
+            if !is_free(block) && start <= p && p < start + size_of(block) { return start }
+            block = next_of(block)
+        }
+        0
+    }
+}
+
+pub fn root() {}

@@ -1,0 +1,1 @@
+blood_replace(COMPONENT heap OBJECT tlsf SOURCES tlsf.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})

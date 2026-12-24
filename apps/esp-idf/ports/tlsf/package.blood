@@ -1,0 +1,2 @@
+/// `components/heap/tlsf/tlsf.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "tlsf", entry: "tlsf.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

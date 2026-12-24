@@ -1,0 +1,10 @@
+# IDF's linker.lf places tlsf.c function by function, and the exports here have the same names. In C the
+# helpers are all inlined; these four are functions here, which halves the code in IRAM.
+[mapping:blood_tlsf]
+archive: libheap.a
+entries:
+    if HEAP_PLACE_FUNCTION_INTO_FLASH = n:
+        tlsf:insert (noflash)
+        tlsf:remove (noflash)
+        tlsf:locate_free (noflash)
+        tlsf:prepare_used (noflash)
