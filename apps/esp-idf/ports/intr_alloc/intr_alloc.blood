@@ -1,0 +1,704 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/intr_alloc.c.
+
+/// The interrupt allocator: every function `components/esp_hw_support/intr_alloc.c` exports.
+///
+/// Each core has 32 interrupts of fixed level and type, and the interrupt matrix leads any peripheral's
+/// source to any of them. An allocation picks one that fits its flags, alone or shared, and leads the source
+/// there. What is known of an interrupt is a record on one list, sorted by core and number; a shared one's
+/// record has a list of its handlers, which [[run_shared]] calls in turn.
+///
+/// While the flash cache is off, `esp_intr_noniram_disable` keeps off every interrupt whose handler was not
+/// said to be in IRAM. That function, its counterpart, the switches of single interrupts and [[run_shared]]
+/// all run in that state, so `linker.lf` puts them in IRAM, and nothing they call here is out of line.
+namespace intr_alloc;
+
+/// `vector_desc_t`, by byte offset: a word of bitfields, the handlers when shared, and the next record.
+priv const INFO: u32 = 0
+priv const SHARERS: u32 = 4
+priv const NEXT: u32 = 8
+priv const RECORD_BYTES: u32 = 12
+
+/// Its bitfields: 16 bits of flags, the core, the interrupt's number, and in 8 signed bits the source when
+/// it has just one.
+priv const FLAGS: u32 = 0xFFFF
+priv const CORE_SHIFT: u32 = 16
+priv const NUMBER_SHIFT: u32 = 17
+priv const SOURCE_SHIFT: u32 = 22
+priv const SOURCE: u32 = 0xFF << 22
+
+/// Its flags.
+priv const RESERVED: u32 = 1
+priv const IN_IRAM: u32 = 2
+priv const SHARED: u32 = 4
+priv const TAKEN: u32 = 8
+
+/// `shared_vector_desc_t`: one of a shared interrupt's handlers. Its first word is whether it is off and, in
+/// 8 signed bits, its source. With a status register, the handler runs only when that has a bit of the mask.
+priv const OFF: u32 = 0
+priv const STATUS: u32 = 4
+priv const STATUS_MASK: u32 = 8
+priv const HANDLER: u32 = 12
+priv const ARGUMENT: u32 = 16
+priv const NEXT_SHARER: u32 = 20
+priv const SHARER_BYTES: u32 = 24
+priv const IS_OFF: u32 = 1
+
+/// `intr_handle_data_t`: an interrupt's record and, when it is shared, the handler's.
+priv const RECORD: u32 = 0
+priv const SHARER: u32 = 4
+priv const HANDLE_BYTES: u32 = 8
+
+/// `ESP_INTR_FLAG_*`.
+priv const LEVEL1: u32 = 1 << 1
+priv const LOW_AND_MEDIUM: u32 = 0x0E
+priv const HIGH: u32 = 0xF0
+priv const LEVELS: u32 = 0xFE
+priv const WANTS_SHARED: u32 = 1 << 8
+priv const EDGE: u32 = 1 << 9
+priv const IRAM: u32 = 1 << 10
+priv const STARTS_OFF: u32 = 1 << 11
+
+/// `esp_cpu_intr_desc_t`, and what its flags and types say: kept for something inside the CPU, not to be
+/// used at all; and level-triggered, edge-triggered, or neither, as some of the CPU's own are.
+@repr(C) @derive(Copy)
+pub struct Interrupt { priority: i32, kind: u32, flags: u32 }
+priv const SPECIAL: u32 = 1
+priv const UNUSABLE: u32 = 2
+priv const LEVEL_TRIGGERED: u32 = 0
+priv const EDGE_TRIGGERED: u32 = 1
+
+priv const CORES: i32 = 2
+priv const INTERRUPTS: u32 = 32
+/// `ETS_INTERNAL_UNUSED_INTR_SOURCE`, and the CPU's own interrupt that no source reaches: led there, a source
+/// is off.
+priv const NO_SOURCE: i32 = -99
+priv const NOWHERE: u32 = 6
+/// `tskNO_AFFINITY`, in IDF's own FreeRTOS.
+priv const ANY_CORE: u32 = 0x7FFF_FFFF
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+/// "Any number will do", and "none".
+priv const NONE: i32 = -1
+
+priv extern service State {
+    @c_static("blood_intr_lock", init: [0xB33F_FFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// The first record.
+    @c_static("blood_intr_records", init: [0]) fn records() -> std.ffi.MutPtr<u32>;
+    /// For each core: the interrupts to turn off with the flash cache, those that `esp_intr_noniram_disable`
+    /// did turn off, and whether it did.
+    @c_static("blood_intr_not_in_iram", init: [0, 0]) fn not_in_iram() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_intr_turned_off", init: [0, 0]) fn turned_off() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_intr_are_off", init: [0, 0]) fn are_off() -> std.ffi.MutPtr<u32>;
+    @c_symbol("shared_intr_isr") fn shared() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_intr_free_here") fn free_here() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_isr_names") fn names() -> std.ffi.Ptr<u32>;
+}
+
+/// `esp_cpu.h`'s inline functions come down to these.
+priv extern service Chip {
+    fn describe(core: i32, number: u32, mut out: Interrupt) = "esp_cpu_intr_get_desc";
+    fn has_handler(number: u32, core: u32) -> bool = "xt_int_has_handler";
+    fn set_handler(number: u32, handler: u32, arg: u32) -> u32 = "xt_set_interrupt_handler";
+    fn turn_on(mask: u32) = "xt_ints_on";
+    fn turn_off(mask: u32) = "xt_ints_off";
+    fn acknowledge(mask: u32) = "xthal_set_intclear";
+    fn route(core: u32, source: i32, number: u32) = "esp_rom_route_intr_matrix";
+    fn rtc_off(core: u32) = "rtc_isr_noniram_disable";
+    fn rtc_on(core: u32) = "rtc_isr_noniram_enable";
+    @asm("rsr.intenable %0") fn enabled() -> u32;
+}
+
+priv extern service Os {
+    fn malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn call_on(core: u32, function: u32, arg: u32) -> i32 = "esp_ipc_call_blocking";
+    fn core_of(task: u32) -> u32 = "xTaskGetCoreID";
+    fn cores_of(task: u32) -> u32 = "vTaskCoreAffinityGet";
+}
+
+/// This file's own exports, by their C names.
+priv extern service Own {
+    fn allocate(source: i32, flags: u32, status: u32, mask: u32, handler: u32, arg: u32, out: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn disable(handle: u32) -> i32 = "esp_intr_disable";
+}
+
+priv extern service Callback { @indirect fn run(handler: u64, arg: u32); }
+
+priv extern service Print {
+    fn checking(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, core: u32) = "esp_rom_printf";
+    fn checked(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, core: u32, flags: u32) = "esp_rom_printf";
+    fn connected(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, source: i32, number: u32, core: u32) = "esp_rom_printf";
+    fn removed(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, which: std.ffi.CStr, left: std.ffi.CStr) = "esp_rom_printf";
+    fn freed(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr) = "esp_rom_printf";
+    fn none_free(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, source: u32, flags: u32) = "esp_log_write";
+    /// `fprintf`, for the dump.
+    fn text(file: u32, format: std.ffi.CStr) -> i32 = "fprintf";
+    fn number(file: u32, format: std.ffi.CStr, ...n: i32) -> i32 = "fprintf";
+    fn kind(file: u32, format: std.ffi.CStr, ...priority: i32, kind: std.ffi.CStr) -> i32 = "fprintf";
+    fn name(file: u32, format: std.ffi.CStr, ...name: u32) -> i32 = "fprintf";
+    /// `struct _reent`, whose third word is `stdout`.
+    fn reent() -> u32 = "__getreent";
+}
+
+/// `_ESP_LOG_EARLY_ENABLED`.
+@inline(always)
+priv fn logs(level: u32) -> bool needs { std.Unsafe, idf.Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= level && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= level
+}
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"intr_alloc.c", line, func, expr) }
+
+@inline(always)
+priv fn lock() -> u32 needs { State } { State.lock().raw().to_u32() }
+@inline(always)
+priv fn first_record() -> u32 needs { std.Unsafe, State } { idf.load(State.records().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn not_in_iram(core: u32) -> u32 needs { State } { State.not_in_iram().raw().to_u32() + 4 * core }
+@inline(always) @overflow(wrap)
+priv fn turned_off(core: u32) -> u32 needs { State } { State.turned_off().raw().to_u32() + 4 * core }
+@inline(always) @overflow(wrap)
+priv fn are_off(core: u32) -> u32 needs { State } { State.are_off().raw().to_u32() + 4 * core }
+
+/// One interrupt's bit.
+@inline(always)
+priv fn bit(number: u32) -> u32 { 1u32 << (number & 31) }
+
+// The fields of a record
+
+@inline(always)
+priv fn flags_of(record: u32) -> u32 needs { std.Unsafe } { idf.load(record + INFO) & FLAGS }
+/// Writes the flags in `mask` and no other field.
+@inline(always)
+priv fn set_flags(record: u32, mask: u32, flags: u32) needs { std.Unsafe } { idf.store(record + INFO, idf.load(record + INFO) & ~mask | flags) }
+@inline(always)
+priv fn core_of(record: u32) -> u32 needs { std.Unsafe } { idf.load(record + INFO) >> CORE_SHIFT & 1 }
+@inline(always)
+priv fn number_of(record: u32) -> u32 needs { std.Unsafe } { idf.load(record + INFO) >> NUMBER_SHIFT & 31 }
+@inline(always) @overflow(wrap)
+priv fn source_of(record: u32) -> i32 needs { std.Unsafe } { (idf.load(record + INFO) << 2).to_i32() >> 24 }
+@inline(always) @overflow(wrap)
+priv fn set_source(record: u32, source: i32) needs { std.Unsafe } { set_flags(record, SOURCE, source.to_u32() << SOURCE_SHIFT & SOURCE) }
+/// A sharer's source.
+@inline(always) @overflow(wrap)
+priv fn sharer_source(sharer: u32) -> i32 needs { std.Unsafe } { (idf.load(sharer + OFF) << 23).to_i32() >> 24 }
+
+// Finding an interrupt. The callers hold the lock.
+
+/// The record of an interrupt, or 0.
+@overflow(wrap)
+priv fn find(number: i32, core: i32) -> u32 needs { std.Unsafe, State } {
+    let at = first_record()
+    while at != 0 && (core_of(at).to_i32() != core || number_of(at).to_i32() != number) { at = idf.load(at + NEXT) }
+    at
+}
+
+/// The record of an interrupt, made and put in its place on the list if there was none. 0 without memory.
+@overflow(wrap)
+priv fn find_or_make(number: i32, core: i32) -> u32 needs { std.Unsafe, State, Os } {
+    let found = find(number, core)
+    if found != 0 { return found }
+    let made = Os.malloc(RECORD_BYTES, CAP_INTERNAL_8BIT)
+    if made == 0 { return 0 }
+    // The core and the number are neighbours, so together they are the order.
+    let place = (core.to_u32() & 1) << CORE_SHIFT | (number.to_u32() & 31) << NUMBER_SHIFT
+    idf.store(made + INFO, place)
+    idf.store(made + SHARERS, 0)
+    let link = State.records().raw().to_u32()
+    while idf.load(link) != 0 {
+        let at = idf.load(link)
+        if core_of(at) > core_of(made) || core_of(at) == core_of(made) && number_of(at) >= number_of(made) { break }
+        link = at + NEXT
+    }
+    idf.store(made + NEXT, idf.load(link))
+    idf.store(link, made)
+    made
+}
+
+/// The record of the interrupt that `source` leads to on `core`, or 0.
+@overflow(wrap)
+priv fn find_source(source: i32, core: i32) -> u32 needs { std.Unsafe, State, idf.Libc } {
+    let at = first_record()
+    while at != 0 {
+        if core_of(at).to_i32() == core {
+            if flags_of(at) & SHARED == 0 {
+                if source_of(at) == source { return at }
+            } else {
+                let sharer = idf.load(at + SHARERS)
+                check(sharer != 0, 192, c"find_desc_for_source", c"svd != NULL")
+                while sharer != 0 {
+                    if sharer_source(sharer) == source { return at }
+                    sharer = idf.load(sharer + NEXT_SHARER)
+                }
+            }
+        }
+        at = idf.load(at + NEXT)
+    }
+    0
+}
+
+/// Whether an interrupt fits `flags`. `own` are its record's flags, 0 when it has no record. An interrupt
+/// kept for the CPU's own use fits only when it was asked for by number, by a `force` that isn't [[NONE]].
+@overflow(wrap)
+priv fn fits(number: u32, interrupt: Interrupt, own: u32, flags: u32, force: i32) -> bool needs { Chip, idf.Libc, idf.Cpu } {
+    if interrupt.flags & UNUSABLE != 0 || interrupt.flags & SPECIAL != 0 && force == NONE { return false }
+    if flags & bit(interrupt.priority.to_u32()) == 0 { return false }
+    // One that is neither will do for both.
+    if interrupt.kind == (if flags & EDGE != 0 { LEVEL_TRIGGERED } else { EDGE_TRIGGERED }) { return false }
+    if own & RESERVED != 0 { return false }
+    check(own & SHARED == 0 || own & TAKEN == 0, 301, c"is_vect_desc_usable", c"!((vd->flags & VECDESC_FL_SHARED) && (vd->flags & VECDESC_FL_NONSHARED))")
+    if own & TAKEN != 0 { return false }
+    if own & SHARED != 0 { return flags & WANTS_SHARED != 0 && (own & IN_IRAM != 0) == (flags & IRAM != 0) }
+    // Taken by `esp_cpu_intr_set_handler`, behind this file's back.
+    !Chip.has_handler(number, idf.core_id())
+}
+
+/// [[fits]] for one interrupt, looked up.
+priv fn fits_as(number: u32, core: i32, own: u32, flags: u32, force: i32) -> bool needs { Chip, idf.Libc, idf.Cpu } {
+    let interrupt = Interrupt { priority: 0, kind: 0, flags: 0 }
+    Chip.describe(core, number, mut interrupt)
+    fits(number, interrupt, own, flags, force)
+}
+
+/// The number of the interrupt to use, or [[NONE]]: the one `source` leads to already, `force` when that is
+/// a number, or else the one of the lowest level that fits. Of shared ones, the one with the fewest handlers.
+@overflow(wrap)
+priv fn choose(given: u32, core: i32, force: i32, source: i32) -> i32 needs { std.Unsafe, State, Chip, idf.Libc, idf.Cpu } {
+    let flags = if given & LEVELS == 0 { given | LOW_AND_MEDIUM } else { given }
+    let known = find_source(source, core)
+    if known != 0 {
+        let number = number_of(known)
+        if force != NONE && force != number.to_i32() || !fits_as(number, core, flags_of(known), flags, force) { return NONE }
+        return number.to_i32()
+    }
+    if force != NONE {
+        let record = find(force, core)
+        return if fits_as(force.to_u32(), core, if record != 0 { flags_of(record) } else { 0 }, flags, force) { force } else { NONE }
+    }
+    let (best, best_priority, fewest): (i32, i32, u32) = (NONE, 9, 0x7FFF_FFFF)
+    for number in 0..INTERRUPTS {
+        let record = find(number.to_i32(), core)
+        let own = if record != 0 { flags_of(record) } else { 0 }
+        let interrupt = Interrupt { priority: 0, kind: 0, flags: 0 }
+        Chip.describe(core, number, mut interrupt)
+        if !fits(number, interrupt, own, flags, force) { continue }
+        if flags & WANTS_SHARED != 0 && own & SHARED != 0 {
+            let sharers: u32 = 0
+            let at = idf.load(record + SHARERS)
+            while at != 0 {
+                sharers += 1
+                at = idf.load(at + NEXT_SHARER)
+            }
+            if sharers < fewest || best_priority > interrupt.priority {
+                best = number.to_i32()
+                fewest = sharers
+                best_priority = interrupt.priority
+            }
+        } else if (flags & WANTS_SHARED == 0 || best == NONE) && best_priority > interrupt.priority {
+            best = number.to_i32()
+            best_priority = interrupt.priority
+        }
+    }
+    best
+}
+
+/// Marks an interrupt for a use outside this file.
+@inline(always)
+priv fn mark(number: i32, core: i32, flags: u32) -> i32 needs { std.Unsafe, State, Os, idf.Rtos } {
+    if number > 31 || core >= CORES { return idf.INVALID_ARG }
+    idf.enter_from_task(lock())
+    let record = find_or_make(number, core)
+    if record != 0 { set_flags(record, FLAGS, flags) }
+    idf.exit_from_task(lock())
+    if record != 0 { idf.OK } else { idf.NO_MEM }
+}
+
+@export("esp_intr_mark_shared")
+pub fn mark_shared(number: i32, core: i32, in_iram: bool) -> i32 {
+    provide { std.Unsafe, State, Os, idf.Rtos } { mark(number, core, if in_iram { SHARED | IN_IRAM } else { SHARED }) }
+}
+
+@export("esp_intr_reserve")
+pub fn reserve(number: i32, core: i32) -> i32 { provide { std.Unsafe, State, Os, idf.Rtos } { mark(number, core, RESERVED) } }
+
+// Allocating
+
+/// `esp_ptr_in_iram`, `esp_ptr_in_rtc_iram_fast` or `esp_ptr_in_rom`.
+@inline(always)
+priv fn runs_without_flash(p: u32) -> bool { idf.in_iram(p) || p >= 0x400C_0000 && p < 0x400C_2000 || p >= 0x4000_0000 && p < 0x4007_0000 }
+
+@export("esp_intr_ptr_in_isr_region")
+pub fn in_isr_region(p: u32) -> bool { runs_without_flash(p) }
+
+/// The interrupt a source of the CPU's own is tied to, or [[NONE]] for any other source.
+@inline(always)
+priv fn tied_to(source: i32) -> i32 {
+    if source == -1 { 6 } else if source == -2 { 15 } else if source == -3 { 16 } else if source == -4 { 7 } else if source == -5 { 29 } else if source == -6 { 11 } else { NONE }
+}
+
+/// What a caller asks for.
+@derive(Copy)
+priv struct Request { source: i32, flags: u32, status: u32, mask: u32, handler: u32, arg: u32 }
+
+/// Gives the interrupt `number` to the request. The caller holds the lock.
+@overflow(wrap)
+priv fn take(r: Request, core: u32, number: u32, handle: u32) -> i32 needs { std.Unsafe, State, Chip, Os, Own } {
+    let record = find_or_make(number.to_i32(), core.to_i32())
+    if record == 0 { return idf.NO_MEM }
+    if r.flags & WANTS_SHARED != 0 {
+        let sharer = Os.malloc(SHARER_BYTES, CAP_INTERNAL_8BIT)
+        if sharer == 0 { return idf.NO_MEM }
+        idf.store(sharer + OFF, (r.source.to_u32() & 0xFF) << 1)
+        idf.store(sharer + STATUS, r.status)
+        idf.store(sharer + STATUS_MASK, r.mask)
+        idf.store(sharer + HANDLER, r.handler)
+        idf.store(sharer + ARGUMENT, r.arg)
+        idf.store(sharer + NEXT_SHARER, idf.load(record + SHARERS))
+        idf.store(record + SHARERS, sharer)
+        set_flags(record, SHARED, SHARED)
+        let _ = Chip.set_handler(number, std.ffi.CFn.raw(State.shared()).to_u32(), record)
+    } else {
+        set_flags(record, FLAGS, TAKEN)
+        if r.handler != 0 { let _ = Chip.set_handler(number, r.handler, r.arg) }
+        if r.flags & EDGE != 0 { Chip.acknowledge(bit(number)) }
+        set_source(record, r.source)
+    }
+    let masks = not_in_iram(core)
+    if r.flags & IRAM != 0 {
+        set_flags(record, IN_IRAM, IN_IRAM)
+        idf.store(masks, idf.load(masks) & ~bit(number))
+    } else {
+        set_flags(record, IN_IRAM, 0)
+        idf.store(masks, idf.load(masks) | bit(number))
+    }
+    if r.source >= 0 { Chip.route(core, r.source, number) }
+    idf.store(handle + RECORD, record)
+    idf.store(handle + SHARER, idf.load(record + SHARERS))
+    Chip.turn_on(bit(number))
+    // It cannot come before the lock is given back, and by then it is off again.
+    if r.flags & STARTS_OFF != 0 { let _ = Own.disable(handle) }
+    idf.OK
+}
+
+/// Allocates an interrupt on the calling core. Logs go through the ROM's `printf`, because this runs before
+/// the scheduler too.
+@export("esp_intr_alloc_intrstatus")
+@overflow(wrap)
+pub fn allocate(source: i32, given: u32, status: u32, mask: u32, handler: u32, arg: u32, out: u32) -> i32 {
+    provide { std.Unsafe, State, Chip, Os, Own, Print, idf.Rtos, idf.Libc, idf.Cpu, idf.Log, idf.Early } {
+        if logs(idf.VERBOSE) { Print.checking(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_intr_alloc_intrstatus (cpu %u): checking args\u{1b}[0m\n" } else { c"V (%lu) %s: esp_intr_alloc_intrstatus (cpu %u): checking args\n" }, idf.Log.timestamp(), c"intr_alloc", idf.core_id()) }
+        let shared = given & WANTS_SHARED != 0
+        // A shared interrupt is level-triggered, and has a handler and a peripheral's source. Levels above 3
+        // take no handler in C.
+        if shared && (given & EDGE != 0 || handler == 0 || source < 0) || given & HIGH != 0 && handler != 0 { return idf.INVALID_ARG }
+        if status != 0 && mask == 0 { return idf.INVALID_ARG }
+        if given & IRAM != 0 && handler != 0 && !runs_without_flash(handler) { return idf.INVALID_ARG }
+        let flags = if given & LEVELS != 0 { given } else if shared { given | LEVEL1 } else { given | LOW_AND_MEDIUM }
+        if logs(idf.VERBOSE) { Print.checked(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_intr_alloc_intrstatus (cpu %u): Args okay. Resulting flags 0x%X\u{1b}[0m\n" } else { c"V (%lu) %s: esp_intr_alloc_intrstatus (cpu %u): Args okay. Resulting flags 0x%X\n" }, idf.Log.timestamp(), c"intr_alloc", idf.core_id(), flags) }
+
+        let handle = Os.malloc(HANDLE_BYTES, CAP_INTERNAL_8BIT)
+        if handle == 0 { return idf.NO_MEM }
+        idf.enter_from_task(lock())
+        let core = idf.core_id()
+        let number = choose(flags, core.to_i32(), tied_to(source), source)
+        let e = if number == NONE { idf.NOT_FOUND } else {
+            take(Request { source: source, flags: flags, status: status, mask: mask, handler: handler, arg: arg }, core, number.to_u32(), handle)
+        }
+        idf.exit_from_task(lock())
+        if e != idf.OK {
+            idf.Libc.free(handle)
+            if e == idf.NOT_FOUND && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                Print.none_free(idf.ERROR, c"intr_alloc", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: No free interrupt inputs for %s interrupt (flags 0x%X)\u{1b}[0m\n" } else { c"E (%lu) %s: No free interrupt inputs for %s interrupt (flags 0x%X)\n" },
+                    idf.Log.timestamp(), c"intr_alloc", name_of(source), flags)
+            }
+            return e
+        }
+        if out != 0 { idf.store(out, handle) } else { idf.Libc.free(handle) }
+        if logs(idf.DEBUG) { Print.connected(if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: Connected src %d to int %d (cpu %lu)\u{1b}[0m\n" } else { c"D (%lu) %s: Connected src %d to int %d (cpu %lu)\n" }, idf.Log.timestamp(), c"intr_alloc", source, number.to_u32(), core) }
+        idf.OK
+    }
+}
+
+/// `esp_isr_names[source]`. As in C, nothing checks that it is a peripheral's.
+@inline @overflow(wrap)
+priv fn name_of(source: i32) -> u32 needs { std.Unsafe, State } { idf.load(State.names().raw().to_u32() + 4 * source.to_u32()) }
+
+@export("esp_intr_alloc")
+pub fn allocate_plain(source: i32, flags: u32, handler: u32, arg: u32, out: u32) -> i32 { provide { Own } { Own.allocate(source, flags, 0, 0, handler, arg, out) } }
+
+// Freeing
+
+/// Takes the handler off its interrupt, on the interrupt's own core, and with the last one the interrupt off
+/// its use. The record stays on the list.
+@overflow(wrap)
+priv fn release(handle: u32) needs { std.Unsafe, State, Chip, Own, Print, idf.Rtos, idf.Libc, idf.Log, idf.Early } {
+    idf.enter_from_task(lock())
+    let _ = Own.disable(handle)
+    let record = idf.load(handle + RECORD)
+    let last = false
+    if flags_of(record) & SHARED != 0 {
+        check(idf.load(record + SHARERS) != 0, 768, c"intr_free_for_current_cpu", c"svd")
+        let link = record + SHARERS
+        while idf.load(link) != 0 && idf.load(link) != idf.load(handle + SHARER) { link = idf.load(link) + NEXT_SHARER }
+        let sharer = idf.load(link)
+        if sharer != 0 {
+            idf.store(link, idf.load(sharer + NEXT_SHARER))
+            idf.Libc.free(sharer)
+        }
+        last = idf.load(record + SHARERS) == 0
+        if logs(idf.VERBOSE) {
+            Print.removed(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_intr_free: Deleting shared int: %s. Shared int is %s\u{1b}[0m\n" } else { c"V (%lu) %s: esp_intr_free: Deleting shared int: %s. Shared int is %s\n" }, idf.Log.timestamp(), c"intr_alloc",
+                if sharer != 0 { c"not found or last one" } else { c"deleted" }, if last { c"empty now." } else { c"still in use" })
+        }
+    }
+    if flags_of(record) & TAKEN != 0 || last {
+        if logs(idf.VERBOSE) { Print.freed(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_intr_free: Disabling int, killing handler\u{1b}[0m\n" } else { c"V (%lu) %s: esp_intr_free: Disabling int, killing handler\n" }, idf.Log.timestamp(), c"intr_alloc") }
+        let number = number_of(record)
+        let _ = Chip.set_handler(number, 0, number)
+        set_flags(record, TAKEN | RESERVED | SHARED, 0)
+        set_source(record, NO_SOURCE)
+        let masks = not_in_iram(core_of(record))
+        idf.store(masks, idf.load(masks) & ~bit(number))
+    }
+    idf.exit_from_task(lock())
+    idf.Libc.free(handle)
+}
+
+/// [[release]], for `esp_ipc_call_blocking`.
+@export("blood_intr_free_here")
+pub fn free_here(handle: u32) { provide { std.Unsafe, State, Chip, Own, Print, idf.Rtos, idf.Libc, idf.Log, idf.Early } { release(handle) } }
+
+priv extern service Here { fn free(handle: u32) = "blood_intr_free_here"; }
+
+@export("esp_intr_free")
+@overflow(wrap)
+pub fn free(handle: u32) -> i32 {
+    provide { std.Unsafe, State, Os, Here, idf.Cpu } {
+        if handle == 0 { return idf.INVALID_ARG }
+        if sdkconfig.FREERTOS_UNICORE == 0 {
+            let roams = if sdkconfig.FREERTOS_SMP != 0 {
+                let cores = Os.cores_of(0)
+                cores & cores - 1 != 0
+            } else { Os.core_of(0) == ANY_CORE }
+            let core = core_of(idf.load(handle + RECORD))
+            // A task that may move cannot rely on the core it is on now, so the core's own task does it.
+            if roams || core != idf.core_id() {
+                // `ESP_FAIL`.
+                return if Os.call_on(core, std.ffi.CFn.raw(State.free_here()).to_u32(), handle) == idf.OK { idf.OK } else { -1 }
+            }
+        }
+        Here.free(handle)
+        idf.OK
+    }
+}
+
+@export("esp_intr_get_intno")
+pub fn number_in(handle: u32) -> i32 {
+    provide { std.Unsafe } { if handle == 0 || idf.load(handle + RECORD) == 0 { NONE } else { number_of(idf.load(handle + RECORD)).to_i32() } }
+}
+
+@export("esp_intr_get_cpu")
+pub fn core_in(handle: u32) -> i32 {
+    provide { std.Unsafe } { if handle == 0 || idf.load(handle + RECORD) == 0 { NONE } else { core_of(idf.load(handle + RECORD)).to_i32() } }
+}
+
+// From here to the dump, everything runs with the flash cache off.
+
+/// The handler of every shared interrupt.
+@export("shared_intr_isr")
+@overflow(wrap)
+pub fn run_shared(record: u32) {
+    provide { std.Unsafe, State, idf.Rtos, idf.Libc } {
+        let sharer = idf.load(record + SHARERS)
+        idf.enter(lock())
+        while sharer != 0 {
+            if idf.load(sharer + OFF) & IS_OFF == 0 {
+                let status = idf.load(sharer + STATUS)
+                if status == 0 || idf.reg_read(status) & idf.load(sharer + STATUS_MASK) != 0 {
+                    let handler = idf.load(sharer + HANDLER)
+                    // There always is one: allocating refuses a shared interrupt without.
+                    if handler == 0 { idf.Libc.abort() }
+                    provide { Callback } { Callback.run(handler.to_u64(), idf.load(sharer + ARGUMENT)) }
+                }
+            }
+            sharer = idf.load(sharer + NEXT_SHARER)
+        }
+        idf.exit(lock())
+    }
+}
+
+@export("esp_intr_set_in_iram")
+@overflow(wrap)
+pub fn set_in_iram(handle: u32, in_iram: bool) -> i32 {
+    provide { std.Unsafe, State, idf.Rtos } {
+        if handle == 0 { return idf.INVALID_ARG }
+        let record = idf.load(handle + RECORD)
+        if flags_of(record) & SHARED != 0 { return idf.INVALID_ARG }
+        idf.enter_from_task(lock())
+        let masks = not_in_iram(core_of(record))
+        if in_iram {
+            set_flags(record, IN_IRAM, IN_IRAM)
+            idf.store(masks, idf.load(masks) & ~bit(number_of(record)))
+        } else {
+            set_flags(record, IN_IRAM, 0)
+            idf.store(masks, idf.load(masks) | bit(number_of(record)))
+        }
+        idf.exit_from_task(lock())
+        idf.OK
+    }
+}
+
+/// Turns a handle's interrupt on. A peripheral's source is led to its interrupt or away from it, which works
+/// from either core and leaves the interrupt's other sources be. A source of the CPU's own has only the CPU's
+/// register, on its own core.
+@export("esp_intr_enable")
+@overflow(wrap)
+pub fn enable(handle: u32) -> i32 {
+    provide { std.Unsafe, State, Chip, idf.Rtos, idf.Cpu } {
+        if handle == 0 { return idf.INVALID_ARG }
+        idf.enter(lock())
+        let (record, sharer) = (idf.load(handle + RECORD), idf.load(handle + SHARER))
+        if sharer != 0 { idf.store(sharer + OFF, idf.load(sharer + OFF) & ~IS_OFF) }
+        let source = if sharer != 0 { sharer_source(sharer) } else { source_of(record) }
+        let e: i32 = idf.OK
+        if source >= 0 { Chip.route(core_of(record), source, number_of(record)) }
+        else if core_of(record) != idf.core_id() { e = idf.INVALID_ARG }
+        else { Chip.turn_on(bit(number_of(record))) }
+        idf.exit(lock())
+        e
+    }
+}
+
+/// Turns it off. A source with several handlers stays on until all of them are off.
+@export("esp_intr_disable")
+@overflow(wrap)
+pub fn disable(handle: u32) -> i32 {
+    provide { std.Unsafe, State, Chip, idf.Rtos, idf.Libc, idf.Cpu } {
+        if handle == 0 { return idf.INVALID_ARG }
+        idf.enter(lock())
+        let (record, sharer) = (idf.load(handle + RECORD), idf.load(handle + SHARER))
+        let (source, all_off) = (source_of(record), true)
+        if sharer != 0 {
+            idf.store(sharer + OFF, idf.load(sharer + OFF) | IS_OFF)
+            source = sharer_source(sharer)
+            let at = idf.load(record + SHARERS)
+            check(at != 0, 892, c"esp_intr_disable", c"svd != NULL")
+            while at != 0 {
+                if sharer_source(at) == source && idf.load(at + OFF) & IS_OFF == 0 {
+                    all_off = false
+                    break
+                }
+                at = idf.load(at + NEXT_SHARER)
+            }
+        }
+        let e: i32 = idf.OK
+        if source >= 0 { if all_off { Chip.route(core_of(record), source, NOWHERE) } }
+        else if core_of(record) != idf.core_id() { e = idf.INVALID_ARG }
+        else { Chip.turn_off(bit(number_of(record))) }
+        idf.exit(lock())
+        e
+    }
+}
+
+/// Before the flash cache goes off on this core: turns off every interrupt whose handler may be in flash.
+@export("esp_intr_noniram_disable")
+@overflow(wrap)
+pub fn turn_off_flash_ones() {
+    provide { std.Unsafe, State, Chip, idf.Rtos, idf.Libc, idf.Cpu } {
+        idf.enter(lock())
+        let core = idf.core_id()
+        let mask = idf.load(not_in_iram(core))
+        if idf.load(are_off(core)) != 0 { idf.Libc.abort() }
+        idf.store(are_off(core), 1)
+        let before = Chip.enabled()
+        Chip.turn_off(mask)
+        Chip.rtc_off(core)
+        idf.store(turned_off(core), before & mask)
+        idf.exit(lock())
+    }
+}
+
+/// After it is on again: turns on those that were.
+@export("esp_intr_noniram_enable")
+@overflow(wrap)
+pub fn turn_on_flash_ones() {
+    provide { std.Unsafe, State, Chip, idf.Rtos, idf.Libc, idf.Cpu } {
+        idf.enter(lock())
+        let core = idf.core_id()
+        let mask = idf.load(turned_off(core))
+        if idf.load(are_off(core)) == 0 { idf.Libc.abort() }
+        idf.store(are_off(core), 0)
+        Chip.turn_on(mask)
+        Chip.rtc_on(core)
+        idf.exit(lock())
+    }
+}
+
+/// The ROM has these two under the same names, but they know one core only.
+@export("ets_isr_unmask")
+pub fn unmask(mask: u32) { provide { Chip } { Chip.turn_on(mask) } }
+@export("ets_isr_mask")
+pub fn mask_off(mask: u32) { provide { Chip } { Chip.turn_off(mask) } }
+
+@export("esp_intr_enable_source")
+pub fn enable_number(number: u32) { provide { Chip } { Chip.turn_on(bit(number)) } }
+@export("esp_intr_disable_source")
+pub fn disable_number(number: u32) { provide { Chip } { Chip.turn_off(bit(number)) } }
+
+// The dump
+
+/// Prints one interrupt's use. Its share of the two totals: free for any use, and shared.
+@overflow(wrap)
+priv fn dump_one(file: u32, core: i32, number: i32) -> (u32, u32) needs { std.Unsafe, State, Chip, Print } {
+    let _ = Print.number(file, c" %2d  ", number)
+    let interrupt = Interrupt { priority: 0, kind: 0, flags: 0 }
+    Chip.describe(core, number.to_u32(), mut interrupt)
+    let _ = Print.kind(file, c"   %d    %s  ", interrupt.priority, if interrupt.kind == EDGE_TRIGGERED { c"Edge " } else { c"Level" })
+    let record = find(number, core)
+    let own = if record != 0 { flags_of(record) } else { 0 }
+    let (free, shared): (u32, u32) = (0, 0)
+    if interrupt.flags & UNUSABLE != 0 { let _ = Print.text(file, c"Reserved") }
+    else if interrupt.flags & SPECIAL != 0 { let _ = Print.text(file, c"CPU-internal") }
+    else if own & (RESERVED | TAKEN | SHARED) == 0 {
+        let _ = Print.text(file, c"Free")
+        // Up to `XCHAL_EXCM_LEVEL`.
+        if interrupt.kind == LEVEL_TRIGGERED && interrupt.priority <= 3 { free = 1 } else { let _ = Print.text(file, c" (not general-use)") }
+    }
+    else if own & RESERVED != 0 { let _ = Print.text(file, c"Reserved (run-time)") }
+    else if own & TAKEN != 0 { let _ = Print.name(file, c"Used: %s", name_of(source_of(record))) }
+    else {
+        let _ = Print.text(file, c"Shared: ")
+        let at = idf.load(record + SHARERS)
+        while at != 0 {
+            let _ = Print.name(file, c"%s ", name_of(sharer_source(at)))
+            at = idf.load(at + NEXT_SHARER)
+        }
+        shared = 1
+    }
+    let _ = Print.text(file, c"\n")
+    (free, shared)
+}
+
+@export("esp_intr_dump")
+@overflow(wrap)
+pub fn dump(given: u32) -> i32 {
+    provide { std.Unsafe, State, Chip, Print } {
+        let file = if given != 0 { given } else { idf.load(Print.reent() + 8) }
+        let (free, shared): (u32, u32) = (0, 0)
+        for core in 0..(if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { 1 } else { CORES }) {
+            let _ = Print.number(file, c"CPU %d interrupt status:\n", core)
+            let _ = Print.text(file, c" Int  Level  Type   Status\n")
+            for number in 0..INTERRUPTS {
+                let (f, s) = dump_one(file, core, number.to_i32())
+                free += f
+                shared += s
+            }
+        }
+        let _ = Print.number(file, c"Interrupts available for general use: %d\n", free.to_i32())
+        let _ = Print.number(file, c"Shared interrupts: %d\n", shared.to_i32())
+        idf.OK
+    }
+}
+
+pub fn root() {}

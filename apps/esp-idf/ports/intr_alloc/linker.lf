@@ -1,0 +1,14 @@
+# The functions intr_alloc.c marks IRAM_ATTR: they run with the flash cache off.
+[mapping:blood_intr_alloc]
+archive: libesp_hw_support.a
+entries:
+    intr_alloc: shared_intr_isr (noflash)
+    intr_alloc: esp_intr_set_in_iram (noflash)
+    intr_alloc: esp_intr_enable (noflash)
+    intr_alloc: esp_intr_disable (noflash)
+    intr_alloc: esp_intr_noniram_disable (noflash)
+    intr_alloc: esp_intr_noniram_enable (noflash)
+    intr_alloc: ets_isr_unmask (noflash)
+    intr_alloc: ets_isr_mask (noflash)
+    intr_alloc: esp_intr_enable_source (noflash)
+    intr_alloc: esp_intr_disable_source (noflash)

@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/intr_alloc.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "intr_alloc", entry: "intr_alloc.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
