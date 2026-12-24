@@ -1,0 +1,2 @@
+/// `components/lwip/port/hooks/lwip_default_hooks.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "lwip_default_hooks", entry: "lwip_default_hooks.root", ffi: Ffi { symbols: ["*", "@asm"] } }

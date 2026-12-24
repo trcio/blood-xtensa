@@ -1,0 +1,3 @@
+config TEST_REPLACE_HOOKS
+    bool "Define two of lwIP's hooks in the application"
+    default n

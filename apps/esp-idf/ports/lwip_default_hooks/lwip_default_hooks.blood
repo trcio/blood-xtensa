@@ -1,0 +1,259 @@
+// SPDX-FileCopyrightText: 2020-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/lwip/port/hooks/lwip_default_hooks.c.
+
+/// What lwIP calls at the points IDF lets an application change: five hooks an application may define itself,
+/// which are weak here as they are in C, and the DHCP options and source routing IDF adds of its own.
+///
+/// C defines each weak hook only under its `CONFIG_LWIP_HOOK_*_DEFAULT`. Here all five are always defined:
+/// where lwIP does not call one the linker drops it, and where the application defines one it drops this.
+/// `layout.c` holds gcc to the offsets below, which cover IPv4 and IPv6 both on, as IDF builds lwIP.
+namespace lwip_default_hooks;
+
+/// `struct netif`, by byte offset.
+priv const ADDRESS: u32 = 4
+priv const ADDRESS_BYTES: u32 = 24
+priv const ADDRESS6: u32 = ADDRESS + 3 * ADDRESS_BYTES
+priv const COUNT6: u32 = sdkconfig.LWIP_IPV6_NUM_ADDRESSES
+/// One state byte an IPv6 address, then its two lifetimes.
+priv const LIFETIMES: u32 = (ADDRESS6 + COUNT6 * (ADDRESS_BYTES + 1) + 3) & ~3u32
+/// Past the four functions and the driver's `state`.
+priv const CLIENT_DATA: u32 = LIFETIMES + 8 * COUNT6 + 20 + 4 * sdkconfig.LWIP_NETIF_STATUS_CALLBACK
+priv const HOSTNAME: u32 = CLIENT_DATA + 4 * (4 + sdkconfig.LWIP_NUM_NETIF_CLIENT_DATA)
+priv const MTU: u32 = HOSTNAME + 4
+priv const HWADDR: u32 = HOSTNAME + 8
+priv const HWADDR_LEN: u32 = HWADDR + 6
+priv const FLAGS: u32 = HWADDR + 7
+/// `NETIF_FLAG_UP` and `NETIF_FLAG_LINK_UP`.
+priv const RUNNING: u32 = 5
+
+/// `struct dhcp_msg`'s options, how many bytes IDF gives them, and the ones written here.
+priv const OPTIONS: u32 = 240
+priv const OPTIONS_LEN: u32 = sdkconfig.LWIP_DHCP_OPTIONS_LEN
+priv const OPTION_MTU: u8 = 26
+priv const OPTION_VENDOR_INFO: u8 = 43
+priv const OPTION_VENDOR_CLASS: u8 = 60
+priv const OPTION_CLIENT_ID: u8 = 61
+priv const HWTYPE_ETHERNET: u8 = 1
+priv const VENDOR_INFO_MAX: u32 = 64
+
+/// `dhcp_state_enum_t`, one bit each.
+priv const REQUESTING: u32 = 1 << 1
+priv const REBOOTING: u32 = 1 << 3
+priv const REBINDING: u32 = 1 << 4
+priv const RENEWING: u32 = 1 << 5
+priv const SELECTING: u32 = 1 << 6
+priv const TALKING: u32 = REQUESTING | REBOOTING | REBINDING | RENEWING
+priv const OFF: u32 = 1 << 0
+priv const BACKING_OFF: u32 = 1 << 12
+priv const SENDING: u32 = TALKING | OFF | BACKING_OFF | SELECTING
+
+/// `ERR_OK`, `ERR_MEM` and `ERR_ARG`.
+priv const ERR_OK: i32 = 0
+priv const ERR_MEM: i32 = -1
+priv const ERR_ARG: i32 = -16
+
+priv extern service Lwip {
+    @c_symbol("netif_list") fn interfaces() -> std.ffi.Ptr<u32>;
+    fn free_packet(p: u32) -> u8 = "pbuf_free";
+    fn copy_packet(p: u32, to: u32, len: u16, offset: u16) -> u16 = "pbuf_copy_partial";
+    fn copy_packet_word(p: u32, mut to: u32, len: u16, offset: u16) -> u16 = "pbuf_copy_partial";
+    fn malloc(bytes: u32) -> u32 = "mem_malloc";
+    fn free(p: u32) = "mem_free";
+}
+priv extern service C {
+    fn string_length(s: u32) -> u32 = "strlen";
+    fn print(text: std.ffi.CStr) -> i32 = "printf";
+    fn print_number(text: std.ffi.CStr, ...n: u32) -> i32 = "printf";
+    fn log(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: std.ffi.CStr) = "esp_log_write";
+}
+/// `vendor_class_buf` and `vendor_class_len`, then the vendor's answer.
+priv extern service State {
+    @c_static("blood_dhcp_vendor_class", init: [0, 0]) fn vendor_class() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_dhcp_vendor_info", init: [0; 16]) fn vendor_info() -> std.ffi.MutPtr<u32>;
+}
+
+@inline
+priv fn byte(at: u32) -> u8 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(at.to_u64()).read_unchecked() }
+@inline
+priv fn put(at: u32, value: u8) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at.to_u64()).write_unchecked(value) }
+@inline
+priv fn half(at: u32) -> u16 needs { std.Unsafe } { std.ffi.Ptr<u16>.from_raw(at.to_u64()).read_unchecked() }
+@inline
+priv fn put_half(at: u32, value: u16) needs { std.Unsafe } { std.ffi.MutPtr<u16>.from_raw(at.to_u64()).write_unchecked(value) }
+
+/// What `LWIP_ERROR` says before it returns: nothing unless `CONFIG_LWIP_DEBUG` is on.
+@cold
+priv fn say(text: std.ffi.CStr) needs { C, idf.Log } {
+    if sdkconfig.LWIP_DEBUG == 0 { return }
+    if sdkconfig.LWIP_DEBUG_ESP_LOG == 0 { let _ = C.print(text); return }
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= 4 { C.log(4, c"lwip", c"D (%lu) %s: %s\n", idf.Log.timestamp(), c"lwip", text) }
+}
+
+@inline
+priv fn in_state(state: u8, of: u32) -> bool { state < 32 && (of >> state.to_u32()) & 1 != 0 }
+
+/// The route for an IPv6 packet, or null to let lwIP choose.
+@export("lwip_hook_ip6_route", weak: true)
+pub fn ip6_route(_src: u32, _dest: u32) -> u32 { 0 }
+
+/// Whether the application resolved a name itself.
+@export("lwip_hook_netconn_external_resolve", weak: true)
+pub fn external_resolve(_name: u32, _addr: u32, _addrtype: u8, _err: u32) -> i32 { 0 }
+
+/// The gateway to an IPv6 address, or null to let lwIP choose.
+@export("lwip_hook_nd6_get_gw", weak: true)
+pub fn nd6_get_gw(_netif: u32, _dest: u32) -> u32 { 0 }
+
+/// The source for an IPv6 packet, or null to let lwIP choose.
+@export("lwip_hook_ip6_select_source_address", weak: true)
+pub fn select_source_address(_netif: u32, _dest: u32) -> u32 { 0 }
+
+/// Drops every IPv6 packet that comes in before the interface has a link-local address, which lwIP keeps
+/// first: a router's announcement to all nodes would otherwise set DNS servers no address here can reach.
+/// Answers 1 for a packet it took, having freed it.
+@export("lwip_hook_ip6_input", weak: true)
+pub fn ip6_input(p: u32, netif: u32) -> i32 {
+    provide { std.Unsafe, Lwip } {
+        let at = netif.wrapping_add(ADDRESS6)
+        if (idf.load(at) | idf.load(at.wrapping_add(4)) | idf.load(at.wrapping_add(8)) | idf.load(at.wrapping_add(12))) != 0 { return 0 }
+        let _ = Lwip.free_packet(p)
+        1
+    }
+}
+
+/// `netif_is_up`, `netif_is_link_up` and an address of its own.
+priv fn usable(netif: u32) -> bool needs { std.Unsafe } {
+    byte(netif.wrapping_add(FLAGS)).to_u32() & RUNNING == RUNNING && idf.load(netif.wrapping_add(ADDRESS)) != 0
+}
+
+/// Whether a running interface shares a subnet with either address.
+@export("ip4_netif_exist")
+pub fn netif_exist(src: u32, dest: u32) -> bool {
+    provide { std.Unsafe, Lwip } {
+        let netif = idf.load(Lwip.interfaces().raw().to_u32())
+        while netif != 0 {
+            if usable(netif) {
+                let own = idf.load(netif.wrapping_add(ADDRESS)); let mask = idf.load(netif.wrapping_add(ADDRESS + ADDRESS_BYTES))
+                if (idf.load(src) ^ own) & mask == 0 || (idf.load(dest) ^ own) & mask == 0 { return true }
+            }
+            netif = idf.load(netif)
+        }
+        false
+    }
+}
+
+/// The interface whose address a packet already has as its source, or null.
+@export("ip4_route_src_hook")
+pub fn route_src(src: u32, _dest: u32) -> u32 {
+    provide { std.Unsafe, Lwip } {
+        if src == 0 || idf.load(src) == 0 { return 0 }
+        let netif = idf.load(Lwip.interfaces().raw().to_u32())
+        while netif != 0 {
+            if usable(netif) && idf.load(src) == idf.load(netif.wrapping_add(ADDRESS)) { return netif }
+            netif = idf.load(netif)
+        }
+        0
+    }
+}
+
+@export("dhcp_free_vendor_class_identifier")
+pub fn free_vendor_class() { provide { std.Unsafe, Lwip, State } { Lwip.free(idf.load(State.vendor_class().raw().to_u32())) } }
+
+@export("dhcp_get_vendor_specific_information")
+pub fn get_vendor_info(len: u8, to: u32) -> i32 {
+    provide { State, idf.Libc } {
+        if len == 0 || to == 0 { return ERR_ARG }
+        let _ = idf.Libc.copy(to, State.vendor_info().raw().to_u32(), std.num.min(len.to_u32(), VENDOR_INFO_MAX))
+        ERR_OK
+    }
+}
+
+@export("dhcp_set_vendor_class_identifier")
+pub fn set_vendor_class(len: u8, text: u32) -> i32 {
+    provide { std.Unsafe, State, Lwip, idf.Libc } {
+        if len == 0 || text == 0 { return ERR_ARG }
+        let buf = State.vendor_class().raw().to_u32()
+        if idf.load(buf) != 0 && idf.load(buf + 4) != len.to_u32() {
+            Lwip.free(idf.load(buf))
+            idf.store(buf, 0)
+        }
+        if idf.load(buf) == 0 {
+            let made = Lwip.malloc(len.to_u32() + 1)
+            if made == 0 { return ERR_MEM }
+            idf.store(buf, made)
+            idf.store(buf + 4, len.to_u32())
+        }
+        let _ = idf.Libc.copy(idf.load(buf), text, len.to_u32())
+        ERR_OK
+    }
+}
+
+/// Reads what IDF wants of a server's answer: a smaller MTU, and the vendor's own option.
+@export("dhcp_parse_extra_opts")
+@overflow(wrap)
+pub fn parse_extra_opts(dhcp: u32, state: u8, option: u8, len: u8, p: u32, offset: u16) {
+    provide { std.Unsafe, Lwip, State, C, idf.Log } {
+        if option == OPTION_MTU && in_state(state, TALKING) {
+            if len != 2 { say(c"dhcp_parse_extra_opts(): MTU option's len != 2"); return }
+            let sent: u32 = 0
+            if Lwip.copy_packet_word(p, mut sent, 2, offset) != 2 { say(c"dhcp_parse_extra_opts(): extracting MTU option failed"); return }
+            let mtu = (sent & 255) << 8 | sent >> 8 & 255
+            let netif = idf.load(Lwip.interfaces().raw().to_u32())
+            while netif != 0 {
+                if idf.load(netif + CLIENT_DATA) == dhcp {
+                    if mtu < half(netif + MTU).to_u32() {
+                        put_half(netif + MTU, mtu.to_u16())
+                        if sdkconfig.LWIP_DHCP_DEBUG != 0 && sdkconfig.LWIP_DEBUG_ESP_LOG == 0 { let _ = C.print_number(c"dhcp_parse_extra_opts(): Negotiated netif MTU is %d\n", mtu) }
+                    }
+                    return
+                }
+                netif = idf.load(netif)
+            }
+        }
+        if sdkconfig.LWIP_DHCP_DISABLE_VENDOR_CLASS_ID == 0 && option == OPTION_VENDOR_INFO && in_state(state, TALKING | SELECTING) {
+            let n = std.num.min(len.to_u32(), VENDOR_INFO_MAX).to_u16()
+            if Lwip.copy_packet(p, State.vendor_info().raw().to_u32(), n, offset) != n { say(c"dhcp_parse_extra_opts(): extracting VSI option failed") }
+        }
+    }
+}
+
+/// Adds the client's identifier, its hardware address, and the vendor's class to a message.
+@export("dhcp_append_extra_opts")
+@overflow(wrap)
+pub fn append_extra_opts(netif: u32, state: u8, msg: u32, used: u32) {
+    provide { std.Unsafe, State, C, idf.Log } {
+        if sdkconfig.LWIP_DHCP_DISABLE_CLIENT_ID == 0 && in_state(state, SENDING) {
+            let start = half(used).to_u32(); let n = byte(netif + HWADDR_LEN).to_u32()
+            if start + 3 + n > OPTIONS_LEN { say(c"dhcp_append(client_id): options_out_len + 3 + netif->hwaddr_len <= DHCP_OPTIONS_LEN"); return }
+            put_half(used, (start + n + 3).to_u16())
+            let at = msg + OPTIONS + start
+            put(at, OPTION_CLIENT_ID); put(at + 1, (n + 1).to_u8()); put(at + 2, HWTYPE_ETHERNET)
+            for i in 0..n { put(at + 3 + i, byte(netif + HWADDR + i)) }
+        }
+        if sdkconfig.LWIP_DHCP_DISABLE_VENDOR_CLASS_ID == 0 && in_state(state, SENDING) {
+            let class = State.vendor_class().raw().to_u32()
+            let from = idf.load(class); let n = idf.load(class + 4)
+            if from == 0 || n == 0 {
+                from = 0; n = 0
+                let host = idf.load(netif + HOSTNAME)
+                if host != 0 {
+                    let long = C.string_length(host)
+                    if long < 255 { from = host; n = long }
+                }
+            }
+            let start = half(used).to_u32()
+            if start + 3 + n > OPTIONS_LEN { say(c"dhcp_append(vci): options_out_len + 3 + vci_size <= DHCP_OPTIONS_LEN"); return }
+            if from != 0 {
+                put_half(used, (start + n + 3).to_u16())
+                let at = msg + OPTIONS + start
+                put(at, OPTION_VENDOR_CLASS); put(at + 1, n.to_u8())
+                for i in 0..n { put(at + 2 + i, byte(from + i)) }
+            }
+        }
+    }
+}
+
+pub fn root() {}
