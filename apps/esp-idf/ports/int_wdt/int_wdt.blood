@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/int_wdt.c, with parts of
+// components/hal/esp32/include/hal/timer_ll.h.
+
+/// The interrupt watchdog: both functions `components/esp_system/int_wdt.c` exports, and the tick hook that
+/// feeds it. A core that keeps interrupts off for longer than `CONFIG_ESP_INT_WDT_TIMEOUT_MS` misses its
+/// ticks, and the watchdog of timer group 1 raises a level 4 or 5 interrupt, which `xtensa_vectors.S` and
+/// `highint_hdl.S` take to the panic handler. A second time-out later it resets the chip.
+///
+/// The hook runs with the flash cache off, so `linker.lf` puts it in IRAM.
+namespace int_wdt;
+
+priv const BOTH_CORES: bool = sdkconfig.ESP_INT_WDT_CHECK_CPU1 != 0
+priv const LIVELOCK: bool = sdkconfig.ESP32_ECO3_CACHE_LOCK_FIX != 0
+
+/// The watchdog counts in half milliseconds: 80 MHz over a prescaler of 40000.
+priv const PRESCALER: u32 = 40000
+priv const TIMEOUT: u32 = sdkconfig.ESP_INT_WDT_TIMEOUT_MS * 1000 / 500
+/// Five seconds, until the cores tick.
+priv const FIRST_TIMEOUT: u32 = 10000
+/// `IWDT_LIVELOCK_TIMEOUT_MS`: how soon the watchdog's interrupt breaks erratum 3.15's live lock.
+priv const LIVELOCK_MS: u32 = 20
+priv const TICK_MS: u32 = 1000 / sdkconfig.FREERTOS_HZ
+
+/// `WDT_MWDT1`, its two stages and what each does.
+priv const INSTANCE: u32 = 2
+priv const FIRST: u32 = 0
+priv const SECOND: u32 = 1
+priv const INTERRUPT: u32 = 1
+priv const RESET: u32 = 3
+
+/// `PERIPH_TIMG1_MODULE`, its bit in the clock and reset registers, and the group's `wdtconfig0`.
+priv const MODULE: u32 = 9
+priv const GROUP_BIT: u32 = 1 << 15
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RESETS: u32 = 0x3FF0_00C4
+priv const WATCHDOG_CONFIG: u32 = 0x3FF6_0048
+priv const FLASH_BOOT: u32 = 1 << 14
+
+/// `ETS_TG1_WDT_LEVEL_INTR_SOURCE`, and the CPU's interrupt it goes to: one of level 5 or of level 4.
+priv const SOURCE: u32 = 20
+priv const INTERRUPT_NUMBER: u32 = if sdkconfig.ESP_SYSTEM_CHECK_INT_LEVEL_5 != 0 { 26 } else { 24 }
+
+/// The debug module's integration mode and its Break_In signal, by `rer` and `wer` address.
+priv const DEBUG_MODE: u32 = 0x10_3F00
+priv const DEBUG_SET: u32 = 0x10_200C
+
+priv extern service Watchdog {
+    /// `wdt_hal_context_t`: the instance and its registers.
+    @c_static("blood_int_wdt", init: [0, 0]) fn context() -> std.ffi.MutPtr<u32>;
+    /// Whether core 1 has ticked since the last feeding. C exports it, though nothing in IDF reads it.
+    @c_static("int_wdt_cpu1_ticked", init: [0]) fn ticked() -> std.ffi.MutPtr<u32>;
+    fn init(context: u32, instance: u32, prescaler: u32, interrupts: bool) = "wdt_hal_init";
+    fn unlock(context: u32) = "wdt_hal_write_protect_disable";
+    fn lock(context: u32) = "wdt_hal_write_protect_enable";
+    fn stage(context: u32, stage: u32, ticks: u32, action: u32) = "wdt_hal_config_stage";
+    fn feed(context: u32) = "wdt_hal_feed";
+    fn enable(context: u32) = "wdt_hal_enable";
+}
+
+/// `highint_hdl.S`'s: how often the watchdog's interrupt has fired without a tick between, and the most times
+/// it may before it counts as a time-out.
+priv extern service Livelock {
+    @c_symbol("_lx_intr_livelock_counter") fn count() -> std.ffi.MutPtr<u32>;
+    @c_symbol("_lx_intr_livelock_max") fn most() -> std.ffi.MutPtr<u32>;
+    fn chip_has_it() -> bool = "soc_has_cache_lock_bug";
+    @asm("quou %0, %1, %2") fn divide(a: u32, b: u32) -> u32;
+    @asm("rer %0, %1") fn external(at: u32) -> u32;
+    @asm("wer %1, %0") fn set_external(at: u32, value: u32);
+}
+
+priv extern service Os {
+    @c_symbol("blood_int_wdt_tick") fn tick() -> std.ffi.CFn<u64>;
+    fn acquire(module: u32) -> u8 = "periph_rcc_acquire_enter";
+    fn acquired(module: u32, count: u8) = "periph_rcc_acquire_exit";
+    fn add_hook(hook: u32, core: u32) -> i32 = "esp_register_freertos_tick_hook_for_cpu";
+    fn intr_on(number: u32) = "esp_intr_enable_source";
+    fn intr_off(number: u32) = "esp_intr_disable_source";
+    fn route(core: u32, source: u32, number: u32) = "esp_rom_route_intr_matrix";
+}
+
+@inline
+priv fn context() -> u32 needs { Watchdog } { Watchdog.context().raw().to_u32() }
+
+/// Starts the count again. The stages are set each time, because the first ones were for start-up.
+@inline(always) @overflow(wrap)
+priv fn feed() needs { std.Unsafe, Watchdog, Livelock } {
+    Watchdog.unlock(context())
+    let first = TIMEOUT
+    if BOTH_CORES && LIVELOCK {
+        idf.store(Livelock.count().raw().to_u32(), 0)
+        first = Livelock.divide(TIMEOUT, idf.load(Livelock.most().raw().to_u32()) + 1)
+    }
+    Watchdog.stage(context(), FIRST, first, INTERRUPT)
+    Watchdog.stage(context(), SECOND, 2 * TIMEOUT, RESET)
+    Watchdog.feed(context())
+    Watchdog.lock(context())
+}
+
+/// The hook. Core 0 feeds the watchdog; when both cores are watched, only once core 1 has ticked too.
+@export("blood_int_wdt_tick")
+pub fn tick() {
+    provide { std.Unsafe, Watchdog, Livelock, idf.Cpu } {
+        let ticked = Watchdog.ticked().raw().to_u32()
+        if idf.core_id() != 0 {
+            if BOTH_CORES { idf.reg_write(ticked, 1) }
+            return
+        }
+        if BOTH_CORES && idf.reg_read(ticked) == 0 { return }
+        feed()
+        if BOTH_CORES { idf.reg_write(ticked, 0) }
+    }
+}
+
+/// Starts the watchdog, before the scheduler, with five seconds for the cores to begin ticking.
+@export("esp_int_wdt_init")
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Watchdog, Livelock, Os, idf.Cpu } {
+        let count = Os.acquire(MODULE)
+        if count == 0 {
+            idf.reg_write(CLOCKS, idf.reg_read(CLOCKS) | GROUP_BIT)
+            idf.reg_write(RESETS, GROUP_BIT)
+            idf.reg_write(RESETS, 0)
+            // On again after a reset, it would reset the chip in its turn.
+            idf.reg_clear(WATCHDOG_CONFIG, FLASH_BOOT)
+        }
+        Os.acquired(MODULE, count)
+        Watchdog.init(context(), INSTANCE, PRESCALER, true)
+        Watchdog.unlock(context())
+        Watchdog.stage(context(), FIRST, FIRST_TIMEOUT, INTERRUPT)
+        Watchdog.stage(context(), SECOND, FIRST_TIMEOUT, RESET)
+        Watchdog.enable(context())
+        Watchdog.lock(context())
+        if LIVELOCK && sdkconfig.BTDM_CTRL_HLI != 0 && Livelock.chip_has_it() && idf.core_id() != sdkconfig.BTDM_CTRL_PINNED_TO_CORE {
+            // The interrupt stops the Bluetooth core through the debug module.
+            Livelock.set_external(DEBUG_MODE, Livelock.external(DEBUG_MODE) | 1)
+            Livelock.set_external(DEBUG_SET, Livelock.external(DEBUG_SET) | 0x1_0000)
+        }
+    }
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"int_wdt.c", line, c"esp_int_wdt_cpu_init", expr) }
+
+/// The calling core's part: the hook, and the interrupt, which goes straight to its assembly handler.
+@export("esp_int_wdt_cpu_init")
+@overflow(wrap)
+pub fn init_core() {
+    provide { std.Unsafe, Livelock, Os, idf.Libc, idf.Cpu } {
+        check(sdkconfig.ESP_INT_WDT_TIMEOUT_MS >= 2 * TICK_MS, 199, c"(CONFIG_ESP_INT_WDT_TIMEOUT_MS >= (portTICK_PERIOD_MS << 1)) && \"Interrupt watchdog timeout needs to be at least twice the RTOS tick period!\"")
+        let _ = Os.add_hook(std.ffi.CFn.raw(Os.tick()).to_u32(), idf.core_id())
+        Os.intr_off(INTERRUPT_NUMBER)
+        Os.route(idf.core_id(), SOURCE, INTERRUPT_NUMBER)
+        if LIVELOCK {
+            idf.store(Livelock.count().raw().to_u32(), 0)
+            if Livelock.chip_has_it() {
+                check(2 * TICK_MS <= LIVELOCK_MS, 218, c"(portTICK_PERIOD_MS << 1) <= IWDT_LIVELOCK_TIMEOUT_MS")
+                check(sdkconfig.ESP_INT_WDT_TIMEOUT_MS >= 3 * LIVELOCK_MS, 219, c"CONFIG_ESP_INT_WDT_TIMEOUT_MS >= (IWDT_LIVELOCK_TIMEOUT_MS * 3)")
+                idf.store(Livelock.most().raw().to_u32(), sdkconfig.ESP_INT_WDT_TIMEOUT_MS / LIVELOCK_MS - 1)
+            }
+        }
+        Os.intr_on(INTERRUPT_NUMBER)
+    }
+}
+
+pub fn root() {}

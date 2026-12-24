@@ -1,0 +1,6 @@
+# int_wdt.c marks its tick hook IRAM_ATTR.
+[mapping:blood_int_wdt]
+archive: libesp_system.a
+entries:
+    if ESP_INT_WDT = y:
+        int_wdt: blood_int_wdt_tick (noflash)

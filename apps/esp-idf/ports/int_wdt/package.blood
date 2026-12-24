@@ -1,0 +1,2 @@
+/// `components/esp_system/int_wdt.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "int_wdt", entry: "int_wdt.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
