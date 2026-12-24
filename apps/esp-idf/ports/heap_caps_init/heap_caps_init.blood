@@ -1,0 +1,275 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/heap_caps_init.c.
+
+/// Turns the RAM nothing else has claimed into heaps, before any other part of the system starts, and adds
+/// the regions a program brings later: every function `components/heap/heap_caps_init.c` exports, with its
+/// behaviour.
+///
+/// C keeps two arrays on the stack, as long as the chip has regions and then heaps. Blood has no array
+/// whose length is known only at run time, so the regions here have a fixed [[MOST]], and each heap's
+/// handle waits in its region's record until there is a heap to keep the list in.
+namespace heap_caps_init;
+
+/// `heap_t`: one registered heap. Three words of capabilities, from the first choice to the last.
+priv const CAPS: u32 = 0
+priv const START: u32 = 12
+priv const END: u32 = 16
+priv const MUX: u32 = 20
+priv const HEAP: u32 = 28
+priv const NEXT: u32 = 32
+priv const BYTES: u32 = 36
+
+priv const LARGEST: u32 = 0x40_0000
+priv const CAP_INTERNAL_8BIT: u32 = 0x804
+/// The word `CONFIG_HEAP_TASK_TRACKING` puts at the start of each block.
+priv const OWNER: u32 = 4 * sdkconfig.HEAP_TASK_TRACKING
+
+priv const FAIL: i32 = -1
+priv const INVALID_SIZE: i32 = 0x104
+
+/// `soc_memory_region_t`: some memory of one type. `iram_address` is not read here, so once a region is a
+/// heap that field holds the heap's handle. `startup_stack` is a C `bool`: its low byte.
+@repr(C) @derive(Copy)
+pub struct Region { start: u32, size: u32, kind: u32, heap: u32, startup_stack: u32 }
+/// The ESP32 has 45 regions at most, and each reservation can split one more.
+priv const MOST: u64 = 80
+@repr(C)
+pub struct Regions { all: [Region; 80] }
+/// The type of a region that has been merged into the next.
+priv const MERGED: u32 = 0xFFFF_FFFFu32
+
+/// `soc_memory_type_desc_t`: a name, then the capabilities.
+priv const TYPE_CAPS: u32 = 4
+priv const TYPE_BYTES: u32 = 16
+priv const REGION_BYTES: u32 = 20
+
+priv extern service Layout {
+    fn max_count() -> u32 = "soc_get_available_memory_region_max_count";
+    fn available(mut out: Regions) -> u32 = "soc_get_available_memory_regions";
+    @c_symbol("soc_memory_types") fn types() -> std.ffi.Ptr<u32>;
+    @c_symbol("soc_memory_regions") fn regions() -> std.ffi.Ptr<u32>;
+    @c_symbol("soc_memory_region_count") fn region_count() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Heap {
+    fn register(start: u32, size: u32) -> u32 = "multi_heap_register";
+    fn set_lock(heap: u32, mux: u32) = "multi_heap_set_lock";
+    fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc";
+    fn caps_malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    /// [[init]] and [[add_region_with_caps]], by their C names, so that there is one copy of each.
+    fn init_all() = "heap_caps_init";
+    fn add_with_caps(caps: u32, start: i32, end: i32) -> i32 = "heap_caps_add_region_with_caps";
+    fn current_task() -> u32 = "xTaskGetCurrentTaskHandle";
+    /// The first heap of the list.
+    @c_static("registered_heaps", init: [0]) fn heaps() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_heap_list_lock", init: [0xB33FFFFF, 0]) fn list_lock() -> std.ffi.MutPtr<u32>;
+    /// `ESP_SYSTEM_INIT_FN(init_heap, CORE, BIT(0), 100)`: the function, then `cores | stage << 16`.
+    @c_static("esp_system_init_fn_init_heap", init: ["__esp_system_init_fn_init_heap", 1], section: ".esp_system_init_fn.100")
+    fn init_record() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Early {
+    @c_symbol("esp_log_default_level") fn default_level() -> std.ffi.Ptr<u32>;
+    fn text(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr) -> i32 = "esp_rom_printf";
+    fn started(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, heap: u32) -> i32 = "esp_rom_printf";
+    fn found(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, start: u32, size: u32, kib: u32, name: u32) -> i32 = "esp_rom_printf";
+}
+
+priv const DEBUG: u32 = 4
+
+/// `_ESP_LOG_EARLY_ENABLED`.
+@inline(always)
+priv fn logs(level: u32) -> bool needs { std.Unsafe, Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= level && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.load(Early.default_level().raw().to_u32()) } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= level
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"heap_caps_init.c", line, func, expr) }
+
+@inline(always)
+priv fn list() -> u32 needs { Heap } { Heap.heaps().raw().to_u32() }
+
+/// Makes a heap of the memory from `start` to `end`, and answers its handle or 0: C's `register_heap`.
+@overflow(wrap)
+priv fn start_heap(start: u32, end: u32) -> u32 needs { std.Unsafe, Heap, Early, idf.Libc, idf.Log } {
+    check(end - start <= LARGEST, 33, c"register_heap", c"heap_size <= HEAP_SIZE_MAX")
+    let heap = Heap.register(start, end - start)
+    if heap != 0 && logs(DEBUG) { let _ = Early.started(c"D (%lu) %s: New heap initialised at %p\n", idf.Log.timestamp(), c"heap_init", heap) }
+    heap
+}
+
+@export("__esp_system_init_fn_init_heap")
+pub fn init_heap() -> i32 {
+    provide { Heap } { Heap.init_all() }
+    idf.OK
+}
+
+/// Starts the heaps whose memory held the start-up stacks, once those are no longer in use.
+@export("heap_caps_enable_nonos_stack_heaps")
+@overflow(wrap)
+pub fn enable_stack_heaps() {
+    provide { std.Unsafe, Heap, Early, idf.Libc, idf.Log } {
+        let entry = idf.load(list())
+        while entry != 0 {
+            if idf.load(entry + HEAP) == 0 {
+                let heap = start_heap(idf.load(entry + START), idf.load(entry + END))
+                idf.store(entry + HEAP, heap)
+                if heap != 0 { Heap.set_lock(heap, entry + MUX) }
+            }
+            entry = idf.load(entry + NEXT)
+        }
+    }
+}
+
+/// Joins neighbours of one type into the later one, and answers how many regions are left.
+@inline(always) @overflow(wrap)
+priv fn merge(mut regions: Regions, count: u64) -> u32 {
+    let left = count.to_u32()
+    for i in 1..count {
+        let (a, b) = (regions.all[i - 1], regions.all[i])
+        if b.start == a.start + a.size && b.kind == a.kind && (b.startup_stack ^ a.startup_stack) & 255 == 0 {
+            regions.all[i - 1].kind = MERGED
+            regions.all[i].start = a.start
+            regions.all[i].size = a.size + b.size
+            left -= 1
+        }
+    }
+    left
+}
+
+@inline(always) @overflow(wrap)
+priv fn type_of(kind: u32) -> u32 needs { Layout } { Layout.types().raw().to_u32() + TYPE_BYTES * kind }
+
+@inline(always) @overflow(wrap)
+priv fn has_caps(at: u32, caps: u32) -> bool needs { std.Unsafe } { (idf.load(at) | idf.load(at + 4) | idf.load(at + 8)) & caps == caps }
+
+/// Every region of free memory becomes a heap, and the list of them goes into the first that has room.
+@export("heap_caps_init")
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Layout, Heap, Early, idf.Libc, idf.Log } {
+        let regions = Regions { all: [Region { start: 0, size: 0, kind: 0, heap: 0, startup_stack: 0 }; 80] }
+        if Layout.max_count().to_u64() > MOST {
+            check(false, 63, c"heap_caps_init", c"soc_get_available_memory_region_max_count() <= 80")
+            return
+        }
+        let found = Layout.available(mut regions).to_u64()
+        let count = if found < MOST { found } else { MOST }
+        let heaps = merge(mut regions, count)
+        if logs(idf.INFO) {
+            let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: Initializing. RAM available for dynamic allocation:\u{1b}[0m\n" } else { c"I (%lu) %s: Initializing. RAM available for dynamic allocation:\n" }
+            let _ = Early.text(format, idf.Log.timestamp(), c"heap_init")
+        }
+        for i in 0..count {
+            let r = regions.all[i]
+            if r.kind == MERGED { continue }
+            // The memory a start-up stack is in has to wait for the scheduler.
+            regions.all[i].heap = if r.startup_stack & 255 != 0 { 0 } else { start_heap(r.start, r.start + r.size) }
+            if logs(idf.INFO) {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: At %08X len %08X (%d KiB): %s\u{1b}[0m\n" } else { c"I (%lu) %s: At %08X len %08X (%d KiB): %s\n" }
+                let _ = Early.found(format, idf.Log.timestamp(), c"heap_init", r.start, r.size, r.size / 1024, idf.load(type_of(r.kind)))
+            }
+        }
+        check(idf.load(list()) == 0, 131, c"heap_caps_init", c"SLIST_EMPTY(&registered_heaps)")
+        // C counts the heaps again at line 126 to assert that they are as many: here they were never apart.
+        let block: u32 = 0
+        for i in 0..count {
+            let r = regions.all[i]
+            if r.kind != MERGED && r.heap != 0 && has_caps(type_of(r.kind) + TYPE_CAPS, CAP_INTERNAL_8BIT) {
+                block = Heap.malloc(r.heap, BYTES * heaps + OWNER)
+                if block != 0 { break }
+            }
+        }
+        check(block != 0, 146, c"heap_caps_init", c"heaps_array != NULL")
+        if OWNER != 0 { idf.store(block, Heap.current_task()) }
+        let first = block + OWNER
+        let entry = first
+        for i in 0..count {
+            let r = regions.all[i]
+            if r.kind == MERGED { continue }
+            let _ = idf.Libc.copy(entry + CAPS, type_of(r.kind) + TYPE_CAPS, 12)
+            idf.store(entry + START, r.start)
+            idf.store(entry + END, r.start + r.size)
+            idf.store(entry + MUX, idf.MUX_FREE)
+            idf.store(entry + MUX + 4, 0)
+            idf.store(entry + HEAP, r.heap)
+            let next = entry + BYTES
+            idf.store(entry + NEXT, if next == first + BYTES * heaps { 0 } else { next })
+            if r.heap != 0 { Heap.set_lock(r.heap, entry + MUX) }
+            entry = next
+        }
+        if heaps != 0 { idf.store(list(), first) }
+    }
+}
+
+/// Adds a heap in memory `soc_memory_regions` knows, with that region's capabilities.
+@export("heap_caps_add_region")
+@overflow(wrap)
+pub fn add_region(start: i32, end: i32) -> i32 {
+    provide { std.Unsafe, Layout, Heap } {
+        if start == 0 { return idf.INVALID_ARG }
+        let known = Layout.regions().raw().to_u32()
+        for _ in 0..idf.load(Layout.region_count().raw().to_u32()) {
+            let from = idf.load_i32(known)
+            // Only the start is looked up: the end may be in another region, taken to be like this one.
+            if from <= start && from + idf.load_i32(known + 4) > start {
+                return Heap.add_with_caps(Layout.types().raw().to_u32() + TYPE_BYTES * idf.load(known + 8) + TYPE_CAPS, start, end)
+            }
+            known += REGION_BYTES
+        }
+        idf.NOT_FOUND
+    }
+}
+
+/// Whether memory from `start` to `end` may become a heap beside one from `heap_start` to `heap_end`: apart
+/// from it, or inside it, as when a program gives memory it allocated other capabilities. IDF's tests call
+/// this.
+@export("heap_caps_check_add_region_allowed")
+pub fn allowed(heap_start: i32, heap_end: i32, start: i32, end: i32) -> bool {
+    let over_start = start < heap_start && end > heap_start
+    let over_end = start < heap_end && end > heap_end
+    !(over_start || over_end || start == heap_start && end == heap_end)
+}
+
+@export("heap_caps_add_region_with_caps")
+@overflow(wrap)
+pub fn add_region_with_caps(caps: u32, start: i32, end: i32) -> i32 {
+    provide { std.Unsafe, Heap, Early, idf.Rtos, idf.Libc, idf.Log } {
+        if caps == 0 || start == 0 || end == 0 || end <= start { return idf.INVALID_ARG }
+        let entry = idf.load(list())
+        while entry != 0 {
+            if !allowed(idf.load_i32(entry + START), idf.load_i32(entry + END), start, end) {
+                if logs(DEBUG) { let _ = Early.text(c"D (%lu) %s: invalid overlap detected with existing heap region\n", idf.Log.timestamp(), c"heap_init") }
+                return FAIL
+            }
+            entry = idf.load(entry + NEXT)
+        }
+        let added = Heap.caps_malloc(BYTES, CAP_INTERNAL_8BIT)
+        if added == 0 { return idf.NO_MEM }
+        let _ = idf.Libc.copy(added + CAPS, caps, 12)
+        idf.store_i32(added + START, start)
+        idf.store_i32(added + END, end)
+        idf.store(added + MUX, idf.MUX_FREE)
+        idf.store(added + MUX + 4, 0)
+        let heap = Heap.register(start.to_u32(), (end - start).to_u32())
+        idf.store(added + HEAP, heap)
+        idf.store(added + NEXT, 0)
+        if heap == 0 {
+            idf.Libc.free(added)
+            return INVALID_SIZE
+        }
+        Heap.set_lock(heap, added + MUX)
+        // The lock is for others that add: whoever reads the list sees it before or after, both whole.
+        let mux = Heap.list_lock().raw().to_u32()
+        idf.enter(mux)
+        idf.store(added + NEXT, idf.load(list()))
+        idf.store(list(), added)
+        idf.exit(mux)
+        idf.OK
+    }
+}
+
+pub fn root() {}
