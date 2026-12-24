@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: 2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/esp_timer_impl_common.c.
+
+/// The part of esp_timer's hardware layer every chip shares: the lock around the timer's registers, and
+/// the two alarms, one for callbacks run by the task and one for those run in the interrupt. The hardware
+/// has one alarm, so `esp_timer_impl_lac.c` sets it to the earlier of the two.
+///
+/// Some callers have the flash cache off: `linker.lf` says which functions go in IRAM.
+namespace esp_timer_impl_common;
+
+/// `UINT64_MAX`: an alarm that is not set.
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv extern service Timer {
+    fn set_alarm(timestamp: u64, alarm: u32) = "esp_timer_impl_set_alarm_id";
+    /// A `portMUX_TYPE`, and `uint64_t timestamp_id[2]`: `esp_timer_impl_lac.c` uses both by these names.
+    @c_static("s_time_update_lock", init: [0xB33FFFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    @c_static("timestamp_id", init: [0xFFFFFFFF; 4]) fn alarms() -> std.ffi.MutPtr<u32>;
+}
+
+@inline
+priv fn mux() -> u32 needs { Timer } { Timer.lock().raw().to_u32() }
+
+@export("esp_timer_impl_lock")
+pub fn lock() { provide { Timer, idf.Rtos } { idf.enter_from_task(mux()) } }
+@export("esp_timer_impl_unlock")
+pub fn unlock() { provide { Timer, idf.Rtos } { idf.exit_from_task(mux()) } }
+@export("esp_timer_private_lock")
+pub fn private_lock() { provide { Timer, idf.Rtos } { idf.enter_from_task(mux()) } }
+@export("esp_timer_private_unlock")
+pub fn private_unlock() { provide { Timer, idf.Rtos } { idf.exit_from_task(mux()) } }
+
+@export("esp_timer_impl_set_alarm")
+pub fn set_alarm(timestamp: u64) { provide { Timer } { Timer.set_alarm(timestamp, 0) } }
+
+/// Called first in the interrupt: the earlier alarm has just rung, so only the later one is left.
+/// `esp_timer_impl_set_alarm_id` takes the lock again, which a FreeRTOS spinlock allows.
+@export("esp_timer_impl_try_to_set_next_alarm")
+@overflow(wrap)
+pub fn try_to_set_next_alarm() {
+    provide { std.Unsafe, Timer, idf.Rtos } {
+        idf.enter(mux())
+        let at = Timer.alarms().raw().to_u32()
+        let now: u32 = if idf.load_wide(at) < idf.load_wide(at + 8) { 0 } else { 1 }
+        if idf.load_wide(at + 8 * (1 - now)) != NEVER { Timer.set_alarm(NEVER, now) } else { idf.store_wide(at + 8 * now, NEVER) }
+        idf.exit(mux())
+    }
+}
+
+/// Safe with the APB clock at 80 MHz, as in C.
+@export("esp_timer_impl_get_min_period_us")
+pub fn get_min_period_us() -> u64 { 50 }
+
+pub fn root() {}

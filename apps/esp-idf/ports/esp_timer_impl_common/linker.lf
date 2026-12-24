@@ -1,0 +1,12 @@
+# The functions esp_timer_impl_common.c marks IRAM_ATTR. In C the esp_timer_private_* names are aliases of the
+# esp_timer_impl_* ones, which esp_pm's linker.lf puts in IRAM for sleep; here they are functions of their
+# own, and light sleep calls them with the flash cache off.
+[mapping:blood_esp_timer_impl_common]
+archive: libesp_timer.a
+entries:
+    esp_timer_impl_common: esp_timer_impl_set_alarm (noflash)
+    esp_timer_impl_common: esp_timer_impl_try_to_set_next_alarm (noflash)
+    esp_timer_impl_common: esp_timer_impl_get_min_period_us (noflash)
+    if PM_SLP_IRAM_OPT = y:
+        esp_timer_impl_common: esp_timer_private_lock (noflash)
+        esp_timer_impl_common: esp_timer_private_unlock (noflash)
