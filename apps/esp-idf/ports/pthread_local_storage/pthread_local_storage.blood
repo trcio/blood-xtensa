@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2017-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/pthread/pthread_local_storage.c.
+
+/// POSIX thread-local values: every symbol `components/pthread/pthread_local_storage.c` exports.
+///
+/// Two kinds of linked list: one of all keys, newest first, and one per task of the values it has set,
+/// oldest first. The task's hangs off its first FreeRTOS thread-local pointer. Finding a key or a value
+/// walks the list, so this suits a few keys, not many. `layout.c` holds C's compiler to the constants.
+namespace pthread_local_storage;
+
+/// `key_entry_t`, by byte offset.
+priv const KEY: u32 = 0
+priv const DESTRUCTOR: u32 = 4
+priv const NEXT: u32 = 8
+/// `value_entry_t`, whose key and link are where a key's are.
+priv const VALUE: u32 = 4
+priv const ENTRY_BYTES: u32 = 12
+/// `PTHREAD_TLS_INDEX`: the FreeRTOS thread-local pointer this file owns.
+priv const INDEX: i32 = 0
+priv const DELETE_CALLBACKS: bool = sdkconfig.FREERTOS_TLSP_DELETION_CALLBACKS != 0
+
+priv extern service Store {
+    /// The first key, which C exports under this name too, and the spinlock over the list.
+    @c_static("s_keys", init: [0]) fn keys() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_pthread_keys_lock", init: [0xB33F_FFFF, 0]) fn keys_lock() -> std.ffi.MutPtr<u32>;
+    @c_symbol("pthread_cleanup_thread_specific_data_callback") fn cleanup() -> std.ffi.CFn<u64>;
+    fn task_get(task: u32, index: i32) -> u32 = "pvTaskGetThreadLocalStoragePointer";
+    fn task_set(task: u32, index: i32, value: u32) = "vTaskSetThreadLocalStoragePointer";
+    fn task_set_deleted(task: u32, index: i32, value: u32, callback: u32) = "vTaskSetThreadLocalStoragePointerAndDelCallback";
+}
+
+priv extern service Callback { @indirect fn destroy(destructor: u64, value: u32); }
+
+@inline
+priv fn first_key() -> u32 needs { Store } { Store.keys().raw().to_u32() }
+@inline
+priv fn keys_mux() -> u32 needs { Store } { Store.keys_lock().raw().to_u32() }
+
+/// The entry for `key` on the list whose first link is at `head`, or 0.
+@inline @overflow(wrap)
+priv fn find(head: u32, key: u32) -> u32 needs { std.Unsafe } {
+    let at = idf.load(head)
+    while at != 0 && idf.load(at + KEY) != key { at = idf.load(at + NEXT) }
+    at
+}
+
+@overflow(wrap)
+priv fn find_key(key: u32) -> u32 needs { std.Unsafe, Store, idf.Rtos } {
+    idf.enter(keys_mux())
+    let entry = find(first_key(), key)
+    idf.exit(keys_mux())
+    entry
+}
+
+/// Takes `entry`, which is on it, off the list whose first link is at `head`.
+@inline @overflow(wrap)
+priv fn unlink(head: u32, entry: u32) needs { std.Unsafe } {
+    let link = head
+    while idf.load(link) != entry { link = idf.load(link) + NEXT }
+    idf.store(link, idf.load(entry + NEXT))
+}
+
+/// Gives the task its list of values, and has FreeRTOS clean the list up with the task where it can.
+@inline
+priv fn set_values(task: u32, values: u32) needs { std.Unsafe, Store } {
+    if DELETE_CALLBACKS {
+        Store.task_set_deleted(task, INDEX, values, if values != 0 { std.ffi.CFn.raw(Store.cleanup()).to_u32() } else { 0 })
+    } else {
+        Store.task_set(task, INDEX, values)
+    }
+}
+
+@export("pthread_key_create")
+@overflow(wrap)
+pub fn key_create(key: u32, destructor: u32) -> i32 {
+    provide { std.Unsafe, Store, idf.Rtos, idf.Libc } {
+        let entry = idf.Libc.malloc(ENTRY_BYTES)
+        if entry == 0 { return idf.ENOMEM }
+        idf.enter(keys_mux())
+        let newest = idf.load(first_key())
+        let number = if newest == 0 { 1 } else { idf.load(newest + KEY) + 1 }
+        idf.store(entry + KEY, number)
+        idf.store(entry + DESTRUCTOR, destructor)
+        idf.store(key, number)
+        idf.store(entry + NEXT, newest)
+        idf.store(first_key(), entry)
+        idf.exit(keys_mux())
+        0
+    }
+}
+
+/// Forgets a key. The values tasks still hold under it stay until those tasks end.
+@export("pthread_key_delete")
+pub fn key_delete(key: u32) -> i32 {
+    provide { std.Unsafe, Store, idf.Rtos, idf.Libc } {
+        idf.enter(keys_mux())
+        let entry = find(first_key(), key)
+        if entry != 0 {
+            unlink(first_key(), entry)
+            idf.Libc.free(entry)
+        }
+        idf.exit(keys_mux())
+        0
+    }
+}
+
+/// Empties a task's list of values, calling each one's destructor, and frees it. FreeRTOS calls this from
+/// the idle task once a deleted task is gone; a pthread does it for itself as it ends, through
+/// [[thread_ends]].
+///
+/// A destructor may set values again. They join the end of the list, and this takes them in turn.
+@inline(never) @overflow(wrap)
+priv fn clean(values: u32) needs { std.Unsafe, Store, Callback, idf.Rtos, idf.Libc } {
+    if values == 0 { idf.Libc.assert_failed(c"pthread_local_storage.blood", 0, c"pthread_cleanup_thread_specific_data_callback", c"tls != NULL") }
+    loop {
+        let entry = idf.load(values)
+        if entry == 0 { break }
+        idf.store(values, idf.load(entry + NEXT))
+        let key = find_key(idf.load(entry + KEY))
+        let destructor = if key != 0 { idf.load(key + DESTRUCTOR) } else { 0 }
+        if destructor != 0 { Callback.destroy(destructor.to_u64(), idf.load(entry + VALUE)) }
+        idf.Libc.free(entry)
+    }
+    idf.Libc.free(values)
+}
+
+@export("pthread_cleanup_thread_specific_data_callback")
+pub fn cleanup(_index: i32, values: u32) { provide { std.Unsafe, Store, idf.Rtos, idf.Libc } { provide { Callback } { clean(values) } } }
+
+/// Cleans up a task's values before the task is deleted, so that `pthread_join` finds the destructors
+/// done and a destructor runs in its own thread. The idle task then finds nothing left.
+@export("pthread_internal_local_storage_destructor_callback")
+pub fn thread_ends(task: u32) {
+    provide { std.Unsafe, Store, idf.Rtos, idf.Libc } {
+        let values = Store.task_get(task, INDEX)
+        if values != 0 {
+            provide { Callback } { clean(values) }
+            set_values(task, 0)
+        }
+    }
+}
+
+@export("pthread_getspecific")
+@overflow(wrap)
+pub fn get(key: u32) -> u32 {
+    provide { std.Unsafe, Store } {
+        let values = Store.task_get(0, INDEX)
+        if values == 0 { return 0 }
+        let entry = find(values, key)
+        if entry == 0 { 0 } else { idf.load(entry + VALUE) }
+    }
+}
+
+@export("pthread_setspecific")
+@overflow(wrap)
+pub fn set(key: u32, value: u32) -> i32 {
+    provide { std.Unsafe, Store, idf.Rtos, idf.Libc } {
+        if find_key(key) == 0 { return idf.ENOENT }
+        let values = Store.task_get(0, INDEX)
+        if values == 0 {
+            values = idf.Libc.calloc_r(0, 1, 4)
+            if values == 0 { return idf.ENOMEM }
+            set_values(0, values)
+        }
+        let entry = find(values, key)
+        if entry != 0 {
+            if value != 0 { idf.store(entry + VALUE, value) } else {
+                unlink(values, entry)
+                idf.Libc.free(entry)
+            }
+            return 0
+        }
+        if value == 0 { return 0 }
+        entry = idf.Libc.malloc(ENTRY_BYTES)
+        if entry == 0 { return idf.ENOMEM }
+        idf.store(entry + KEY, key)
+        idf.store(entry + VALUE, value)
+        // Last, so that a value a destructor sets waits for the others to be destroyed first.
+        let link = values
+        while idf.load(link) != 0 { link = idf.load(link) + NEXT }
+        idf.store(entry + NEXT, 0)
+        idf.store(link, entry)
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object.
+@export("pthread_include_pthread_local_storage_impl")
+pub fn include() {}
+
+pub fn root() {}

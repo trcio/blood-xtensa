@@ -1,0 +1,2 @@
+/// `components/pthread/pthread_local_storage.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "pthread_local_storage", entry: "pthread_local_storage.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
