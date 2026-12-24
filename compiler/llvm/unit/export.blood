@@ -475,7 +475,7 @@ priv fn export_is_trap_free_leaf_opt(m: BirModule, mut memo: AbiMemo, leaves: Op
 priv fn export_plan_is_trap_free(m: BirModule, mut memo: AbiMemo, target: LlvmTarget, plan: ExportSigPlan) -> bool {
     for j in 0..plan.params.len() {
         match plan.params[j] {
-            ExportParam.Scalar { .. } | ExportParam.Bool | ExportParam.TargetInt { .. } => ()
+            ExportParam.Scalar { .. } | ExportParam.Bool | ExportParam.TargetInt { .. } | ExportParam.VaList { .. } => ()
             ExportParam.Handle { nullable } => if !nullable { return false }
             ExportParam.StructVal { def, tag } => {
                 if tag is Option.Some || has_foreign_def_tags(m, mut memo, def, 0) { return false }
@@ -588,6 +588,8 @@ priv struct ExportMarshal {
     priv post_disjoint: str = ""
     priv bool_cbs: Vec<u64> = Vec.new()
     priv regions: Vec<CRegion> = Vec.new()
+    /// The parameter a variadic definition starts its `va_list` in, ended once the body is back.
+    priv va_list: Option<u64> = Option<u64>.None
 }
 
 @derive(Copy)
@@ -715,6 +717,18 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
         let pa = abi.params[j]; let ty = f.params[j].ty
         push_c_pads(mut st.c_params, sa, j, "%unused")
         match plan.params[j] {
+            ExportParam.VaList { variadic: true, def } => {
+                check_va_list_target(target)?
+                let l = tramp_check_ty(m, mut e.memo.abi, ty, "export va_list")?
+                tramp_alloca(mut t, "%pa$j", c_agg_type_name(m, mut e.memo, def)?, l.size, l.align)?
+                e.traps.sites.push(decl_row("@llvm.va_start.p0", "declare void @llvm.va_start.p0(ptr) nounwind"))
+                e.traps.sites.push(decl_row("@llvm.va_end.p0", "declare void @llvm.va_end.p0(ptr) nounwind"))
+                st.c_params.push("...")
+                st.body.push("  call void @llvm.va_start.p0(ptr nonnull %pa$j)\n")
+                let arg = trampoline_cell_ptr(mut st.body, mut t, pa, j, "%pa$j", l.size, l.align)?
+                st.call_args.push(arg)
+                st.va_list = Option.Some(j)
+            }
             ExportParam.Scalar { scalar } => { st.c_params.push("${c_scalar_param_for(target, scalar)} %p$j"); st.call_args.push("${llvm_scalar(scalar)} %p$j") }
             ExportParam.Bool => {
                 let bx = c_bool_ext_for(target)
@@ -768,6 +782,13 @@ priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: P
             }
             ExportParam.StructPtr { def, writable, nullable, tag } => {
                 export_marshal_struct_ptr(m, mut e, target, pw, ty, pa, j, ExportStructPtr { def, writable, nullable, tag }, mut t, mut st)?
+            }
+            ExportParam.VaList { variadic: false, def } => {
+                let a = c_param_agg(sa, j)?
+                let ptr = tramp_struct_val_param(mut st.body, mut t, mut st.c_params, m, mut e.memo, def, a, pa, j)?
+                let (vsz, val): (u64, u64) = tramp_struct_val_extent(a, pa)
+                let arg = trampoline_cell_ptr(mut st.body, mut t, pa, j, ptr, vsz, val)?
+                st.call_args.push(arg)
             }
             ExportParam.StructVal { def, tag } => {
                 let a = c_param_agg(sa, j)?
@@ -913,6 +934,7 @@ priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCal
             if c_sret { Option<str>.None } else { Option<str>.Some("%rbuf") }
         }
     }
+    if st.va_list is Option.Some(j) { st.body.push("  call void @llvm.va_end.p0(ptr nonnull %pa$j)\n") }
     for j in st.bool_cbs { st.body.push("  %pbc$j = load i8, ptr %pa$j, align 1, !range !{i8 0, i8 2}\n  store i8 %pbc$j, ptr %p$j, align 1\n") }
     match ret {
         ExportRet.Void => Option<str>.None
@@ -1415,7 +1437,8 @@ pub fn export_c_abi(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, plan: 
     for p in plan.params {
         slots.push(match p {
             ExportParam.Scalar { scalar } => c_scalar_slot(scalar)
-            ExportParam.StructVal { def, .. } => CSlot.Rec { def }
+            ExportParam.StructVal { def, .. } | ExportParam.VaList { def, variadic: false } => CSlot.Rec { def }
+            ExportParam.VaList { variadic: true, .. } => CSlot.Free
             ExportParam.Slice { .. } => CSlot.Gpr { n: 2 }
             ExportParam.Bool | ExportParam.ScalarPtr { .. } | ExportParam.BoolPtr | ExportParam.EnumTag { .. }
                 | ExportParam.EnumTagPtr { .. } | ExportParam.Handle { .. } | ExportParam.StructPtr { .. }

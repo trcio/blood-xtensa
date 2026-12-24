@@ -19,6 +19,9 @@ pub struct Ptr<T> { priv addr: u64 }
 @derive(Copy)
 @repr(transparent)
 pub struct CFn<F> { priv addr: u64 }
+
+@repr(C)
+pub linear struct VaList { priv stack: u32, priv saved: u32, priv next: u32 }
 """
 
 /// Check `app_src` against the minimal vouched `std.ffi` fixture in `/store` using `request`.
@@ -606,6 +609,76 @@ test "check rejects @ptr on a @repr(C) struct extern service parameter at declar
                 assert !ps.is_clean()
                 let pf = decode_answer<blood.drive_core.Fault>(ps.result.issues[0].fault)?
                 assert pf.stage is .Check && pf.why is .Rejected { diags } && diags.len() != 0 && diags[0].code is .ExternSignature
+            }
+        }
+    }
+}
+
+/// C's `va_list` dies with the call it came with, so an `@export` is only ever lent one, last, and hands C a
+/// copy. What the linear struct refuses anywhere (a copy, a store, a return) needs no rule of its own.
+test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, and never outlives the call" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let req = cutoff_request()
+            let head = """
+                namespace app
+                struct Keep { args: std.ffi.VaList }
+                enum Maybe { No, Yes { args: std.ffi.VaList } }
+                extern service C {
+                    fn log(format: std.ffi.Ptr<u8>, args: std.ffi.VaList) -> i32 = "vprintf"
+                    fn twice(args: std.ffi.VaList, n: u32, again: std.ffi.VaList) = "twice"
+                    fn write(mut args: std.ffi.VaList) = "write"
+                    fn take(move args: std.ffi.VaList) = "take"
+                    fn give() -> std.ffi.VaList = "give"
+                    fn dots(n: u32, ...args: std.ffi.VaList) = "dots"
+                    fn each(f: (u32, std.ffi.VaList) -> ()) = "each"
+                }
+
+                """
+            let good: Vec<str> = [
+                "@export(\"f\") fn f(args: std.ffi.VaList) {}"
+                "@c_fn(\"f\") fn f(n: u32, mut args: std.ffi.VaList) {}"
+                "@export(\"f\", variadic: true) fn f(mut args: std.ffi.VaList) {}"
+                "@export(\"f\", variadic: true) fn f(format: std.ffi.Ptr<u8>, mut args: std.ffi.VaList) -> i32 { provide { C } { C.twice(args, 1, args); C.log(format, args) } }"
+                "@export(\"f\") fn f(args: std.ffi.VaList) {}\nextern service S { @c_symbol(\"f\") fn at() -> std.ffi.CFn<fn(std.ffi.VaList)> }"
+            ]
+            for src in good { assert export_check_with_ffi("$head$src", req)?.is_clean() }
+            let bad: Vec<(str, str)> = [
+                // The signature.
+                ("@export(\"f\") fn f(args: std.ffi.VaList, n: u32) {}", "takes one as its last parameter")
+                ("@export(\"f\") fn f(move args: std.ffi.VaList) {}", "takes one as its last parameter")
+                ("@export(\"f\") fn f(args: std.ffi.VaList) -> std.ffi.VaList { args }", "nothing linear")
+                ("@export(\"f\", variadic: true) fn f() {}", "its last parameter is the list")
+                ("@export(\"f\", variadic: true) fn f(n: u32) {}", "its last parameter is the list")
+                ("@export(\"f\", variadic: true) fn f(args: std.ffi.VaList) {}", "`mut args: std.ffi.VaList`")
+                // `...` is not `va_list`: the address of a variadic definition fits no CFn that takes a list.
+                ("@export(\"f\", variadic: true) fn f(mut args: std.ffi.VaList) {}\nextern service S { @c_symbol(\"f\") fn at() -> std.ffi.CFn<fn(std.ffi.VaList)> }", "passing convention")
+                // C is lent a copy.
+                ("fn f(mut args: std.ffi.VaList) needs { C } { C.write(mut args) }", "a CFn<F> takes one lent")
+                ("fn f(mut args: std.ffi.VaList) needs { C } { C.take(move args) }", "a CFn<F> takes one lent")
+                ("fn f() needs { C } { let args = C.give() }", "nothing linear")
+                ("fn f(args: std.ffi.VaList) needs { C } { C.dots(1, args) }", "after ... C promotes")
+                ("fn f() needs { C } { C.each({ n, args => () }) }", "a C callback needs")
+                // The list outliving its call.
+                ("fn f(args: std.ffi.VaList) -> std.ffi.VaList { args }", "moved_read_param")
+                ("fn f(mut args: std.ffi.VaList) -> std.ffi.VaList { args }", "view_escapes")
+                ("fn f(args: std.ffi.VaList) -> Keep { Keep { args } }", "")
+                ("fn f(mut args: std.ffi.VaList) -> Keep { Keep { args } }", "")
+                ("fn f(mut args: std.ffi.VaList) -> Maybe { Maybe.Yes { args } }", "")
+                ("fn f(mut keep: Keep, args: std.ffi.VaList) { keep.args = args }", "")
+                ("fn f(args: std.ffi.VaList) -> std.ffi.VaList { args.clone() }", "not_copyable")
+                ("fn f(args: std.ffi.VaList) { let mine = std.ffi.VaList { ..args } }", "privacy_violation")
+                ("fn f() -> std.ffi.VaList { std.ffi.VaList { stack: 0, saved: 0, next: 0 } }", "privacy_violation")
+                ("fn f(args: std.ffi.VaList) -> u32 { args.next }", "privacy_violation")
+            ]
+            for (src, why) in bad {
+                let session = export_check_with_ffi("$head$src", req)?
+                let said: str = ""
+                for issue in session.result.issues { said.push(blood.diag.render_fault(decode_answer<blood.drive_core.Fault>(issue.fault)?, .Compact)) }
+                assert !session.is_clean() && said.contains(why)
             }
         }
     }

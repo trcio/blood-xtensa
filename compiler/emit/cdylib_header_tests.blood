@@ -2900,3 +2900,30 @@ test "cdylib_header_const enforces scalar validity, non-ASCII u8, and pre-negati
         assert try { let _ = cdylib_header_const(bd)?; false } catch { EmitFault.BodyGap { .. } => true, _ => ? }
     }
 }
+
+test "cdylib_header: a std.ffi.VaList is C's va_list, or the `...` of a variadic definition, on esp32 only" {
+    let std_src = """
+        namespace std.ffi
+        @derive(Copy) @repr(transparent) pub struct Ptr<T> { priv addr: u64 }
+        @derive(Copy) @repr(transparent) pub struct CFn<F> { priv addr: u64 }
+        @repr(C) pub linear struct VaList { priv stack: u32, priv saved: u32, priv next: u32 }
+        """
+    let src = """
+        namespace app
+        @export("log_writev") pub fn log_writev(level: u32, args: std.ffi.VaList) -> i32 { 0 }
+        @export("log_write", variadic: true) pub fn log_write(level: u32, mut args: std.ffi.VaList) -> i32 { 0 }
+        @export("log_hook") pub fn log_hook(f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, std.ffi.VaList) -> i32>) {}
+        """
+    provide { std.os.Libc } {
+        for (triple, esp) in [("xtensa-esp-unknown-elf", true), ("aarch64-apple-darwin", false)] {
+            let hc = hdr_k2_close([("std/ffi.blood", std_src.clone()), ("src/app.blood", src.clone())], "app", triple, [])?
+            let got: str = try { cdylib_emit_header_with(hc.bundle, "app.h", hc.names, hc.lineages, [], "")? } catch { EmitFault.BodyGap { reason, .. } => reason, _ => ? }
+            if esp {
+                assert got.contains("#include <stdarg.h>\n")
+                assert got.contains("extern int32_t log_writev(uint32_t level, va_list args);")
+                assert got.contains("extern int32_t log_write(uint32_t level, ...);")
+                assert got.contains("va_list)") && !got.contains("struct")
+            } else { assert got.contains("std.ffi.VaList is built for esp32 only") }
+        }
+    }
+}

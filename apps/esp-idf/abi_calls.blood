@@ -1,9 +1,11 @@
-/// The two C calls ABITestGen has no way to write: Blood calling a variadic C function, and C calling back
-/// into a Blood closure. For each generated signature gcc and Blood fold the same constants into one
-/// number, and the C side compares the two.
+/// The C calls ABITestGen has no way to write: Blood calling a variadic C function, C calling back into a
+/// Blood closure, C calling a variadic function Blood defines, and C handing Blood a `va_list`. For each
+/// generated signature gcc and Blood fold the same constants into one number, and the C side compares the
+/// two.
 ///
 /// Usage: `esp-idf abi-calls SEED COUNT OUT_DIR`, which writes `c_side.c`, `abi_fuzz.h`, `lib.blood` and
-/// `package.blood` in the shape `abi-fuzz` gives them, so the same IDF app runs either.
+/// `package.blood` in the shape `abi-fuzz` gives them, so the same IDF app runs either. The C needs
+/// `-std=gnu2x`, the first with `f(...)`.
 namespace esp_idf.abi_calls
 
 @derive(Copy, Eq)
@@ -112,22 +114,158 @@ priv fn callback(n: u64, mut d: Dice, mut c: str, mut decls: str, mut b: str, mu
     b.push("            ${blood_result(ret)}\n        }${if ctx { ", std.ffi.Ctx.null()" } else { "" }})\n    }\n}\n")
 }
 
+/// How a value reaches a variadic definition: as itself, or as the `T *` no other corpus passes.
+@derive(Copy)
+priv enum Arg { Value { ty: Ty }, Pointer }
+
+/// A definition's result. `abi_wide`'s 24 bytes go back through a hidden first argument, which moves every
+/// other one up a register.
+@derive(Copy)
+priv enum Ret { Value { ty: Ty }, Wide }
+
+priv fn arg_c_type(a: Arg) -> str { match a { Arg.Value { ty } => c_name(ty), Arg.Pointer => "const uint8_t *" } }
+priv fn arg_blood_type(a: Arg) -> str { match a { Arg.Value { ty } => blood_name(ty), Arg.Pointer => "Option<std.ffi.Ptr<u8>>" } }
+priv fn arg_c_value(a: Arg, v: str) -> str { match a { Arg.Value { ty } => "(${c_name(ty)})${c_const(ty, v)}", Arg.Pointer => "(const uint8_t *)$v" } }
+priv fn arg_c_fold(a: Arg, v: str) -> str { match a { Arg.Value { .. } => c_fold(v), Arg.Pointer => c_fold("(uint32_t)($v)") } }
+priv fn arg_constant(a: Arg, mut d: Dice) -> str { match a { Arg.Value { ty } => constant(ty, mut d), Arg.Pointer => "${d.roll(0x7FFF_FFFF) + 1}" } }
+
+/// Reads the next argument from `args` as `a`, after C's promotions, and folds it.
+priv fn arg_blood_next(a: Arg) -> str {
+    let Arg.Value { ty } = a else { return "h * 31 + args.next_ptr<u8>().raw()" }
+    match ty {
+        Ty.U32 => blood_fold(ty, "args.next_u32()")
+        Ty.U8 | Ty.I8 | Ty.U16 | Ty.I16 | Ty.I32 => blood_fold(ty, "args.next_u32().to_${blood_name(ty)}()")
+        Ty.U64 => blood_fold(ty, "args.next_u64()")
+        Ty.I64 => blood_fold(ty, "args.next_u64().to_i64()")
+        Ty.F32 | Ty.F64 => blood_fold(ty, "args.next_f64()")
+    }
+}
+priv fn arg_c_next(a: Arg) -> str {
+    match a {
+        Arg.Pointer => arg_c_fold(a, "va_arg(ap, const uint8_t *)")
+        Arg.Value { ty: Ty.F32 } => c_fold("va_arg(ap, double)")
+        Arg.Value { ty } => c_fold(if ty is Ty.U8 | Ty.I8 | Ty.U16 | Ty.I16 { "(${c_name(ty)})va_arg(ap, int)" } else { "va_arg(ap, ${c_name(ty)})" })
+    }
+}
+priv fn arg_pick(n: u64, mut d: Dice) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    for _ in 0..n { let k = d.roll(12); out.push(if k >= 10 { Arg.Pointer } else { Arg.Value { ty: ALL[k] } }) }
+    out
+}
+
+/// `fd_N`, a function Blood defines over 0 to 5 named parameters and 0 to 12 more. With `direct` it is
+/// variadic and C calls it; without, it takes the `va_list` of a C function that is, which has read a few
+/// of the arguments first and reads the rest again after the call: C's copy must not have moved. Half way,
+/// Blood lends the list to C, by name or through a pointer, and reads on: neither may its own.
+priv fn defined(n: u64, direct: bool, mut d: Dice, mut c: str, mut decls: str, mut b: str, mut run: str) {
+    let named = arg_pick(d.roll(6), mut d)
+    let tail = arg_pick(d.roll(13), mut d)
+    let ret: Ret = { let k = d.roll(12); if k >= 10 { Ret.Wide } else { Ret.Value { ty: ALL[k] } } }
+    let read_first = if direct { 0u64 } else { d.roll(tail.len() + 1) }
+    let lend_at = read_first + d.roll(tail.len() - read_first + 1)
+    let indirect = d.roll(2) == 1
+    let words = d.roll(6)
+    let k = named.len()
+    let vals: Vec<str> = []
+    for a in named { vals.push(arg_constant(a, mut d)) }
+    for a in tail { vals.push(arg_constant(a, mut d)) }
+    let c_ret = match ret { Ret.Value { ty } => c_name(ty), Ret.Wide => "abi_wide" }
+    let blood_ret = match ret { Ret.Value { ty } => blood_name(ty), Ret.Wide => "Wide" }
+    let params: Vec<str> = []
+    for i in 0..k { params.push("${arg_c_type(named[i])} a$i") }
+    let list = params.clone()
+    params.push("..."); list.push("va_list ap")
+
+    // What C reads from the list Blood lends it, after `words` arguments that move the list along.
+    let lead: str = ""
+    for _ in 0..words { lead.push("uint32_t, ") }
+    c.push("uint64_t rest_$n(${lead}va_list ap)\n{\n    uint64_t h = 3;\n")
+    for i in lend_at..tail.len() { c.push("    ${arg_c_next(tail[i])}\n") }
+    c.push("    return h;\n}\n")
+    // The fold as gcc has it, in the order Blood makes it.
+    c.push("static uint64_t want_$n(void)\n{\n    uint64_t h = 3;\n")
+    for i in lend_at..tail.len() { c.push("    ${arg_c_fold(tail[i], arg_c_value(tail[i], vals[k + i]))}\n") }
+    c.push("    uint64_t rest = h; h = 7;\n")
+    for i in 0..k { c.push("    ${arg_c_fold(named[i], arg_c_value(named[i], vals[i]))}\n") }
+    for i in read_first..tail.len() {
+        if i == lend_at { c.push("    h = h * 31 + rest;\n") }
+        c.push("    ${arg_c_fold(tail[i], arg_c_value(tail[i], vals[k + i]))}\n")
+    }
+    if lend_at == tail.len() { c.push("    h = h * 31 + rest;\n") }
+    c.push("    return h;\n}\n")
+    let args: Vec<str> = if direct { [] } else { ["&kept"] }
+    for i in 0..k { args.push(arg_c_value(named[i], vals[i])) }
+    for i in 0..tail.len() { args.push(arg_c_value(tail[i], vals[k + i])) }
+    let verdict = match ret {
+        Ret.Value { ty } => "uint64_t h = want_$n(); return r == ${c_result(ty)};"
+        Ret.Wide => "uint64_t h = want_$n(); return r.a == h && r.b == ~h && r.c == h * 3;"
+    }
+    c.push("$c_ret fd_$n(${std.text.join(if direct { params } else { list }, ", ")});\n")
+    if direct {
+        c.push("static bool ok_$n(void) { $c_ret r = fd_$n(${std.text.join(args, ", ")}); $verdict }\n")
+    } else {
+        // C reads `read_first` arguments, hands the list on, then reads the ones after them itself.
+        c.push("static __attribute__((noinline)) $c_ret via_$n(bool *kept, ${std.text.join(params, ", ")})\n{\n    va_list ap; va_start(ap, ${if k == 0 { "kept" } else { "a${k - 1}" }}); uint64_t h = 5;\n")
+        for i in 0..read_first { c.push("    ${arg_c_next(tail[i])}\n") }
+        let names: Vec<str> = []
+        for i in 0..k { names.push("a$i") }
+        names.push("ap")
+        c.push("    $c_ret r = fd_$n(${std.text.join(names, ", ")});\n")
+        for i in read_first..tail.len() { c.push("    ${arg_c_next(tail[i])}\n") }
+        c.push("    va_end(ap); uint64_t got = h; h = 5;\n")
+        for i in 0..tail.len() { c.push("    ${arg_c_fold(tail[i], arg_c_value(tail[i], vals[k + i]))}\n") }
+        c.push("    *kept = got == h; return r;\n}\n")
+        c.push("static bool ok_$n(void) { bool kept = false; $c_ret r = via_$n(${std.text.join(args, ", ")}); if (!kept) return false; $verdict }\n")
+    }
+    run.push("    abi_check(ok_$n(), $n << 12 | ${if direct { "2" } else { "3" }} << 10);\n")
+
+    let zeros: Vec<str> = []
+    let word_params: Vec<str> = []
+    for i in 0..words { zeros.push("0"); word_params.push("w$i: u32") }
+    zeros.push("args"); word_params.push("args: std.ffi.VaList")
+    let lent = std.text.join(zeros, ", ")
+    decls.push("    fn rest_$n(${std.text.join(word_params, ", ")}) -> u64 = \"rest_$n\";\n")
+    if indirect {
+        decls.push("    @c_symbol(\"rest_$n\") fn at_$n() -> std.ffi.CFn<fn(${std.text.join([if i < words { "u32" } else { "std.ffi.VaList" } for i in 0..words + 1], ", ")}) -> u64>;\n")
+        b.push("extern service Through$n { @indirect fn rest(f: u64, ${std.text.join(word_params, ", ")}) -> u64; }\n")
+    }
+    let blood_params: Vec<str> = []
+    for i in 0..k { blood_params.push("a$i: ${arg_blood_type(named[i])}") }
+    blood_params.push("mut args: std.ffi.VaList")
+    b.push("@export(\"fd_$n\"${if direct { ", variadic: true" } else { "" }}) @overflow(wrap)\npub fn fd_$n(${std.text.join(blood_params, ", ")}) -> $blood_ret {\n    let h: u64 = 7\n")
+    for i in 0..k {
+        b.push("    h = ${match named[i] { Arg.Value { ty } => blood_fold(ty, "a$i"), Arg.Pointer => "h * 31 + (match a$i { .Some(p) => p.raw(), .None => 0 })" }}\n")
+    }
+    b.push("    provide { C } { provide { std.Unsafe } {\n")
+    let lend = if indirect { "        h = h * 31 + provide { Through$n } { Through$n.rest(C.at_$n().raw(), $lent) }\n" } else { "        h = h * 31 + C.rest_$n($lent)\n" }
+    for i in read_first..tail.len() {
+        if i == lend_at { b.push(lend) }
+        b.push("        h = ${arg_blood_next(tail[i])}\n")
+    }
+    if lend_at == tail.len() { b.push(lend) }
+    b.push("    } }\n    ${match ret { Ret.Value { ty } => blood_result(ty), Ret.Wide => "Wide { a: h, b: ~h, c: h * 3 }" }}\n}\n")
+}
+
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())? }
 
 /// `esp-idf abi-calls SEED COUNT OUT_DIR`.
 pub fn run(seed: u64, count: u64, dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let d = Dice { state: seed * 2654435761 + 1 }
-    let c: str = "// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\n#include <stdarg.h>\n#include \"abi_fuzz.h\"\n\n"
+    let c: str = "// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\n#include <stdarg.h>\n#include \"abi_fuzz.h\"\n\ntypedef struct { uint64_t a, b, c; } abi_wide;\n\n"
     let decls: str = ""
     let b: str = ""
     let run: str = ""
     for n in 0..count {
-        if n % 2 == 0 { variadic(n, mut d, mut c, mut decls, mut b, mut run) } else { callback(n, mut d, mut c, mut decls, mut b, mut run) }
+        match n % 4 {
+            0 => variadic(n, mut d, mut c, mut decls, mut b, mut run)
+            1 => callback(n, mut d, mut c, mut decls, mut b, mut run)
+            k => defined(n, k == 2, mut d, mut c, mut decls, mut b, mut run)
+        }
     }
     c.push("\nconst int abi_functions = $count;\nvoid abi_run(void)\n{\n$run}\n")
     put(std.path.join(dir, "c_side.c"), c)?
     put(std.path.join(dir, "abi_fuzz.h"), "// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\n#pragma once\n#include <stdbool.h>\n#include <stdint.h>\nvoid abi_check(bool ok, uint32_t at);\n")?
-    put(std.path.join(dir, "lib.blood"), "/// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\nnamespace abi_fuzz;\n\nextern service C {\n$decls}\n\n$b\npub fn root() {}\n")?
-    put(std.path.join(dir, "package.blood"), "Package { name: \"abi_fuzz\", entry: \"abi_fuzz.root\", ffi: Ffi { symbols: [\"*\"] } }\n")?
+    put(std.path.join(dir, "lib.blood"), "/// Generated by apps/esp-idf/abi_calls.blood. Do not edit.\nnamespace abi_fuzz;\n\n@repr(C) pub struct Wide { a: u64, b: u64, c: u64 }\n\nextern service C {\n$decls}\n\n$b\npub fn root() {}\n")?
+    put(std.path.join(dir, "package.blood"), "Package { name: \"abi_fuzz\", entry: \"abi_fuzz.root\", ffi: Ffi { symbols: [\"*\", \"@indirect\"] } }\n")?
     std.sys.Stdio.write_out("$count signatures, seed $seed\n")?
 }

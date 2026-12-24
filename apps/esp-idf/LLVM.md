@@ -25,6 +25,8 @@ Blood's `esp32` target uses Espressif's esp-clang 22.1.4.
 
 `complex-atomic.c` is clang's own, on every target, and Blood never goes through it: `+=` on an `_Atomic` complex number is a load, then a store.
 
+`va_start` is right: `abi_calls.blood` has gcc read lists LLVM starts, and Blood read lists gcc starts, and no argument differs. The two compilers' lists aren't word for word equal once the named parameters pass 16 bytes of stack. LLVM counts from another base, which every reader adds back.
+
 Float division calls a library function: 115 cycles against the 58 of gcc's inline sequence, in IDF's own benchmark. Blood's `f32` division costs the same.
 
 ## Building IDF 5.4.2 itself with 22.1.4

@@ -19,6 +19,8 @@ pub enum ExportParam {
     StructPtr { def: u32, writable: bool, nullable: bool, tag: Option<ExportTagCheck> },
     StructVal { def: u32, tag: Option<ExportTagCheck> }, Slice { writable: bool },
     TargetInt { kind: CTargetIntKind, signed: bool },
+    /// `std.ffi.VaList`, always last: C's `va_list` by value, or with `variadic` the `...` it is made from.
+    VaList { def: u32, variadic: bool },
 }
 
 @derive(Copy)
@@ -509,6 +511,9 @@ priv fn classify_export_param(m: BirModule, p: BirParam, c_name: str, i: u64, mu
             if s.repr is BirRepr.TargetInt { kind, signed } {
                 if p.convention is ParamConvention.Inout { fail export_fault(c_name, "parameter $i target-sized C integer cannot be mut") }
                 ExportParam.TargetInt { kind, signed }
+            } else if s.repr is BirRepr.VaList {
+                if p.convention is ParamConvention.Move { fail export_fault(c_name, "parameter $i is C's va_list, which its caller keeps") }
+                ExportParam.VaList { def, variadic: false }
             } else if is_transparent_u64_row(m, s) {
                 if p.convention is ParamConvention.Inout { ExportParam.StructPtr { def, writable: true, nullable: false, tag: no_tag } } else { ExportParam.Handle { nullable: false } }
             } else if !bir_flat_struct_row_ok(m, s, 0u32, mut idx, mut flat) { fail export_fault(c_name, "parameter $i struct must be flat @repr(C), @repr(C, union) or @repr(transparent)") }
@@ -573,6 +578,14 @@ pub fn classify_export_signature(m: BirModule, f: BirFunction, c_name: str) -> E
     let idx = ExportNominalIndex {}
     let flat = DepthCache {}
     let params: Vec<ExportParam> = [classify_export_param(m, f.params[i], c_name, i, mut idx, mut flat)? for i in 0..f.params.len()]
+    for i in 0..params.len() {
+        if params[i] is ExportParam.VaList && i + 1 < params.len() { fail export_fault(c_name, "parameter $i is a std.ffi.VaList, which only the last can be") }
+    }
+    if f.export_name is .Some(spelled) && blood.c_link_of(spelled).variadic {
+        let last = params.pop() ?? fail export_fault(c_name, "variadic without a std.ffi.VaList")
+        let ExportParam.VaList { def, .. } = last else { fail export_fault(c_name, "variadic without a std.ffi.VaList") }
+        params.push(ExportParam.VaList { def, variadic: true })
+    }
     ExportSigPlan { params, ret: classify_export_ret(m, f.return_type, c_name, mut idx, mut flat)? }
 }
 

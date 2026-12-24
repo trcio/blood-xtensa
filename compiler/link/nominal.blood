@@ -51,7 +51,7 @@ pub fn nominal_struct_def_origin(def: u32, origin: blood.NominalOrigin, move fie
             .Some((kind, signed)) => compiler.BirRepr.TargetInt { kind, signed }
             .None => bir_struct_repr(repr)
         }
-    } else { bir_struct_repr(repr) }
+    } else if origin == blood.STD_FFI_VA_LIST_ORIGIN { compiler.BirRepr.VaList } else { bir_struct_repr(repr) }
     nominal_check_struct_flags(flags)?
     compiler.BirStructDef { def, fields, field_ranges, repr: brepr, align, linear: flags.linear, interior_mut: flags.interior_mut, copy: flags.copy }
 }

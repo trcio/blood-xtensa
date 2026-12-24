@@ -207,6 +207,8 @@ pub fn is_foreign_target_int_origin(origin: NominalOrigin) -> bool {
         || origin == STD_FFI_CSIZE_ORIGIN || origin == STD_FFI_CSSIZE_ORIGIN
         || origin == STD_FFI_CNFDS_ORIGIN || origin == STD_FFI_COFF_ORIGIN
 }
+/// `std.ffi.VaList`, which lowers to `BirRepr.VaList`: C's `va_list`, by value wherever C sees it.
+pub const STD_FFI_VA_LIST_ORIGIN: NominalOrigin = NominalOrigin { a: 0xfdb7331880a1a916, b: 0x0c8ca5687b4a99dd }
 pub const STD_PERF_INST_COUNTER_ORIGIN: NominalOrigin = NominalOrigin { a: 0x12d3078027afc1f4, b: 0x244dba0f5be9488e }
 pub const OBJC_CLASS_ORIGIN: NominalOrigin = NominalOrigin { a: 0x3036378afffedd45, b: 0x3b4dead337126ec1 }
 pub const OBJC_SEL_ORIGIN: NominalOrigin = NominalOrigin { a: 0x07c65c6cdc66ba6b, b: 0x26b258925f332b60 }

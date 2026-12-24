@@ -47,6 +47,7 @@ priv fn foreign_need_text(need: ForeignNeed) -> str {
         ForeignNeed.Block => "@objc passes a block object, which C reads at block->invoke (+16), so a bare fn/closure (raw code pointer) cannot cross it; wrap it in objc.BlockView, objc.OnceBlock, or objc.ObjcBlock"
         ForeignNeed.PtrElem => "a typed pointer points at what C's own declaration names: (), a scalar, a C function signature, a flat or @repr(C) record, or a handle; never str, a slice or a generic list"
         ForeignNeed.Asm => "@asm takes integers of up to 32 bits and pointers, answers one such integer or nothing, and its template names only those operands (`%0` is the result when there is one)"
+        ForeignNeed.VaList => "std.ffi.VaList is C's va_list, which is gone once the call it came with returns: an @export or @c_fn takes one as its last parameter, lent or `mut`; an extern op or a CFn<F> takes one lent; a closure can't take one, so give C the address of a @c_fn"
         ForeignNeed.Indirect => "@indirect needs a first parameter fp: u64, the C function's address"
         ForeignNeed.Address => "@c_symbol(\"name\") needs a legal C symbol, no parameters, no fails, not variadic, and a CFn<F> (function) or non-function Ptr<T> / MutPtr<T> (data global) result"
         ForeignNeed.Constant => "@c_static(.., const: true) defines read-only data, so its address is a `std.ffi.Ptr<T>`; answer that, or leave out `const: true` for data Blood writes"

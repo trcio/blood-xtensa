@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/log/src/os/log_write.c.
+
+/// Where every `ESP_LOGx` line goes: `esp_log_write`, the variadic function behind the macros, its
+/// `va_list` twin, and the function pointer an app may point somewhere other than `vprintf`. IDF's
+/// `linker.lf` puts the first two in IRAM by the names they have here.
+namespace log_write;
+
+/// `ESP_LOG_NONE`.
+priv const NONE: u32 = 0
+
+priv extern service C {
+    /// `s_log_print_func`: the `vprintf_like_t` that prints.
+    @c_static("blood_log_print_func", init: ["vprintf"]) fn print_func() -> std.ffi.MutPtr<u32>;
+    fn lock() = "esp_log_impl_lock";
+    fn unlock() = "esp_log_impl_unlock";
+    fn level_of(tag: u32) -> u32 = "esp_log_level_get_timeout";
+}
+
+priv extern service Print { @indirect fn call(print: u64, format: u32, args: std.ffi.VaList) -> i32; }
+
+@inline
+priv fn print_func() -> u32 needs { C } { C.print_func().raw().to_u32() }
+
+@export("esp_log_set_vprintf")
+pub fn set_vprintf(func: u32) -> u32 {
+    provide { std.Unsafe, C } {
+        C.lock()
+        let before = idf.load(print_func())
+        idf.store(print_func(), func)
+        C.unlock()
+        before
+    }
+}
+
+@export("esp_log_writev")
+pub fn writev(level: u32, tag: u32, format: u32, args: std.ffi.VaList) {
+    provide { std.Unsafe, C } {
+        let level_for_tag = C.level_of(tag)
+        if level_for_tag != NONE && level <= level_for_tag {
+            provide { Print } { let _ = Print.call(idf.load(print_func()).to_u64(), format, args) }
+        }
+    }
+}
+
+@export("esp_log_write", variadic: true)
+pub fn write(level: u32, tag: u32, format: u32, mut args: std.ffi.VaList) { writev(level, tag, format, args) }
+
+pub fn root() {}

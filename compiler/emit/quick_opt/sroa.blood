@@ -58,7 +58,7 @@ priv fn qo_struct_hdr_ok(
 ) -> bool {
     if linear || interior_mut || align > QO_MAX_ALIGN { return false }
     match repr {
-        .Default | .Transparent => ()
+        .Default | .Transparent | .VaList => ()
         .C { nopad } => if nopad { return false }
         .Union | .Tag | .TargetInt => return false
     }

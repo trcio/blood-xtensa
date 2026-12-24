@@ -639,6 +639,8 @@ priv fn hdr_handle_decl_spec(mut hs: HdrEmitState, ty: u32, sig_row: Option<u32>
 priv enum HdrParamDecl {
     One { decl: HdrDecl, idx: u64 }
     Slice { ptr: HdrDecl, idx: u64 }
+    /// The `...` a variadic definition's `std.ffi.VaList` is made from.
+    Dots
 }
 
 priv fn hdr_emit_def_type(mut hs: HdrEmitState, def: u32) -> str fails { EmitFault } {
@@ -735,6 +737,10 @@ priv fn hdr_render_proto(mut hs: HdrEmitState, ef: HdrExportFn) -> str fails { E
                 let qual = if writable { CQual.Mutable } else { CQual.ReadOnly }
                 specs.push(.Slice { ptr: HdrDecl.Ptr { base, qual, dims, indir: CIndir.One }, idx: j })
             }
+            compiler.ExportParam.VaList { variadic, .. } => {
+                try { compiler.check_va_list_target(hs.target)? } catch { compiler.BodyGap { reason } => fail EmitFault.BodyGap { item: ef.c_name.clone(), reason } }
+                specs.push(if variadic { .Dots } else { .One { decl: HdrDecl.Plain { base: "va_list" }, idx: j } })
+            }
             compiler.ExportParam.TargetInt { kind, signed } => {
                 specs.push(.One { decl: HdrDecl.Plain { base: hdr_target_int_c(hs.target, kind, signed) }, idx: j })
             }
@@ -747,6 +753,7 @@ priv fn hdr_render_proto(mut hs: HdrEmitState, ef: HdrExportFn) -> str fails { E
         let c_params: Vec<str> = Vec.with_capacity(specs.len())
         for sp in specs {
             match sp {
+                .Dots => c_params.push("...")
                 .One { decl, idx } => {
                     let pn = hdr_unique_param_name(ef.params[idx].name, idx, hs.typedef_names, mut used)
                     c_params.push(hdr_decl_format(decl, pn))

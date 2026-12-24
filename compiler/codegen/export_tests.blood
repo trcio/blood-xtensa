@@ -101,6 +101,31 @@ priv fn ce_module() -> BirModule {
     m
 }
 
+test "a std.ffi.VaList is an @export's last parameter, C's va_list or with `variadic` the `...` it is made from" {
+    let m = ce_module()
+    let list = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: 40 })
+    m.structs.push(BirStructDef { def: 40, fields: [BirField { name: n.clone(), ty: 2, private: true } for n in ["stack", "saved", "next"]], field_ranges: Vec.filled(3, Option<WrappingRange>.None), repr: BirRepr.VaList, linear: true })
+    m.struct_order.push(40)
+    let word = ce_param(2u32, ParamConvention.Read)
+    for conv in [ParamConvention.Read, ParamConvention.Inout] {
+        let f = ce_fn([word.clone(), ce_param(list, conv)], 2u32)
+        assert classify_export_signature(m, f, "f")?.params[1] is ExportParam.VaList { def: 40, variadic: false }
+        f.export_name = .Some(blood.c_link_spell("f", blood.CLink { variadic: true }))
+        let plan = classify_export_signature(m, f, "f")?
+        assert plan.params.len() == 2 && plan.params[0] is ExportParam.Scalar { scalar: BirScalar.U32 } && plan.params[1] is ExportParam.VaList { def: 40, variadic: true }
+    }
+    let owned = ce_fn([ce_param(list, ParamConvention.Move)], 2u32)
+    let first = ce_fn([ce_param(list, ParamConvention.Read), word.clone()], 2u32)
+    let bare = ce_fn([word], 2u32)
+    bare.export_name = .Some(blood.c_link_spell("f", blood.CLink { variadic: true }))
+    let none = ce_fn([], 2u32)
+    none.export_name = bare.export_name.clone()
+    for (f, why) in [(owned, "its caller keeps"), (first, "only the last"), (bare, "variadic without"), (none, "variadic without")] {
+        assert try { let _ = classify_export_signature(m, f, "f")?; false } catch { ExportFault { reason } => reason.contains(why) }
+    }
+}
+
 test "classify_export_signature accepts scalars, slices, handles, structs, target ints, and tagged enums" {
     let m = ce_module()
     let f = ce_fn([

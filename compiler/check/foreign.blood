@@ -56,6 +56,8 @@ pub enum ForeignNeed {
     Array,
     /// `@asm` takes and answers integers of up to 32 bits and pointers, each named by its `%n`.
     Asm,
+    /// `std.ffi.VaList` is the last parameter of an `@export`, by view or `mut`, or any one lent to C.
+    VaList,
 }
 
 @derive(Copy)
@@ -373,6 +375,19 @@ pub fn foreign_target_int_origin(origin: blood.NominalOrigin) -> Option<(compile
     else { .None }
 }
 
+/// Whether row `target` is `std.ffi.VaList`.
+pub fn foreign_va_list(env: blood.Sigs, target: u32) -> bool {
+    env.sig_view(target.to_u64()).node is blood.SigNode.Struct { origin, .. } && origin == blood.STD_FFI_VA_LIST_ORIGIN
+}
+
+/// Whether `ty`, of the table at `row`, is `std.ffi.VaList`.
+pub fn foreign_ty_is_va_list(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> bool {
+    if blood.Ordinal.index(ty) >= types.nodes.len() { return false }
+    let blood.TyNode.Named { slot, .. } = types.nodes[blood.Ordinal.index(ty)] else { return false }
+    let target = c_abi_row(env, row, slot) ?? return false
+    foreign_va_list(env, target)
+}
+
 /// Whether row `target` is one of `C_TARGET_INTS`: a one-word `std.ffi` struct of that origin.
 pub fn foreign_target_int(env: blood.Sigs, target: u32) -> Option<(compiler.CTargetIntKind, bool)> {
     let sig = env.sig_view(target.to_u64())
@@ -409,6 +424,17 @@ priv fn c_abi_named_seen(env: blood.Sigs, row: u32, types: blood.Types, slot: bl
             return ForeignParam.C { param: compiler.CParam.TargetIntPtr { kind, signed } }
         }
         return ForeignParam.C { param: compiler.CParam.TargetInt { kind, signed } }
+    }
+    if foreign_va_list(env, target) {
+        // C is handed a copy of the list, so only an `@export` may have it `mut`, and no one owns it. A
+        // callback's trampoline has none to give: C reaches Blood with a list through an `@export`.
+        let ok = match dir {
+            CrossingDir.Extern | CrossingDir.CFn => binder is blood.Binder.View
+            CrossingDir.Export => !(binder is blood.Binder.Move)
+            CrossingDir.Callback => false
+        }
+        if !ok { fail ForeignRefused { at, need: ForeignNeed.VaList } }
+        return ForeignParam.Record
     }
     if foreign_handle_at(env, target, args.len()) {
         foreign_ptr_elem(env, target, row, types, args, at, mut seen)?

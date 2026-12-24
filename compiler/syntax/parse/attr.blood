@@ -92,7 +92,10 @@ pub fn c_link_read(attr: str, key: str, written: Option<str>, mut link: CLink) -
         link.weak = true
         return Option.None
     }
-    if key == "variadic" { return Option.Some("@$attr's `variadic` isn't built yet") }
+    if key == "variadic" && attr == "export" {
+        link.variadic = true
+        return Option.None
+    }
     Option.Some("@$attr has no option `$key`")
 }
 

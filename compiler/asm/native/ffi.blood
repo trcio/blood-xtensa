@@ -17,6 +17,8 @@ priv fn NativeCode.c_record(mut c: NativeCode, b: NativeBody, ty: u32, def: u32)
         _ => fail NativeGap.Layout(ty)
     }
     if c_def_target_int_mismatch(b.m, c.on, def, 0) is Option.Some { fail NativeGap.Call(.TargetWidthCRecord) }
+    // LLVM's emitter says which targets have a `std.ffi.VaList`.
+    if struct_at(b.m, def) is .Some(at) && b.m.structs[at.to_u64()].repr is .VaList { fail NativeGap.Layout(ty) }
     if !c.x86() { return arm_record(b.m, mut c.memo, ty, c.on)? }
     let l = b.layout(mut c.memo, ty)?
     if l.align > 16 { fail NativeGap.Frame(.OverAlignedCRecord) }

@@ -345,6 +345,11 @@ pub fn sn_export_check(deps: blood.Sigs, func: blood.DefFn, intrinsic: Option<st
             fail sn_export_reject("@export(\"$c_name\"): exported functions cannot need an `@indirect` `extern service`")
         }
     }
+    // `mut`: the list is this call's own. It also keeps the function's address out of a `CFn`, whose C
+    // prototype would say `va_list` where the definition says `...`.
+    if func.link.variadic && !(params.len() > 0 && params[params.len() - 1].binder is blood.Binder.Mut && blood.check.foreign_ty_is_va_list(deps, std.u32.MAX, types, params[params.len() - 1].ty)) {
+        fail sn_export_reject("@export(\"$c_name\"): `variadic: true` defines the function with `...`, and its last parameter is the list C's arguments make: `mut args: std.ffi.VaList`")
+    }
     try {
         let _ = blood.check.export_signature(deps, types, params, ret)?
     } catch {

@@ -155,7 +155,10 @@ priv fn foreign_const_holder(env: blood.Sigs, row: u32, types: blood.Types, ty: 
 pub fn export_signature(env: blood.Sigs, types: blood.Types, params: Vec<blood.SigParam>, ret: blood.TyId) -> ExportSig fails { ForeignRefused } {
     let out: Vec<ForeignParam> = Vec.with_capacity(params.len())
     let seen = foreign_walk()
-    for i in 0..params.len() { out.push(c_abi_param_seen(env, std.u32.MAX, types, params[i], i.to_u32(), CrossingDir.Export, 0, mut seen)?) }
+    for i in 0..params.len() {
+        out.push(c_abi_param_seen(env, std.u32.MAX, types, params[i], i.to_u32(), CrossingDir.Export, 0, mut seen)?)
+        if i + 1 < params.len() && foreign_ty_is_va_list(env, std.u32.MAX, types, params[i].ty) { fail ForeignRefused { at: ForeignAt.Param { index: i.to_u32() }, need: ForeignNeed.VaList } }
+    }
     ExportSig { params: out, ret: c_abi_ret_seen(env, std.u32.MAX, types, ret, CrossingDir.Export, 0, mut seen)? }
 }
 

@@ -1,0 +1,2 @@
+/// `std.ffi.VaList` and `variadic: true`, driven by the Unity cases in ../main/test_valist.c.
+Package { name: "valist", entry: "valist.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

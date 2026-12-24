@@ -129,7 +129,7 @@ priv fn note(k: Kind) -> (str, str) {
         Kind.InitFn => ("`esp_timer/src/esp_timer_init.c:27`", "**New:** the same `section:` argument, on a static that holds the function's address. `ports/esp_timer_init` has one.")
         Kind.OtherSection => ("`bootloader_support/src/bootloader_common_loader.c:254`", "**New:** the same `section:` argument.")
         Kind.Asm => ("`esp_hw_support/include/esp_fault.h:44`", "**New:** `@asm(\"rsr.prid %0\")` on an extern op, with at most one result, register operands only. It can't move the stack pointer, which FreeRTOS's port and the panic handler do.")
-        Kind.VarargsDef => ("`log/src/os/log_write.c:38`", "**Missing.** A `std.ffi.VaList` parameter that an `@export` may end with, read with `next_u32`, `next_u64` and `next_f64`.")
+        Kind.VarargsDef => ("`log/src/os/log_write.c:38`", "**New:** `@export(\"name\", variadic: true)` whose last parameter is `mut args: std.ffi.VaList`, read with `next_u32`, `next_u64`, `next_f64` and `next_ptr`, or passed on to C. Without `variadic` it is C's `va_list`. A struct passed through `...` can't be read.")
         Kind.VarargsCall => ("`esp_driver_gpio/src/gpio.c:404`", "**Works.** One extern op per combination of argument types.")
         Kind.WeakFn => ("`esp_system/panic.c:493`", "**New:** `@export(\"name\", weak: true)`, which Blood's own calls go through as well. A weak reference, `extern` and tested against `NULL`, is still missing.")
         Kind.WeakData => ("`esp_app_format/esp_app_desc.c:26`", "**New:** every `@c_static` is a weak definition. IDF's weak constants also need `section:`.")
@@ -158,7 +158,7 @@ priv fn empty_rows() -> Vec<Row> {
 }
 
 /// What Blood still cannot say about C, so that a file using it cannot be replaced yet.
-priv const MISSING: [Kind; 5] = [Kind.VarargsDef, Kind.WeakFn, Kind.WeakData, Kind.DynAlloca, Kind.Setjmp]
+priv const MISSING: [Kind; 3] = [Kind.WeakData, Kind.DynAlloca, Kind.Setjmp]
 
 /// The IDF component a dotted path names: `components.X.src.a.c` and `tools.test_apps.system.panic` alike.
 pub fn component(stem: str) -> str {

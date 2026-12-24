@@ -76,7 +76,7 @@ pub struct BirField { name: str, ty: u32, align: u32 = 0, private: bool = false 
 /// both `@repr(uN)` and `@repr(C, uN)`, which lay out the same: the tag, then the payload.
 /// `Union` (`@repr(C, union)`) puts every field at offset 0; appended last so no tag moves.
 @derive(Eq, bind.Pack, Copy)
-pub enum BirRepr { Default, C { nopad: bool }, Transparent, Tag { tag: BirScalar }, TargetInt { kind: CTargetIntKind, signed: bool }, Union }
+pub enum BirRepr { Default, C { nopad: bool }, Transparent, Tag { tag: BirScalar }, TargetInt { kind: CTargetIntKind, signed: bool }, Union, VaList }
 
 /// `align` is the written `@align(N)`, 0 when none is written. `linear` is a `linear struct`:
 /// a value of it is consumed, never dropped.

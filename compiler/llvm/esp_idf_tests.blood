@@ -210,3 +210,65 @@ test "the ESP32 refuses a volatile access of 8 bytes, which would be two" {
     assert try { device_width_ok(.XtensaEsp32, .U64)?; false } catch { BodyGap { .. } => true }
     for target in [LlvmTarget.Wasm32Unknown, .Aarch64Linux, .X86_64Linux] { device_width_ok(target, .U64)? }
 }
+
+/// `def` 0 takes `named` and then a `std.ffi.VaList`, and answers a `u32`.
+priv fn va_list_module(named: Vec<BirScalar>, conv: ParamConvention) -> (BirModule, BirFunction) {
+    let m = empty_module()
+    m.refs = [tcallee(0xD102), tlayout(1)]
+    m.types = [BirTypeNode.Scalar { scalar: BirScalar.U32 }, BirTypeNode.Struct { def: 1 }]
+    m.structs = [BirStructDef { def: 1, fields: [BirField { name: n.clone(), ty: 0, private: true } for n in ["stack", "saved", "next"]], field_ranges: Vec.filled(3, Option<WrappingRange>.None), repr: BirRepr.VaList, linear: true }]
+    m.struct_order = [1]
+    let params: Vec<BirParam> = []
+    for s in named { m.types.push(BirTypeNode.Scalar { scalar: s }); params.push(BirParam { name: "a", slot: params.len().to_u32(), ty: (m.types.len() - 1).to_u32(), convention: ParamConvention.Read }) }
+    params.push(BirParam { name: "args", slot: params.len().to_u32(), ty: 1, convention: conv })
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params, return_type: 0, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: Option.Some("log_write"),
+    }
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    (m, f)
+}
+
+priv fn va_list_entry(named: Vec<BirScalar>, conv: ParamConvention, link: blood.CLink, target: LlvmTarget) -> (str, Emit) fails { BodyGap } {
+    let (m, f) = va_list_module(named, conv)
+    f.export_name = Option.Some(blood.c_link_spell("log_write", link))
+    let e = Emit { memo: emit_memo_for(m, target), md: module_metadata(false), traps: trap_table(), glue: [], flags: unit_flags(), bounds: BoundsPolicy.Checked }
+    let abi = for_function(m, mut e.memo.abi, f)
+    let ir = emit_export_wrapper_at(m, mut e, target, f, abi, "@body", "u", "log_write", StepCount.Off, [], RtMode.Library)?
+    (ir, e)
+}
+
+test "a va_list reaches an @export as gcc passes it, and a variadic one is made of the `...`" {
+    let dots = blood.CLink { variadic: true }
+    // By value: three registers, or the stack once fewer are left. Either way the body gets a copy.
+    let (regs, _) = va_list_entry([.U32], .Inout, blood.CLink {}, .XtensaEsp32)?
+    assert regs.contains("@log_write(i32 %p0, [3 x i32] %p1)") && regs.contains("store [3 x i32] %p1, ptr %pa1") && !regs.contains("va_start")
+    let (stacked, _) = va_list_entry([.U64, .U64], .Read, blood.CLink {}, .XtensaEsp32)?
+    assert stacked.contains("@log_write(i64 %p0, i64 %p1, i32 %unused2_0, i32 %unused2_1, ptr byval(")
+    // `...`: the list is started before the body runs and ended after it.
+    let (ir, e) = va_list_entry([.U32, .U64], .Inout, dots, .XtensaEsp32)?
+    assert ir.contains("@log_write(i32 %p0, i32 %unused1_0, i64 %p1, ...)")
+    let start = ir.find("call void @llvm.va_start.p0(ptr nonnull %pa2)") ?? 0
+    let body = ir.find("@body(") ?? 0
+    let end = ir.find("call void @llvm.va_end.p0(ptr nonnull %pa2)") ?? 0
+    assert 0 < start && start < body && body < end
+    let keys: Vec<str> = [row.key.clone() for row in e.traps.sites]
+    assert keys.contains("@llvm.va_start.p0") && keys.contains("@llvm.va_end.p0")
+    let (alone, _) = va_list_entry([], .Inout, dots, .XtensaEsp32)?
+    assert alone.contains("@log_write(...)")
+}
+
+test "every target but the ESP32 refuses a va_list, taken or passed" {
+    for target in [LlvmTarget.Aarch64MacOs, .Aarch64Linux, .X86_64Linux, .X86_64Windows, .Wasm32Unknown] {
+        for link in [blood.CLink {}, blood.CLink { variadic: true }] {
+            assert try { let _ = va_list_entry([.U32], .Inout, link, target)?; false } catch { BodyGap { reason } => reason.contains("std.ffi.VaList is built for esp32 only") }
+        }
+        let (m, _) = va_list_module([], .Read)
+        let memo = emit_memo_for(m, target)
+        for kind in [FfiKind.Plain, FfiKind.Indirect] {
+            let word = CParam.Int { scalar: BirScalar.U64 }
+            let sig = CSignature { symbol: "vprintf", kind, params: [word, CParam.StructVal { def: 1 }], ret: CRet.Int { scalar: BirScalar.I32 }, callbacks: [], errno: false, variadic_from: .None }
+            assert try { let _ = c_sig_abi(m, mut memo, target, sig)?; false } catch { BodyGap { reason } => reason.contains("std.ffi.VaList is built for esp32 only") }
+        }
+    }
+}

@@ -21,13 +21,25 @@ priv fn zero_sized_agg(l: TypeLayout) -> CAgg {
 /// before it, so only a whole signature ([[c_slots_abi]]) can say.
 pub fn c_aggregate(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32) -> CAgg fails { BodyGap } {
     check_c_def_target_int(m, t, def)?
+    if c_def_is_va_list(m, memo.abi, def) { check_va_list_target(t)? }
     c_aggregate_abi_with(m, mut memo, c_abi(t), def, AapcsHfa.Allow, aapcs_align_for(t))?
 }
 
 /// Parameter classification for `t` with explicit AAPCS64 HFA policy (used by ARM64 Windows variadic calls).
 pub fn c_aggregate_param(m: BirModule, mut memo: EmitMemo, t: LlvmTarget, def: u32, hfa: AapcsHfa) -> CAgg fails { BodyGap } {
     check_c_def_target_int(m, t, def)?
+    if c_def_is_va_list(m, memo.abi, def) { check_va_list_target(t)? }
     c_aggregate_abi_with(m, mut memo, c_abi(t), def, hfa, aapcs_align_for(t))?
+}
+
+priv fn c_def_is_va_list(m: BirModule, memo: AbiMemo, def: u32) -> bool {
+    memo_struct_row(memo, def) is .Some(at) && m.structs[at.to_u64()].repr is BirRepr.VaList
+}
+
+/// `std.ffi.VaList` is laid out and read as gcc's Xtensa `va_list`. Every other ABI has its own, and passes
+/// it its own way (a pointer to a caller's 24 or 32 bytes, or one bare pointer), so none may take this one.
+pub fn check_va_list_target(t: LlvmTarget) fails { BodyGap } {
+    if !target_is_esp_idf(t) { fail BodyGap { reason: "std.ffi.VaList is built for esp32 only: C's va_list has another layout on this target" } }
 }
 
 /// The one place a C record is classified for `abi`, whichever target asked. The memo must be laid

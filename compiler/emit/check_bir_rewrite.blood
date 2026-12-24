@@ -124,7 +124,7 @@ priv fn cbr_sroa_shape(m: compiler.BirModule, vm: blood.prove.VerifiedModule, ty
             let st = m.structs[si.to_u64()]
             if st.linear || st.interior_mut || st.align > CBR_MAX_SROA_ALIGN { return .None }
             match st.repr {
-                .Default | .Transparent => ()
+                .Default | .Transparent | .VaList => ()
                 .C { nopad } => if nopad { return .None }
                 .Union | .Tag | .TargetInt => return .None
             }

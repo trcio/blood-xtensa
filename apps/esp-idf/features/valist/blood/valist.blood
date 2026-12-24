@@ -1,0 +1,79 @@
+/// Functions C calls with `...` or hands a `va_list`, for the Unity cases in `main/test_valist.c`.
+/// `abi_calls.blood` compares single calls over random signatures; these are the uses IDF makes of them.
+namespace valist;
+
+extern service C {
+    fn vsnprintf(out: std.ffi.MutPtr<u8>, size: u32, format: std.ffi.CStr, args: std.ffi.VaList) -> i32 = "vsnprintf";
+    fn vsum(n: u32, args: std.ffi.VaList) -> u32 = "vl_c_vsum";
+}
+extern service Through { @indirect fn sum(f: u64, n: u32, args: std.ffi.VaList) -> u32; }
+
+/// `snprintf`: the list goes on to C whole.
+@export("vl_snprintf", variadic: true)
+pub fn snprintf(out: std.ffi.MutPtr<u8>, size: u32, format: std.ffi.CStr, mut args: std.ffi.VaList) -> i32 {
+    provide { C } { C.vsnprintf(out, size, format, args) }
+}
+
+/// One of each C type that `...` widens, and one that it doesn't, folded into a number.
+@export("vl_widened", variadic: true)
+pub fn widened(mut args: std.ffi.VaList) -> i64 {
+    provide { std.Unsafe } {
+        let flag = args.next_u32() != 0
+        let small = args.next_u32().to_i8()
+        let short = args.next_u32().to_i16()
+        let big = args.next_u32().to_u8()
+        let ratio = args.next_f64()
+        let long = args.next_u64().to_i64()
+        (if flag { 1i64 } else { 0 }) + small.to_i64() * 10 + short.to_i64() * 1000 + big.to_i64() + ratio.to_i64() + long
+    }
+}
+
+/// The sum of `n` words, read three ways from one list: by C called by name, by C through a pointer, and
+/// here. C reads copies, so all three start at the same argument. Answers 0 if they differ.
+@export("vl_vsum")
+pub fn vsum(f: u32, n: u32, mut args: std.ffi.VaList) -> u32 {
+    provide { std.Unsafe, C } {
+        let named = C.vsum(n, args)
+        let pointed = provide { Through } { Through.sum(f.to_u64(), n, args) }
+        let own: u32 = 0
+        for _ in 0..n { own += args.next_u32() }
+        if named == own && pointed == own { own } else { 0 }
+    }
+}
+
+/// `n` C strings joined. It allocates, so its C entry has the runtime's frame around the body.
+@export("vl_join", variadic: true)
+pub fn join(out: std.ffi.MutPtr<u8>, n: u32, mut args: std.ffi.VaList) -> u32 {
+    provide { std.Unsafe } {
+        let all: Vec<u8> = []
+        for _ in 0..n {
+            let text = args.next_ptr<u8>()
+            let i: u64 = 0
+            while text.read_at(i) != 0 { all.push(text.read_at(i)); i += 1 }
+        }
+        for i in 0..all.len() { out.write_at(i, all[i]) }
+        out.write_at(all.len(), 0)
+        all.len().to_u32()
+    }
+}
+
+/// Calls itself `depth` deep over one list, a frame of 400 bytes each time, then reads one word on the way
+/// back: the registers the list was saved from have been spilled to the stack and reloaded in between.
+@inline(never)
+priv fn nested(depth: u32, mut args: std.ffi.VaList) -> u32 needs { std.Unsafe } {
+    let frame: [u32; 100] = [depth; 100]
+    let rest = if depth == 0 { 0u32 } else { nested(depth - 1, mut args) }
+    let at = (args.next_u32() % 100).to_u64()
+    rest * 3 + frame[at] + at.to_u32()
+}
+@export("vl_nested", variadic: true)
+pub fn nested_entry(depth: u32, mut args: std.ffi.VaList) -> u32 { provide { std.Unsafe } { nested(depth, mut args) } }
+
+/// A `vprintf_like_t`, for `esp_log_set_vprintf`: keeps each line C logs in a buffer of C's.
+@export("vl_hook")
+pub fn hook(format: std.ffi.CStr, args: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, C, Lines } { C.vsnprintf(Lines.buffer(), 128, format, args) }
+}
+extern service Lines { fn buffer() -> std.ffi.MutPtr<u8> = "vl_c_buffer"; }
+
+pub fn root() {}

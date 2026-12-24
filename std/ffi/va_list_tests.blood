@@ -1,0 +1,29 @@
+/// Where `std.ffi.VaList` finds each argument, by gcc's rules for Xtensa. `apps/esp-idf/abi_calls.blood`
+/// holds the reads themselves to gcc's own calls, on the ESP32.
+namespace std.ffi;
+
+/// The addresses of arguments of these sizes, for a list whose registers were saved at 1000 and whose
+/// memory begins at 2000, after `named` bytes of named parameters.
+priv fn places(named: u32, sizes: [u32]) -> Vec<u64> {
+    let v = VaList { stack: 2000 - 32, saved: 1000, next: named }
+    let out: Vec<u64> = [va_list_step(mut v, n) for n in sizes]
+    let VaList { .. } = move v
+    out
+}
+
+test "a VaList reads the saved registers, then memory, with 8-byte arguments on even registers" {
+    assert places(4, [4, 4, 4, 4, 4, 4, 4]) == [1004, 1008, 1012, 1016, 1020, 2000, 2004]
+    assert places(4, [8, 4, 8, 4]) == [1008, 1016, 2000, 2008]
+    assert places(0, [4, 8, 8, 8, 4, 8]) == [1000, 1008, 1016, 2000, 2008, 2016]
+}
+
+test "a VaList leaves the last register unread when an 8-byte argument doesn't fit in it" {
+    assert places(20, [8, 4, 8]) == [2000, 2008, 2016]
+    assert places(20, [4, 8]) == [1020, 2000]
+}
+
+test "a VaList starts in memory when the named parameters fill the registers" {
+    // gcc's va_start skips the 8 bytes between the registers' index and memory's: six words named, then seven.
+    assert places(32, [4, 8]) == [2000, 2008]
+    assert places(36, [4, 8, 4]) == [2004, 2008, 2016]
+}

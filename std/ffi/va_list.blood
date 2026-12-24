@@ -1,0 +1,92 @@
+/// C's `va_list`: the arguments after a variadic function's named ones, read one after another.
+///
+/// An `@export` whose last parameter is a `VaList` takes C's `va_list` there. With `variadic: true` it is
+/// defined with `...` instead, and the list is made of what its caller passed after the named arguments:
+///
+/// ```blood
+/// @export("log_writev") pub fn log_writev(level: u32, format: CStr, args: VaList) { .. }
+/// @export("log_write", variadic: true) pub fn log_write(level: u32, format: CStr, mut args: VaList) {
+///     log_writev(level, format, args)
+/// }
+/// ```
+///
+/// C says nothing about which arguments a call passed, or how many. The caller and the callee agree on
+/// that by some other means, such as a format string. So each `next_*` needs `std.Unsafe`: asking for the
+/// wrong type reads another argument's bytes, a pointer made of them included, and asking for one more
+/// than there are reads the caller's stack. Taking a list and passing it on read nothing, and need only
+/// what any `@export` or `extern service` does.
+///
+/// C widens what it passes through `...`, so some types arrive as another:
+///
+/// | C type | read as |
+/// |---|---|
+/// | `bool`, `char`, `short`, enums, and their `signed` and `unsigned` kinds (passed as `int`) | `next_u32()`, then `.to_u8()`, `.to_i16()`, `!= 0`, .. |
+/// | `int`, `long`, `size_t`, `int32_t` and their unsigned kinds | `next_u32()`, then `.to_i32()` for a signed one |
+/// | `long long`, `int64_t` and their unsigned kinds | `next_u64()`, then `.to_i64()` for a signed one |
+/// | `float` (passed as `double`), `double`, `long double` (which is `double` here) | `next_f64()` |
+/// | `T *` | `next_ptr<T>()` |
+///
+/// A struct passed through `...` has no reader.
+///
+/// **A list never outlives its call.** It points into the caller's stack and the callee's, so C forbids
+/// using one afterwards. `VaList` is `linear` and Blood code can't make one: an `@export` is only lent
+/// it, and a borrowed linear value can't be copied, stored, returned or moved out.
+///
+/// **Passing it on** to an `extern service` op or a `CFn<F>` gives C a copy, as C's own ABI does here, so
+/// what C reads doesn't move this list on. That is also why there is no `va_copy`: to read the same
+/// arguments twice, pass the list on twice. In Blood, `args: VaList` lends a list to be passed on, and
+/// `mut args: VaList` one to be read from.
+///
+/// ESP32 only: this is gcc's `va_list` for Xtensa, and every other target has its own. A build for another
+/// refuses a function or a call that takes one.
+namespace std.ffi;
+
+/// gcc's `__builtin_va_list` for Xtensa, field for field.
+@repr(C)
+pub linear struct VaList {
+    /// `__va_stk`: where the arguments passed in memory begin, less the 32 bytes `next` starts them at.
+    priv stack: u32
+    /// `__va_reg`: the six argument registers, saved in order.
+    priv saved: u32
+    /// `__va_ndx`: how many bytes in the next argument is, counted from the first register. Memory
+    /// follows at 32, not at 24, so that both parts keep an 8-byte argument on a multiple of 8.
+    priv next: u32
+}
+
+/// Bytes of argument registers.
+priv const VA_SAVED_BYTES: u32 = 24
+
+/// The address of the next argument, of `bytes` 4 or 8, and moves past it. An 8-byte argument starts on a
+/// multiple of 8, and one that doesn't fit in the registers left is wholly in memory, as is all after it.
+@inline
+@overflow(wrap)
+priv fn va_list_step(mut v: VaList, bytes: u32) -> u64 {
+    let at = (v.next + bytes - 1) & ~(bytes - 1)
+    if at + bytes <= VA_SAVED_BYTES {
+        v.next = at + bytes
+        return (v.saved + at).to_u64()
+    }
+    let from = if at <= VA_SAVED_BYTES { 32 } else { at }
+    v.next = from + bytes
+    (v.stack + from).to_u64()
+}
+
+/// The next argument, one C passes as a 32-bit integer.
+@inline
+pub fn VaList.next_u32(mut v: VaList) -> u32 needs { std.Unsafe } { std.rt.cell_load_at<u32>(va_list_step(mut v, 4)) }
+
+/// The next argument, one C passes as a 64-bit integer.
+@inline
+pub fn VaList.next_u64(mut v: VaList) -> u64 needs { std.Unsafe } {
+    let at = va_list_step(mut v, 8)
+    // Two words, because nothing keeps the saved registers on a multiple of 8.
+    std.rt.cell_load_at<u32>(at).to_u64() | std.rt.cell_load_at<u32>(at + 4).to_u64() << 32
+}
+
+/// The next argument, a `double`, or a `float` C passed as one.
+@inline
+pub fn VaList.next_f64(mut v: VaList) -> f64 needs { std.Unsafe } { std.f64.from_bits(v.next_u64()) }
+
+/// The next argument, a `T *`.
+@inline
+pub fn VaList.next_ptr<T>(mut v: VaList) -> Ptr<T> needs { std.Unsafe } { Ptr<T>.from_raw(v.next_u32().to_u64()) }

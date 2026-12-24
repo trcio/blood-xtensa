@@ -99,6 +99,7 @@ priv fn repr_has_layout_check(repr: BirRepr) -> bool {
         BirRepr.C { nopad } => nopad
         BirRepr.Default => false
         BirRepr.Tag { .. } => false
+        BirRepr.VaList => false
     }
 }
 

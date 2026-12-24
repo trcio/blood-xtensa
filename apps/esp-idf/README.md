@@ -39,6 +39,7 @@ What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - `@c_static(.., const: true)`: the same, read-only, and it answers a `Ptr`. It stays in flash as C's `const` does, in `.rodata.<name>`, so ldgen places it like C's. A write faults. C's own definition replaces it, and Blood reads C's words then. ELF and Apple targets have it, 64-bit ones without addresses in `init`. Windows and WebAssembly refuse it.
 - `@asm("rsr.prid %0") fn prid() -> u32;` on an extern op: C's `asm volatile` with a `memory` clobber. Operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
 - `@export("name", weak: true)`: a function C may define again, as `__attribute__((weak))` is. ESP32 only; see below.
+- `std.ffi.VaList` as the last parameter of an `@export`: C's `va_list`, or with `@export("name", variadic: true)` the arguments C passes through `...`. `next_u32`, `next_u64`, `next_f64` and `next_ptr` read them and need `std.Unsafe`, because C has no way to say what was passed; `std/ffi/va_list.blood` says how each C type is read. A list can go on to a C function or an `@indirect` call, which gets a copy, so no `va_copy` is needed. It can't be stored or returned. ESP32 only.
 
 ## Weak exports
 

@@ -276,7 +276,8 @@ priv fn hdr_collect_exports(
         let (f, local_types) = emit_decode_unit_body_only(cu.unit)?
         // A `signal_safe` callback is a `hidden` symbol for C in the same image, never a prototype.
         if f.signal_safe { continue }
-        let .Some(c_name) = f.export_name else { continue }
+        let .Some(spelled) = f.export_name else { continue }
+        let c_name = blood.c_link_name(spelled)
         if blood.internal_runtime_symbol(c_name) { continue }
         if hdr_is_c_keyword(c_name) {
             fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` is a C/C++ keyword; a header cannot declare it" }
@@ -321,7 +322,7 @@ priv fn hdr_collect_exports(
             counted: Option.None, def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
             params: params.clone(), return_type: ret_ty, slots: [], reg_types: [], blocks: [],
             uses_arena: false, fails: f.fails, wired: [], needs: [], call_caps: [],
-            export_name: Option.Some(c_name.clone()),
+            export_name: Option.Some(spelled),
         }
         let plan = try { compiler.classify_export_signature(st.module, stub, c_name)? } catch {
             compiler.ExportFault { reason } => fail EmitFault.BodyGap { item: c_name.clone(), reason }
@@ -458,6 +459,7 @@ priv fn hdr_render_consts(consts: Vec<HeaderConst>, mut seen_names: Set<str>, de
 /// Assemble standard includes, const `#define`s, declarations, aliasing notice, and include guard.
 priv fn hdr_wrap_guarded(header_path: str, defines: Vec<str>, decls: str, needs_arm_neon: bool, rt_prefix: str) -> str {
     let body = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    if hdr_scan_has_ident(decls, "va_list", true) { body.push("#include <stdarg.h>\n") }
     if needs_arm_neon {
         body.push("#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)\n#include <arm_neon.h>\n#endif\n")
     }

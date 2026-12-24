@@ -126,6 +126,7 @@ test "own types: STD_OS_BORROWED_FD_ORIGIN matches blood.origin.v1 derivation, h
     assert tt_derived_origin("std.ffi", "CSsize") == blood.STD_FFI_CSSIZE_ORIGIN && blood.is_foreign_target_int_origin(blood.STD_FFI_CSSIZE_ORIGIN)
     assert tt_derived_origin("std.ffi", "CNfds") == blood.STD_FFI_CNFDS_ORIGIN && blood.is_foreign_target_int_origin(blood.STD_FFI_CNFDS_ORIGIN)
     assert tt_derived_origin("std.ffi", "COff") == blood.STD_FFI_COFF_ORIGIN && blood.is_foreign_target_int_origin(blood.STD_FFI_COFF_ORIGIN)
+    assert tt_derived_origin("std.ffi", "VaList") == blood.STD_FFI_VA_LIST_ORIGIN && !blood.is_foreign_target_int_origin(blood.STD_FFI_VA_LIST_ORIGIN)
     assert !blood.is_foreign_target_int_origin(STD_OS_BORROWED_FD_ORIGIN)
     assert is_scope_ref_origin(STD_OS_BORROWED_FD_ORIGIN)
     assert nominal_crossing(STD_OS_BORROWED_FD_ORIGIN) is NominalCrossing.ScopeBound

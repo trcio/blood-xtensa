@@ -255,6 +255,7 @@ priv fn hdr_cfn_slot(mut hs: HdrEmitState, row: u32, types: blood.Types, ty: blo
             if blood.check.foreign_target_int(hs.sigs, target) is .Some((kind, signed)) {
                 return .Some(hdr_target_int_c(hs.target, kind, signed))
             }
+            if blood.check.foreign_va_list(hs.sigs, target) { return .Some("va_list") }
         }
     }
     if hdr_sig_pointer_type(mut hs, row, types, ty, depth)? is .Some((base, dims)) {

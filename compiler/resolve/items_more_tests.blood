@@ -1559,3 +1559,8 @@ test "items more @export refuses unknown, malformed and repeated link options" {
         assert try { let _ = spec_resolve(bad, spec_names([]))?; false } catch { _ => true }
     }
 }
+
+test "items more @export reads `variadic: true` into its link options" {
+    let built = spec_resolve("namespace app; @export(\"f\", variadic: true) pub fn f() {}", spec_names([]))?
+    assert built.def.kind is blood.DefKind.Fn { func } && func.link == blood.CLink { variadic: true } && func.export_name == Option.Some("f")
+}
