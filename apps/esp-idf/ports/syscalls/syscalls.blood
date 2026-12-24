@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/newlib/syscalls.c.
+
+/// The system calls newlib makes: every function `components/newlib/syscalls.c` exports.
+///
+/// Reading and writing go to the console through ROM, and the rest refuse with `ENOSYS`. Most are weak:
+/// the VFS component, lwIP or an app defines the real ones, and these are what is left without them.
+///
+/// Nothing here may print or trap through Blood's runtime, whose output comes back through `_write_r`. Its
+/// compiler keeps the names `raise` and `_exit` for itself, so `port.cmake` has objcopy give them.
+namespace syscalls;
+
+priv const STDIN: i32 = 0
+priv const STDOUT: i32 = 1
+priv const STDERR: i32 = 2
+/// `EWOULDBLOCK`.
+priv const WOULD_BLOCK: i32 = idf.EAGAIN
+
+/// `struct stat`: its size, its mode's offset, and the mode of a character device.
+priv const STAT_BYTES: u32 = 88
+priv const STAT_MODE: u32 = 4
+priv const CHARACTER_DEVICE: u32 = 0x2000
+
+priv const CONSOLE: bool = sdkconfig.ESP_CONSOLE_NONE == 0
+
+priv extern service Rom {
+    fn put(byte: u8) -> i32 = "esp_rom_output_tx_one_char";
+    fn get(byte: u32) -> i32 = "esp_rom_output_rx_one_char";
+    fn flush(port: u8) = "esp_rom_output_flush_tx";
+    /// `CONFIG_ESP_CONSOLE_ROM_SERIAL_PORT_NUM`, from `layout.c`: it is -1 without a console.
+    @c_symbol("blood_console_port") fn port() -> std.ffi.Ptr<u32>;
+    fn set(at: u32, value: i32, bytes: u32) -> u32 = "memset";
+    fn abort() = "abort";
+    fn own_reent() -> u32 = "__getreent";
+}
+
+/// `__errno_r(reent) = code; return -1;`. `_errno` is the first word of `struct _reent`.
+@inline
+priv fn refuse(reent: u32, code: i32) -> i32 needs { std.Unsafe } {
+    idf.store_i32(reent, code)
+    -1
+}
+
+@inline
+priv fn is_output(fd: i32) -> bool { fd == STDOUT || fd == STDERR }
+
+@inline(never) @overflow(wrap)
+priv fn write_console(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 needs { std.Unsafe, Rom } {
+    if !CONSOLE || !is_output(fd) { return refuse(reent, idf.EBADF) }
+    let i: u32 = 0
+    while i < bytes {
+        let _ = Rom.put(idf.load_u8(data + i).to_u8())
+        i += 1
+    }
+    bytes.to_i32()
+}
+
+/// Whatever has arrived, up to `bytes`. Nothing yet is `EWOULDBLOCK`, in the calling task's own `errno`.
+@inline(never) @overflow(wrap)
+priv fn read_console(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 needs { std.Unsafe, Rom, idf.Errno } {
+    if !CONSOLE || fd != STDIN { return refuse(reent, idf.EBADF) }
+    let got: u32 = 0
+    while got < bytes && Rom.get(data + got) == 0 { got += 1 }
+    if got == 0 { return idf.fails(WOULD_BLOCK) }
+    got.to_i32()
+}
+
+@export("_write_r_console")
+pub fn write_r_console(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, Rom } { write_console(reent, fd, data, bytes) } }
+@export("_read_r_console")
+pub fn read_r_console(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, Rom, idf.Errno } { read_console(reent, fd, data, bytes) } }
+
+// Weak, all of these: C makes each an alias of one function, and here each is a small function.
+
+@export("_write_r", weak: true)
+pub fn write_r(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, Rom } { write_console(reent, fd, data, bytes) } }
+@export("_read_r", weak: true)
+pub fn read_r(reent: u32, fd: i32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, Rom, idf.Errno } { read_console(reent, fd, data, bytes) } }
+
+/// A character device, which is what makes newlib buffer standard output by the line.
+@export("_fstat_r", weak: true)
+@overflow(wrap)
+pub fn fstat_r(reent: u32, fd: i32, stat: u32) -> i32 {
+    provide { std.Unsafe, Rom } {
+        if !is_output(fd) { return refuse(reent, idf.EBADF) }
+        let _ = Rom.set(stat, 0, STAT_BYTES)
+        idf.store(stat + STAT_MODE, CHARACTER_DEVICE)
+        0
+    }
+}
+
+@export("fsync", weak: true)
+@overflow(wrap)
+pub fn fsync(fd: i32) -> i32 {
+    provide { std.Unsafe, Rom, idf.Errno } {
+        if !is_output(fd) { return idf.fails(idf.EBADF) }
+        Rom.flush(idf.load(Rom.port().raw().to_u32()).to_u8())
+        0
+    }
+}
+
+@export("_open_r", weak: true)
+pub fn open_r(reent: u32, _path: u32, _flags: i32, _mode: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_close_r", weak: true)
+pub fn close_r(reent: u32, _fd: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_lseek_r", weak: true)
+pub fn lseek_r(reent: u32, _fd: i32, _to: i32, _mode: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_fcntl_r", weak: true)
+pub fn fcntl_r(reent: u32, _fd: i32, _command: i32, _arg: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_stat_r", weak: true)
+pub fn stat_r(reent: u32, _path: u32, _stat: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_link_r", weak: true)
+pub fn link_r(reent: u32, _from: u32, _to: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_unlink_r", weak: true)
+pub fn unlink_r(reent: u32, _path: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_rename_r", weak: true)
+pub fn rename_r(reent: u32, _from: u32, _to: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_isatty_r", weak: true)
+pub fn isatty_r(reent: u32, _fd: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+
+// Nothing is expected to replace the rest.
+
+@export("_system_r")
+pub fn system_r(reent: u32, _command: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_getpid_r")
+pub fn getpid_r(reent: u32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("_kill_r")
+pub fn kill_r(reent: u32, _process: i32, _signal: i32) -> i32 { provide { std.Unsafe } { refuse(reent, idf.ENOSYS) } }
+@export("system")
+pub fn system(_command: u32) -> i32 { provide { std.Unsafe, idf.Errno } { idf.fails(idf.ENOSYS) } }
+
+/// This and the next three end the program: a signal, more memory for a heap that isn't used, or an exit from nowhere.
+@export("blood_raise")
+pub fn raise(_signal: i32) -> i32 {
+    provide { Rom } {
+        Rom.abort()
+        0
+    }
+}
+@export("_raise_r")
+pub fn raise_r(_reent: u32, _signal: i32) -> i32 {
+    provide { Rom } {
+        Rom.abort()
+        0
+    }
+}
+@export("_sbrk_r")
+pub fn sbrk_r(_reent: u32, _bytes: i32) -> u32 {
+    provide { Rom } {
+        Rom.abort()
+        0
+    }
+}
+@export("blood_exit")
+pub fn exit_now(_status: i32) { provide { Rom } { Rom.abort() } }
+
+/// newlib's own is built without this. The command's argument is read whether or not there was one, as in
+/// C. The call gets the VFS component's `_fcntl_r` where there is one, as [[fcntl_r]] is weak.
+@export("fcntl", variadic: true)
+@overflow(wrap)
+pub fn fcntl(fd: i32, command: i32, mut args: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, Rom } {
+        let arg = args.next_u32().to_i32()
+        fcntl_r(Rom.own_reent(), fd, command, arg)
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object and not libgloss's.
+@export("newlib_include_syscalls_impl")
+pub fn include() {}
+
+pub fn root() {}

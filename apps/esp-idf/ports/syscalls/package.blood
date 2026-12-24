@@ -1,0 +1,2 @@
+/// `components/newlib/syscalls.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "syscalls", entry: "syscalls.root", ffi: Ffi { symbols: ["*", "@asm"] } }
