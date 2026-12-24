@@ -1,0 +1,2 @@
+/// `components/esp_timer/src/esp_timer_impl_lac.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_timer_impl_lac", entry: "esp_timer_impl_lac.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

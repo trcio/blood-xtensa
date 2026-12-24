@@ -1,0 +1,13 @@
+# The functions esp_timer_impl_lac.c marks IRAM_ATTR. esp_timer_get_time and the esp_timer_private_* names are
+# aliases in C, placed with what they name; esp_pm's linker.lf puts that in IRAM for sleep.
+[mapping:blood_esp_timer_impl_lac]
+archive: libesp_timer.a
+entries:
+    esp_timer_impl_lac: esp_timer_impl_get_counter_reg (noflash)
+    esp_timer_impl_lac: esp_timer_impl_get_time (noflash)
+    esp_timer_impl_lac: esp_timer_get_time (noflash)
+    esp_timer_impl_lac: esp_timer_impl_set_alarm_id (noflash)
+    esp_timer_impl_lac: timer_alarm_isr (noflash)
+    if PM_SLP_IRAM_OPT = y:
+        esp_timer_impl_lac: esp_timer_private_set (noflash)
+        esp_timer_impl_lac: esp_timer_private_advance (noflash)

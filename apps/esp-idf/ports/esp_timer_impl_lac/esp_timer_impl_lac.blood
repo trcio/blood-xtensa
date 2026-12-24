@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2017-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/esp_timer_impl_lac.c, with parts of
+// components/hal/esp32/include/hal/timer_ll.h.
+
+/// esp_timer's hardware layer on the ESP32: every function `components/esp_timer/src/esp_timer_impl_lac.c`
+/// exports, and its interrupt handler. The timer is group 0's LACT, a 64-bit counter running at 2 MHz with
+/// one alarm. `layout.c` holds gcc to the registers and constants below.
+///
+/// The interrupt, reading the time and setting an alarm all run with the flash cache off: `linker.lf` puts
+/// them in IRAM, and they call nothing outside it.
+namespace esp_timer_impl_lac;
+
+priv const GROUP: u32 = 0x3FF5_F000
+priv const CONFIG: u32 = GROUP + 0x70
+priv const RTC_STEP: u32 = GROUP + 0x74
+priv const COUNT_LOW: u32 = GROUP + 0x78
+priv const COUNT_HIGH: u32 = GROUP + 0x7C
+priv const UPDATE: u32 = GROUP + 0x80
+priv const ALARM_LOW: u32 = GROUP + 0x84
+priv const ALARM_HIGH: u32 = GROUP + 0x88
+priv const LOAD_LOW: u32 = GROUP + 0x8C
+priv const LOAD_HIGH: u32 = GROUP + 0x90
+priv const LOAD: u32 = GROUP + 0x94
+priv const INTR_ENABLE: u32 = GROUP + 0x98
+priv const INTR_STATUS: u32 = GROUP + 0xA0
+priv const INTR_CLEAR: u32 = GROUP + 0xA4
+priv const WATCHDOG: u32 = GROUP + 0x48
+priv const WATCHDOG_FLASH_BOOT: u32 = 1 << 14
+
+/// Fields of the config register, and the timer's bit in the interrupt ones.
+priv const RUN: u32 = 1 << 31
+priv const UP: u32 = 1 << 30
+priv const DIVIDER_SHIFT: u32 = 13
+priv const DIVIDER: u32 = 0xFFFF << 13
+priv const LEVEL_INTR: u32 = 1 << 11
+priv const ALARM_ON: u32 = 1 << 10
+priv const STEP_SHIFT: u32 = 6
+priv const STEP: u32 = 0x3FF_FFFF << 6
+priv const RANG: u32 = 1 << 3
+
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const RESET: u32 = 0x3FF0_00C4
+priv const TIMER_GROUP: u32 = 1 << 13
+priv const MODULE: u32 = 8
+
+priv const TICKS_PER_US: u32 = 2
+/// The APB clock's `APB_CLK_FREQ / 1000000`.
+priv const APB_MHZ: u32 = 80
+
+priv const INTR_SOURCE: i32 = 17
+priv const INTR_FLAGS: u32 = 1 << 11 | 1 << 10 | (1 << sdkconfig.ESP_TIMER_INTERRUPT_LEVEL) & 0xFE
+
+/// `UINT64_MAX`: an alarm that is not set.
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// With `CONFIG_ESP_TIMER_ISR_AFFINITY_NO_AFFINITY` each core has the interrupt, and either may take it.
+priv const HANDLERS: u32 = if sdkconfig.ESP_TIMER_ISR_AFFINITY_NO_AFFINITY != 0 { sdkconfig.FREERTOS_NUMBER_OF_CORES } else { 1 }
+/// `NOT_USED`: no core is running the handler.
+priv const NOBODY: u32 = 0xBAD0_0FAD
+
+priv extern service Data {
+    /// `esp_timer_impl_common.c`'s lock and its two alarms.
+    @c_symbol("s_time_update_lock") fn lock() -> std.ffi.MutPtr<u32>;
+    @c_symbol("timestamp_id") fn alarms() -> std.ffi.MutPtr<u32>;
+    /// `intr_handle_t` of each core, one word for each the chip has; `CONFIG_FREERTOS_UNICORE` leaves the second unused.
+    @c_static("blood_lac_interrupts", init: [0; 2]) fn interrupts() -> std.ffi.MutPtr<u32>;
+    /// esp_timer.c's handler.
+    @c_static("blood_lac_handler", init: [0]) fn handler() -> std.ffi.MutPtr<u32>;
+    /// The core running the handler, or [[NOBODY]], and whether an alarm rang on the other one meanwhile.
+    @c_static("blood_lac_processed_by", init: [0xBAD00FAD]) fn processed_by() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_lac_pending", init: [0]) fn pending() -> std.ffi.MutPtr<u32>;
+    @c_symbol("timer_alarm_isr") fn isr() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Driver {
+    fn now_ticks() -> u64 = "esp_timer_impl_get_counter_reg";
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn acquire(module: u32) -> u8 = "periph_rcc_acquire_enter";
+    fn acquired(module: u32, users: u8) = "periph_rcc_acquire_exit";
+    fn release(module: u32) -> u8 = "periph_rcc_release_enter";
+    fn released(module: u32, users: u8) = "periph_rcc_release_exit";
+    fn intr_alloc(source: i32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn apb_hz() -> i32 = "esp_clk_apb_freq";
+    fn slow_clock_period() -> u32 = "esp_clk_slowclk_cal_get";
+}
+
+priv extern service Callback { @indirect fn on_alarm(callback: u64, arg: u32); }
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.lock().raw().to_u32() }
+/// This core's interrupt handle.
+@inline @overflow(wrap)
+priv fn interrupt() -> u32 needs { Data, idf.Cpu } { Data.interrupts().raw().to_u32() + (if HANDLERS == 1 { 0 } else { 4 * idf.core_id() }) }
+
+/// Asks the hardware for the count. It gives no sign of having answered, so this waits for the low half
+/// to change, or for as many reads as the divider, longer than one tick. An interrupt between the reads
+/// of the two halves may have asked for a newer count: then the low half differs, and both are read again.
+@export("esp_timer_impl_get_counter_reg")
+@overflow(wrap)
+pub fn get_counter_reg() -> u64 {
+    provide { std.Unsafe } {
+        let before = idf.reg_read(COUNT_LOW)
+        let tries = (idf.reg_read(CONFIG) & DIVIDER) >> DIVIDER_SHIFT
+        idf.reg_write(UPDATE, 1)
+        let low = idf.reg_read(COUNT_LOW)
+        while low == before && tries > 0 {
+            tries -= 1
+            low = idf.reg_read(COUNT_LOW)
+        }
+        while true {
+            let high = idf.reg_read(COUNT_HIGH)
+            let again = idf.reg_read(COUNT_LOW)
+            if again == low { return high.to_u64() << 32 | low.to_u64() }
+            low = again
+        }
+        0
+    }
+}
+
+@export("esp_timer_impl_get_time")
+pub fn get_time() -> i64 { provide { Driver } { (Driver.now_ticks() >> 1).to_i64() } }
+@export("esp_timer_get_time")
+pub fn public_get_time() -> i64 { provide { Driver } { (Driver.now_ticks() >> 1).to_i64() } }
+
+/// Sets one of the two alarms, and the hardware's to the earlier of them. An alarm in the past would never
+/// ring, so it is moved to just after now, and further each time the count has already passed it.
+@export("esp_timer_impl_set_alarm_id")
+@overflow(wrap)
+pub fn set_alarm_id(timestamp: u64, alarm: u32) {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc } {
+        idf.check(alarm < 2, c"esp_timer_impl_lac.c", 135, c"esp_timer_impl_set_alarm_id", c"alarm_id < sizeof(timestamp_id) / sizeof(timestamp_id[0])")
+        idf.enter(mux())
+        let alarms = Data.alarms().raw().to_u32()
+        idf.store_wide(alarms + 8 * alarm, timestamp)
+        let (task, isr) = (idf.load_wide(alarms), idf.load_wide(alarms + 8))
+        let next = if task < isr { task } else { isr }
+        if next != NEVER {
+            let offset: u64 = 2 * TICKS_PER_US.to_u64()
+            let now = Driver.now_ticks()
+            let (wanted, soonest) = (next * TICKS_PER_US.to_u64(), now + offset)
+            let ticks = if wanted > soonest { wanted } else { soonest }
+            let late = true
+            while late {
+                idf.reg_clear(CONFIG, ALARM_ON)
+                idf.reg_write(ALARM_LOW, ticks.to_u32())
+                idf.reg_write(ALARM_HIGH, (ticks >> 32).to_u32())
+                idf.reg_set(CONFIG, ALARM_ON)
+                now = Driver.now_ticks()
+                late = (ticks - now).to_i64() <= 0 && idf.reg_read(INTR_STATUS) & RANG == 0
+                if late {
+                    offset += now - ticks + 2 * TICKS_PER_US.to_u64()
+                    ticks = now + offset
+                }
+            }
+        }
+        idf.exit(mux())
+    }
+}
+
+/// Calls the handler. C calls it unchecked. Blood checks a pointer it calls, and its panic is in flash,
+/// where this must not go; [[deinit]] empties the word only after it has turned the interrupt off.
+@inline
+priv fn ring(handler: u32, arg: u32) needs { std.Unsafe, Callback } {
+    let f = idf.load(handler)
+    if f != 0 { Callback.on_alarm(f.to_u64(), arg) }
+}
+
+/// The interrupt handler. When both cores have it, the one that finds another alarm being handled clears
+/// the interrupt and leaves the alarm to the core already at work, which looks before it returns.
+@export("timer_alarm_isr")
+pub fn alarm_isr(arg: u32) {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Cpu } { provide { Callback } {
+        let handler = Data.handler().raw().to_u32()
+        if HANDLERS == 1 {
+            idf.reg_write(INTR_CLEAR, RANG)
+            ring(handler, arg)
+            return
+        }
+        let (processed_by, pending) = (Data.processed_by().raw().to_u32(), Data.pending().raw().to_u32())
+        idf.enter(mux())
+        if idf.reg_read(INTR_STATUS) & RANG != 0 {
+            idf.reg_write(INTR_CLEAR, RANG)
+            if idf.reg_read(processed_by) == NOBODY {
+                idf.reg_write(processed_by, idf.core_id())
+                while true {
+                    idf.reg_write(pending, 0)
+                    idf.reg_write(INTR_CLEAR, RANG)
+                    idf.exit(mux())
+                    ring(handler, arg)
+                    idf.enter(mux())
+                    if idf.reg_read(INTR_STATUS) & RANG == 0 && idf.reg_read(pending) == 0 { break }
+                }
+                idf.reg_write(processed_by, NOBODY)
+            } else {
+                idf.reg_write(pending, 1)
+            }
+        }
+        idf.exit(mux())
+    } }
+}
+
+/// Sets the time, in microseconds.
+@inline @overflow(wrap)
+priv fn set_time(us: u64) needs { std.Unsafe, Data, idf.Rtos } {
+    let ticks = us * TICKS_PER_US.to_u64()
+    idf.enter_from_task(mux())
+    idf.reg_write(LOAD_LOW, ticks.to_u32())
+    idf.reg_write(LOAD_HIGH, (ticks >> 32).to_u32())
+    idf.reg_write(LOAD, 1)
+    idf.exit_from_task(mux())
+}
+@inline @overflow(wrap)
+priv fn move_time(by_us: i64) needs { std.Unsafe, Data, Driver, idf.Rtos } { set_time((Driver.now_ticks() >> 1) + by_us.to_u64()) }
+
+@export("esp_timer_impl_set")
+pub fn set(us: u64) { provide { std.Unsafe, Data, idf.Rtos } { set_time(us) } }
+@export("esp_timer_private_set")
+pub fn private_set(us: u64) { provide { std.Unsafe, Data, idf.Rtos } { set_time(us) } }
+@export("esp_timer_impl_advance")
+pub fn advance(by_us: i64) { provide { std.Unsafe, Data, Driver, idf.Rtos } { move_time(by_us) } }
+@export("esp_timer_private_advance")
+pub fn private_advance(by_us: i64) { provide { std.Unsafe, Data, Driver, idf.Rtos } { move_time(by_us) } }
+
+/// `timer_ll_enable_bus_clock`. The ESP32 can corrupt a DPORT read while the other core uses the bus, so
+/// with two cores running IDF's own function reads it.
+@inline
+priv fn clock(on: bool) needs { std.Unsafe, Driver } {
+    let now = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(CLOCK_ENABLE) } else { Driver.dport_read(CLOCK_ENABLE) }
+    idf.reg_write(CLOCK_ENABLE, now & ~TIMER_GROUP | (if on { TIMER_GROUP } else { 0 }))
+}
+
+@export("esp_timer_impl_early_init")
+@overflow(wrap)
+pub fn early_init() -> i32 {
+    provide { std.Unsafe, Driver } {
+        let users = Driver.acquire(MODULE)
+        if users == 0 {
+            clock(true)
+            idf.reg_write(RESET, TIMER_GROUP)
+            idf.reg_write(RESET, 0)
+            idf.reg_clear(WATCHDOG, WATCHDOG_FLASH_BOOT)
+        }
+        Driver.acquired(MODULE, users)
+        idf.reg_write(CONFIG, 0)
+        idf.reg_write(LOAD_LOW, 0)
+        idf.reg_write(LOAD_HIGH, 0)
+        idf.reg_write(ALARM_LOW, 0xFFFF_FFFF)
+        idf.reg_write(ALARM_HIGH, 0xFFFF_FFFF)
+        idf.reg_write(LOAD, 1)
+        idf.reg_set(INTR_CLEAR, RANG)
+        idf.reg_field(CONFIG, DIVIDER, APB_MHZ / TICKS_PER_US << DIVIDER_SHIFT)
+        idf.reg_set(CONFIG, UP | LEVEL_INTR | RUN)
+        idf.OK
+    }
+}
+
+/// The first call's work: the handler, the interrupt's switch in the timer group, and the clocks' rates.
+@overflow(wrap)
+priv fn start(handler: u32) needs { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc } {
+    idf.store(Data.handler().raw().to_u32(), handler)
+    idf.reg_set(INTR_ENABLE, RANG)
+    idf.enter(mux())
+    let divider = (Driver.apb_hz() / 1_000_000 / TICKS_PER_US.to_i32()).to_u32()
+    // `HAL_ASSERT`, which has a level of its own.
+    if divider < 2 {
+        if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL == 1 { idf.Libc.abort() }
+        if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL == 2 { idf.Libc.assert_failed(c"/IDF/components/hal/esp32/include/hal/timer_ll.h", 342, c"timer_ll_set_lact_clock_prescale", c"divider>=2") }
+    }
+    idf.reg_field(CONFIG, DIVIDER, divider << DIVIDER_SHIFT)
+    idf.exit(mux())
+    // The timer counts by this step in light sleep, when the slow clock drives it.
+    idf.reg_field(RTC_STEP, STEP, Driver.slow_clock_period() * TICKS_PER_US << STEP_SHIFT)
+}
+
+@export("esp_timer_impl_init")
+pub fn init(handler: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Cpu, idf.Libc, idf.Log, idf.Early } {
+        if idf.load(interrupt()) != 0 {
+            idf.early_error(c"esp_timer_impl", c"timer ISR is already initialized")
+            return idf.INVALID_STATE
+        }
+        let e = Driver.intr_alloc(INTR_SOURCE, INTR_FLAGS, std.ffi.CFn.raw(Data.isr()).to_u32(), 0, interrupt())
+        if e != idf.OK {
+            idf.early_error_number(c"esp_timer_impl", c"E (%lu) %s: Can not allocate ISR handler (0x%0x)\n", c"\u{1b}[0;31mE (%lu) %s: Can not allocate ISR handler (0x%0x)\u{1b}[0m\n", e.to_u32())
+            return e
+        }
+        if idf.load(Data.handler().raw().to_u32()) == 0 { start(handler) }
+        let e = Driver.intr_enable(idf.load(interrupt()))
+        if e != idf.OK { idf.early_error_number(c"esp_timer_impl", c"E (%lu) %s: Can not enable ISR (0x%0x)\n", c"\u{1b}[0;31mE (%lu) %s: Can not enable ISR (0x%0x)\u{1b}[0m\n", e.to_u32()) }
+        e
+    }
+}
+
+@export("esp_timer_impl_deinit")
+@overflow(wrap)
+pub fn deinit() {
+    provide { std.Unsafe, Data, Driver } {
+        idf.reg_write(CONFIG, 0)
+        idf.reg_set(INTR_CLEAR, RANG)
+        for i in 0..HANDLERS {
+            let at = Data.interrupts().raw().to_u32() + 4 * i
+            if idf.load(at) != 0 {
+                let _ = Driver.intr_disable(idf.load(at))
+                let _ = Driver.intr_free(idf.load(at))
+                idf.store(at, 0)
+            }
+        }
+        idf.store(Data.handler().raw().to_u32(), 0)
+        let users = Driver.release(MODULE)
+        if users == 0 { clock(false) }
+        Driver.released(MODULE, users)
+    }
+}
+
+@export("esp_timer_impl_get_alarm_reg")
+pub fn get_alarm_reg() -> u64 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        let low = idf.reg_read(ALARM_LOW)
+        let high = idf.reg_read(ALARM_HIGH)
+        idf.exit(mux())
+        high.to_u64() << 32 | low.to_u64()
+    }
+}
+
+pub fn root() {}
