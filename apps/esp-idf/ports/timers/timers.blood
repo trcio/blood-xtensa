@@ -1,0 +1,477 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/timers.c.
+
+/// FreeRTOS's software timers: every function `components/freertos/FreeRTOS-Kernel/timers.c` exports.
+///
+/// One task owns every running timer. The rest of the system asks it to start, stop or change one through
+/// a queue, and it runs the callbacks itself. Running timers wait on a list sorted by the tick they are
+/// due. The tick count wraps, so there are two: timers due after the wrap go on the overflow list, and
+/// the two change places when it happens.
+namespace timers;
+
+/// `Timer_t`, by byte offset. The number is there for `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+priv const NAME: u32 = 0
+priv const ITEM: u32 = 4
+priv const PERIOD: u32 = ITEM + kernel.ITEM_BYTES
+priv const ID: u32 = PERIOD + 4
+priv const CALLBACK: u32 = PERIOD + 8
+priv const NUMBER: u32 = PERIOD + 12
+priv const STATUS: u32 = NUMBER + 4 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+priv const BYTES: u32 = STATUS + 4
+
+priv const IS_ACTIVE: u8 = 1
+priv const IS_STATIC: u8 = 2
+priv const AUTO_RELOAD: u8 = 4
+
+/// `DaemonTaskMessage_t`: a command for a timer, or below zero a function to call with two arguments.
+@repr(C) @derive(Copy)
+pub struct Message { command: i32, a: u32, b: u32, c: u32 }
+priv const MESSAGE_BYTES: u32 = 16
+
+/// `tmrCOMMAND_...`. From `START_ISR` on they are 5 more than the same command from a task.
+priv const EXECUTE_ISR: i32 = -2
+priv const EXECUTE: i32 = -1
+priv const START: i32 = 1
+priv const RESET: i32 = 2
+priv const STOP: i32 = 3
+priv const CHANGE_PERIOD: i32 = 4
+priv const DELETE: i32 = 5
+priv const START_ISR: i32 = 6
+
+/// `taskSCHEDULER_RUNNING`.
+priv const RUNNING: i32 = 2
+priv const NO_AFFINITY: u32 = 0x7FFF_FFFF
+
+/// C's file-scope variables, by offset in `blood_timers`: pointers to the list in use and the one for
+/// after the wrap, the queue, the task, and the last tick count seen.
+priv const CURRENT: u32 = 0
+priv const OVERFLOW: u32 = 4
+priv const QUEUE: u32 = 8
+priv const TASK: u32 = 12
+priv const LAST_TIME: u32 = 16
+/// And in `blood_timer_memory`, behind the two lists, the queue and its storage.
+priv const QUEUE_CONTROL: u32 = 2 * kernel.LIST_BYTES
+priv const QUEUE_STORAGE: u32 = QUEUE_CONTROL + kernel.QUEUE_BYTES
+priv const QUEUE_LENGTH: u32 = sdkconfig.FREERTOS_TIMER_QUEUE_LENGTH
+
+priv extern service Data {
+    @c_static("blood_timers", init: [0; 5]) fn state() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_timers_lock", init: [0xB33FFFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// Defined in `layout.c`: its size depends on the configuration, and `@c_static` takes a literal.
+    @c_symbol("blood_timer_memory") fn memory() -> std.ffi.Ptr<u32>;
+    /// `configTIMER_SERVICE_TASK_NAME`, from `layout.c`.
+    @c_symbol("blood_timer_task_name") fn task_name() -> std.ffi.Ptr<u32>;
+    @c_symbol("prvTimerTask") fn task_entry() -> std.ffi.CFn<u64>;
+}
+
+pub extern service Tasks {
+    fn list_insert(list: u32, item: u32) = "vListInsert";
+    fn list_remove(item: u32) -> u32 = "uxListRemove";
+    fn item_init(item: u32) = "vListInitialiseItem";
+    fn ticks() -> u32 = "xTaskGetTickCount";
+    fn task_memory(mut control: u32, mut stack: u32, mut bytes: u32) = "vApplicationGetTimerTaskMemory";
+    fn task_create(entry: u32, name: u32, stack_bytes: u32, arg: u32, priority: u32, stack: u32, control: u32, core: u32) -> u32 = "xTaskCreateStaticPinnedToCore";
+    fn queue_create(length: u32, item: u32, storage: u32, control: u32, kind: u8) -> u32 = "xQueueGenericCreateStatic";
+    fn queue_name(queue: u32, name: std.ffi.CStr) = "vQueueAddToRegistry";
+    fn queue_send(queue: u32, mut message: Message, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn queue_send_isr(queue: u32, mut message: Message, woken: u32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn queue_receive(queue: u32, mut message: Message, ticks: u32) -> i32 = "xQueueReceive";
+    /// This file's own, called by its C name: a direct call would compile the body a second time.
+    fn reload_mode(timer: u32) -> i32 = "xTimerGetReloadMode";
+    fn queue_wait(queue: u32, ticks: u32, forever: i32) = "vQueueWaitForMessageRestricted";
+}
+
+priv extern service Callback {
+    @indirect fn fire(callback: u64, timer: u32);
+    @indirect fn run(function: u64, a: u32, b: u32);
+}
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, kernel.Port } { kernel.check(ok, c"timers.blood", func, expr) }
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline
+priv fn state() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline
+priv fn lock() -> u32 needs { Data } { Data.lock().raw().to_u32() }
+
+@inline @overflow(wrap)
+priv fn has(timer: u32, flag: u8) -> bool needs { std.Unsafe } { kernel.load_u8(timer + STATUS) & flag != 0 }
+@inline @overflow(wrap)
+priv fn raise(timer: u32, flag: u8) needs { std.Unsafe } { kernel.store_u8(timer + STATUS, kernel.load_u8(timer + STATUS) | flag) }
+@inline @overflow(wrap)
+priv fn lower(timer: u32, flag: u8) needs { std.Unsafe } { kernel.store_u8(timer + STATUS, kernel.load_u8(timer + STATUS) & ~flag) }
+
+/// A field of the first item on `list`.
+@inline @overflow(wrap)
+priv fn first(list: u32, field: u32) -> u32 needs { std.Unsafe } { idf.reg_read(idf.reg_read(list + kernel.LIST_END + kernel.ITEM_NEXT) + field) }
+
+/// Calls the timer. C jumps to a null callback, which panics; this panics by name.
+priv fn fire(timer: u32) needs { std.Unsafe, idf.Libc, Callback } {
+    let callback = get(timer, CALLBACK)
+    if callback == 0 { return idf.Libc.assert_failed(c"timers.blood", 0, c"prvTimerTask", c"pxCallbackFunction != NULL") }
+    Callback.fire(callback.to_u64(), timer)
+}
+
+/// Makes the lists and the queue, the first time anything needs them: C's `prvCheckForValidListAndQueue`.
+@inline(never) @overflow(wrap)
+priv fn make_queue() needs { std.Unsafe, idf.Rtos, kernel.Port, Tasks, Data } {
+    let s = state()
+    kernel.enter(lock())
+    if get(s, QUEUE) == 0 {
+        let memory = Data.memory().raw().to_u32()
+        kernel.Port.list_init(memory)
+        kernel.Port.list_init(memory + kernel.LIST_BYTES)
+        set(s, CURRENT, memory)
+        set(s, OVERFLOW, memory + kernel.LIST_BYTES)
+        let queue = Tasks.queue_create(QUEUE_LENGTH, MESSAGE_BYTES, memory + QUEUE_STORAGE, memory + QUEUE_CONTROL, 0)
+        set(s, QUEUE, queue)
+        if sdkconfig.FREERTOS_QUEUE_REGISTRY_SIZE > 0 && queue != 0 { Tasks.queue_name(queue, c"TmrQ") }
+    }
+    kernel.exit(lock())
+}
+
+/// Starts the timer task, as the scheduler starts.
+@export("xTimerCreateTimerTask")
+pub fn create_task() -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks, Data } {
+        make_queue()
+        let task: u32 = 0
+        if get(state(), QUEUE) != 0 {
+            let (control, stack, bytes) = (0u32, 0u32, 0u32)
+            Tasks.task_memory(mut control, mut stack, mut bytes)
+            let core = if kernel.ONE_CORE { NO_AFFINITY } else { sdkconfig.FREERTOS_TIMER_SERVICE_TASK_CORE_AFFINITY }
+            task = Tasks.task_create(std.ffi.CFn.raw(Data.task_entry()).to_u32(), Data.task_name().raw().to_u32(), bytes, 0, sdkconfig.FREERTOS_TIMER_TASK_PRIORITY, stack, control, core)
+            set(state(), TASK, task)
+        }
+        check(task != 0, c"xTimerCreateTimerTask", c"xReturn")
+        if task != 0 { idf.TRUE } else { idf.FALSE }
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn initialise(timer: u32, name: u32, period: u32, reload: i32, id: u32, callback: u32, status: u8) needs { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks, Data } {
+    check(period > 0, c"prvInitialiseNewTimer", c"( xTimerPeriodInTicks > 0 )")
+    make_queue()
+    set(timer, NAME, name)
+    set(timer, PERIOD, period)
+    set(timer, ID, id)
+    set(timer, CALLBACK, callback)
+    Tasks.item_init(timer + ITEM)
+    kernel.store_u8(timer + STATUS, if reload != idf.FALSE { status | AUTO_RELOAD } else { status })
+}
+
+@export("xTimerCreate")
+pub fn create(name: u32, period: u32, reload: i32, id: u32, callback: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks, Data } {
+        let timer = kernel.Port.malloc(BYTES)
+        if timer != 0 { initialise(timer, name, period, reload, id, callback, 0) }
+        timer
+    }
+}
+
+@export("xTimerCreateStatic")
+pub fn create_static(name: u32, period: u32, reload: i32, id: u32, callback: u32, timer: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks, Data } {
+        check(timer != 0, c"xTimerCreateStatic", c"pxTimerBuffer")
+        if timer != 0 { initialise(timer, name, period, reload, id, callback, IS_STATIC) }
+        timer
+    }
+}
+
+/// Asks the timer task to do something to `timer`. A task may wait up to `ticks` for room in the queue,
+/// unless the scheduler is not running.
+@export("xTimerGenericCommand")
+pub fn command(timer: u32, id: i32, value: u32, woken: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks, Data } {
+        check(timer != 0, c"xTimerGenericCommand", c"xTimer")
+        let queue = get(state(), QUEUE)
+        if queue == 0 { return idf.FALSE }
+        let message = Message { command: id, a: value, b: timer, c: 0 }
+        if id >= START_ISR { return Tasks.queue_send_isr(queue, mut message, woken, 0) }
+        Tasks.queue_send(queue, mut message, if kernel.Port.scheduler_state() == RUNNING { ticks } else { 0 }, 0)
+    }
+}
+
+@export("xTimerGetTimerDaemonTaskHandle")
+pub fn task_handle() -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Data } {
+        let task = get(state(), TASK)
+        check(task != 0, c"xTimerGetTimerDaemonTaskHandle", c"( xTimerTaskHandle != NULL )")
+        task
+    }
+}
+
+@export("xTimerGetPeriod")
+pub fn period(timer: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(timer != 0, c"xTimerGetPeriod", c"xTimer")
+        get(timer, PERIOD)
+    }
+}
+
+@export("vTimerSetReloadMode")
+pub fn set_reload_mode(timer: u32, reload: i32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(timer != 0, c"vTimerSetReloadMode", c"xTimer")
+        kernel.enter(lock())
+        if reload != idf.FALSE { raise(timer, AUTO_RELOAD) } else { lower(timer, AUTO_RELOAD) }
+        kernel.exit(lock())
+    }
+}
+
+@inline
+priv fn flag(timer: u32, bit: u8) -> i32 needs { std.Unsafe, idf.Rtos, kernel.Port, Data } {
+    kernel.enter(lock())
+    let on = has(timer, bit)
+    kernel.exit(lock())
+    if on { idf.TRUE } else { idf.FALSE }
+}
+
+@export("xTimerGetReloadMode")
+pub fn reload_mode(timer: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(timer != 0, c"xTimerGetReloadMode", c"xTimer")
+        flag(timer, AUTO_RELOAD)
+    }
+}
+
+/// The same with an unsigned answer, FreeRTOS's older name for it.
+@export("uxTimerGetReloadMode")
+pub fn reload_mode_unsigned(timer: u32) -> i32 { provide { Tasks } { Tasks.reload_mode(timer) } }
+
+@export("xTimerGetExpiryTime")
+@overflow(wrap)
+pub fn expiry_time(timer: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(timer != 0, c"xTimerGetExpiryTime", c"xTimer")
+        idf.reg_read(timer + ITEM + kernel.ITEM_VALUE)
+    }
+}
+
+@export("xTimerGetStaticBuffer")
+pub fn static_buffer(timer: u32, control: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(control != 0, c"xTimerGetStaticBuffer", c"ppxTimerBuffer != NULL")
+        if !has(timer, IS_STATIC) { return idf.FALSE }
+        idf.store(control, timer)
+        idf.TRUE
+    }
+}
+
+@export("pcTimerGetName")
+pub fn name(timer: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(timer != 0, c"pcTimerGetName", c"xTimer")
+        get(timer, NAME)
+    }
+}
+
+/// Puts `timer` on the list for tick `due`, counted from tick `since`. When `due` has already passed by
+/// `now` it stays off the lists and the answer is true.
+@inline(never) @overflow(wrap)
+priv fn insert(timer: u32, due: u32, now: u32, since: u32) -> bool needs { std.Unsafe, Tasks, Data } {
+    idf.reg_write(timer + ITEM + kernel.ITEM_VALUE, due)
+    set(timer, ITEM + kernel.ITEM_OWNER, timer)
+    if due <= now {
+        // Due after the count wraps, unless a whole period went by since.
+        if now - since >= get(timer, PERIOD) { return true }
+        Tasks.list_insert(get(state(), OVERFLOW), timer + ITEM)
+    } else {
+        // The count wrapped since, and `due` was before the wrap.
+        if now < since && due >= since { return true }
+        Tasks.list_insert(get(state(), CURRENT), timer + ITEM)
+    }
+    false
+}
+
+/// Starts an auto-reload timer that was due at `expired` again, with a call for each period missed.
+@inline(never) @overflow(wrap)
+priv fn reload(timer: u32, expired: u32, now: u32) needs { std.Unsafe, idf.Libc, Tasks, Data, Callback } {
+    let due = expired
+    while insert(timer, due + get(timer, PERIOD), now, due) {
+        due += get(timer, PERIOD)
+        fire(timer)
+    }
+}
+
+/// The first timer on the list in use was due at `due`: starts it again or marks it stopped, then calls it.
+@inline(never) @overflow(wrap)
+priv fn expire(due: u32, now: u32) needs { std.Unsafe, idf.Libc, Tasks, Data, Callback } {
+    let timer = first(get(state(), CURRENT), kernel.ITEM_OWNER)
+    let _ = Tasks.list_remove(timer + ITEM)
+    if has(timer, AUTO_RELOAD) { reload(timer, due, now) } else { lower(timer, IS_ACTIVE) }
+    fire(timer)
+}
+
+/// The tick count, and whether it wrapped since the last look, in which case everything still on the old
+/// list was due and the lists change places.
+@inline(never) @overflow(wrap)
+priv fn sample() -> (u32, bool) needs { std.Unsafe, idf.Libc, Tasks, Data, Callback } {
+    let s = state()
+    let now = Tasks.ticks()
+    let wrapped = now < get(s, LAST_TIME)
+    if wrapped {
+        while kernel.any(get(s, CURRENT)) { expire(first(get(s, CURRENT), kernel.ITEM_VALUE), 0xFFFF_FFFF) }
+        let list = get(s, CURRENT)
+        set(s, CURRENT, get(s, OVERFLOW))
+        set(s, OVERFLOW, list)
+    }
+    set(s, LAST_TIME, now)
+    (now, wrapped)
+}
+
+/// Runs the timer due at `due` if it is time, or sleeps until then or until a command comes.
+@inline(never) @overflow(wrap)
+priv fn expire_or_block(due: u32, none_running: bool) needs { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks, Data, Callback } {
+    kernel.enter_or_suspend(lock())
+    let (now, wrapped) = sample()
+    if wrapped {
+        let _ = kernel.exit_or_resume(lock())
+    } else if !none_running && due <= now {
+        let _ = kernel.exit_or_resume(lock())
+        expire(due, now)
+    } else {
+        // With nothing on either list there is nothing to wake for but a command.
+        let forever = none_running && !kernel.any(get(state(), OVERFLOW))
+        Tasks.queue_wait(get(state(), QUEUE), due - now, if forever { idf.TRUE } else { idf.FALSE })
+        if !kernel.exit_or_resume(lock()) { idf.yield_within_api() }
+    }
+}
+
+/// Carries out one command for a timer.
+@inline(never) @overflow(wrap)
+priv fn obey(message: Message) needs { std.Unsafe, idf.Libc, kernel.Port, Tasks, Data, Callback } {
+    let (timer, value) = (message.b, message.a)
+    if idf.reg_read(timer + ITEM + kernel.ITEM_LIST) != 0 { let _ = Tasks.list_remove(timer + ITEM) }
+    // Sampled after the message was received: a higher-priority task may have sent it with a later tick
+    // count than one read before.
+    let (now, _) = sample()
+    let command = if message.command >= START_ISR { message.command - 5 } else { message.command }
+    if command == START || command == RESET {
+        raise(timer, IS_ACTIVE)
+        let due = value + get(timer, PERIOD)
+        if insert(timer, due, now, value) {
+            // It expired before it got here.
+            if has(timer, AUTO_RELOAD) { reload(timer, due, now) } else { lower(timer, IS_ACTIVE) }
+            fire(timer)
+        }
+    } else if command == STOP {
+        lower(timer, IS_ACTIVE)
+    } else if command == CHANGE_PERIOD {
+        raise(timer, IS_ACTIVE)
+        set(timer, PERIOD, value)
+        check(value > 0, c"prvProcessReceivedCommands", c"( pxTimer->xTimerPeriodInTicks > 0 )")
+        let _ = insert(timer, now + value, now, now)
+    } else if message.command == DELETE {
+        if has(timer, IS_STATIC) { lower(timer, IS_ACTIVE) } else { kernel.Port.free(timer) }
+    }
+}
+
+/// The timer task. IDF's `linker.lf` knows it by this name.
+@export("prvTimerTask")
+@overflow(wrap)
+pub fn timer_task(_arg: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, Tasks, Data } { provide { Callback } {
+        while true {
+            let list = get(state(), CURRENT)
+            let none_running = !kernel.any(list)
+            expire_or_block(if none_running { 0 } else { first(list, kernel.ITEM_VALUE) }, none_running)
+            let message = Message { command: 0, a: 0, b: 0, c: 0 }
+            while Tasks.queue_receive(get(state(), QUEUE), mut message, 0) != idf.FALSE {
+                if message.command >= 0 { obey(message) }
+                else if message.a != 0 { Callback.run(message.a.to_u64(), message.b, message.c) }
+                else { idf.Libc.assert_failed(c"timers.blood", 0, c"prvTimerTask", c"pxCallback->pxCallbackFunction != NULL") }
+            }
+        }
+    } }
+}
+
+@export("xTimerIsTimerActive")
+pub fn is_active(timer: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(timer != 0, c"xTimerIsTimerActive", c"xTimer")
+        flag(timer, IS_ACTIVE)
+    }
+}
+
+@export("pvTimerGetTimerID")
+pub fn id(timer: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(timer != 0, c"pvTimerGetTimerID", c"xTimer")
+        kernel.enter(lock())
+        let value = get(timer, ID)
+        kernel.exit(lock())
+        value
+    }
+}
+
+@export("vTimerSetTimerID")
+pub fn set_id(timer: u32, value: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Data } {
+        check(timer != 0, c"vTimerSetTimerID", c"xTimer")
+        kernel.enter(lock())
+        set(timer, ID, value)
+        kernel.exit(lock())
+    }
+}
+
+/// Has the timer task call `function(a, b)`.
+@export("xTimerPendFunctionCallFromISR")
+pub fn pend_isr(function: u32, a: u32, b: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, Tasks, Data } {
+        let message = Message { command: EXECUTE_ISR, a: function, b: a, c: b }
+        Tasks.queue_send_isr(get(state(), QUEUE), mut message, woken, 0)
+    }
+}
+
+@export("xTimerPendFunctionCall")
+pub fn pend(function: u32, a: u32, b: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks, Data } {
+        let queue = get(state(), QUEUE)
+        check(queue != 0, c"xTimerPendFunctionCall", c"xTimerQueue")
+        let message = Message { command: EXECUTE, a: function, b: a, c: b }
+        Tasks.queue_send(queue, mut message, ticks, 0)
+    }
+}
+
+// A debugger's own number for the timer. C has these two only with `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+
+@export("uxTimerGetTimerNumber")
+pub fn number(timer: u32) -> u32 { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { get(timer, NUMBER) } else { 0 } } }
+@export("vTimerSetTimerNumber")
+pub fn set_number(timer: u32, number: u32) { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(timer, NUMBER, number) } } }
+
+pub fn root() {}
