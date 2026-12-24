@@ -5,7 +5,7 @@ Blood's `esp32` target builds static archives that link into an ESP-IDF 5.4.2 ap
 | Path | What it is |
 |---|---|
 | `cmake/blood.cmake` | swaps a component's C file for a Blood object, without editing IDF |
-| `idf/` | the module every port shares: memory at C addresses, registers, critical sections, atomics, `assert`, `ESP_LOGE` |
+| `idf/` | the module every port shares: memory at C addresses, registers, critical sections, atomics, `assert`, `ESP_LOGE`. Beside it, `kernel.blood` is what the ports of FreeRTOS's own files share: the critical sections `CONFIG_FREERTOS_UNICORE` chooses between, `configASSERT` and the layout of lists |
 | `ports/<name>/` | one IDF C file in Blood, with `layout.c` (gcc checks every C offset and constant the Blood spells out), `port.cmake`, `linker.lf` where ldgen needs telling, and `test/` where IDF's own tests don't reach it |
 | `features/<name>/` | an app whose Unity cases, compiled by gcc, check one language feature from C's side |
 | `runtime/` | an app whose Unity cases test Blood's runtime on FreeRTOS |
@@ -75,12 +75,14 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 
 - **Pointers are `u32`.** That is their width in C's structs here. Shared memory goes through `idf.load` and `idf.store` inside a critical section, registers through `idf.reg_*`.
 - **State is `@c_static`.** Its name is a linker symbol, so give it the port's own.
+- **Memory whose size depends on the configuration is defined in `layout.c`** and reached by `@c_symbol`, since `@c_static` takes a literal size. `ports/timers` and `ports/queue` each have one.
+- **A C string handed on through a function that isn't inlined is checked for null,** which links the runtime's panic: 900 bytes, in IRAM where the port is. `@inline(always)` on the function avoids it. So does testing a function pointer before calling it.
 - **Every offset and constant copied from C goes into `layout.c`** as a `_Static_assert`. IDF's options change its structs: a constant that depends on one takes it from `sdkconfig`, a namespace the build writes for the options `port.cmake` lists.
-- **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined.
+- **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined. A helper that `linker.lf` names must be `@inline(never)`: LLVM may inline it at one optimization level and not at another, and ldgen refuses a name that isn't there.
 - **A `const` table is `@c_static(.., const: true)`**, whoever reads it. Fields below 32 bits are packed into words by hand, the first in the low bits: `{uint8_t a; int8_t b; int16_t c;}` holding 7, -3 and -300 is `0xFED4FD07`. A string it points at is a table of its own, named in `init`. `init` can't hold an address with an offset, or one that isn't on a word. `features/const` checks a packed struct against gcc's.
 - **C's `DRAM_ATTR` on one constant is a line in `linker.lf`**, `file: NAME (noflash)`, as in `ports/gpio_periph`.
 - **Data in instruction RAM is read and written with `idf.word_at` and `idf.set_word_at`**, one `l32i` or `s32i` each. That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). The heap's ports do all their bookkeeping this way. `idf.reg_*` is as safe and slower: `volatile` puts a `memw` before each access.
-- **An export another function of the same port calls is called by its C name**, through an `extern service`. A direct call gives Blood a second copy of the body, in a section `linker.lf` doesn't place: in flash.
+- **An export another function of the same port calls is called by its C name**, through an `extern service`. A direct call gives Blood a second copy of the body, in a section `linker.lf` doesn't place: in flash. `ports/queue` binds several.
 - **A string literal, not a `const` string, in code that runs with the flash cache off.** A `const` `CStr` is a record in flash, read before the branch that needs it.
 - **C's alias attribute is `ALIASES new=export` in `port.cmake`**, a second symbol at the same address, and `WITHOUT export` leaves out what this configuration's C doesn't define.
 - **A weak reference**, `if (hook != NULL) hook()`, is `@asm(".weak hook ; movi %0, hook") fn hook() -> u32;`, 0 when nothing defines it, and an `@indirect` call.
@@ -107,4 +109,4 @@ CPU-3.9, CPU-3.10 and RES-3.8 are fixed in v3.0. The others that list v3.1 conce
 
 ## Licence
 
-The ports are rewrites of Espressif's C, so `ports/` is under ESP-IDF's Apache License 2.0 (`ports/LICENSE`), and each file names the C it came from. Everything else here is under Blood's MIT licence.
+The ports are rewrites of Espressif's C, so `ports/` is under ESP-IDF's Apache License 2.0 (`ports/LICENSE`), and each file names the C it came from. The ports of FreeRTOS's own files (`list`, `event_groups`, `stream_buffer`, `timers`, `queue`) and `idf/kernel.blood` are under FreeRTOS's MIT licence instead (`ports/LICENSE-FREERTOS`), which each of them carries. Everything else here is under Blood's MIT licence.

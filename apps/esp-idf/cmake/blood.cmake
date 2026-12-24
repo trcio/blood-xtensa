@@ -24,7 +24,8 @@ endforeach()
 #
 # Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
-# uses. Each SHARED module is a file of idf/ that goes in beside idf.blood. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
+# uses. Each SHARED module is a file of idf/ that goes in beside idf.blood. Each CONFIG option reaches
+# the package as a constant of namespace sdkconfig: 0 or 1 for a
 # switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
 # RENAME gives a symbol the C name Blood's compiler does not let a file export.
