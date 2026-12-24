@@ -1,0 +1,2 @@
+/// `@c_static(.., const: true)`, driven by the Unity cases in ../main/test_const.c.
+Package { name: "constants", entry: "constants.root", ffi: Ffi { symbols: ["*", "@asm"] } }

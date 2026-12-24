@@ -1,0 +1,54 @@
+/// C constants that stay in flash, as the Unity cases in `main/test_const.c` read them. Those also hold
+/// them to tables gcc compiled.
+namespace constants;
+
+priv extern service Tables {
+    @c_static("const_words", init: [1, 0x80000000, 3000000000, 0xFFFFFFFF], const: true) fn words() -> std.ffi.Ptr<u32>;
+    /// C has a definition of its own with other words, and it wins.
+    @c_static("const_replaced", init: [1, 2], const: true) fn replaced() -> std.ffi.Ptr<u32>;
+    @c_static("const_not_const", init: [5, 6]) fn writable() -> std.ffi.MutPtr<u32>;
+}
+
+/// No Blood code reads these.
+priv extern service ForC {
+    @c_static("const_zeros", init: [0; 3], const: true) fn zeros() -> std.ffi.Ptr<u32>;
+    @c_static("const_addresses", init: ["const_c_hook", "const_words", "const_c_data", "const_sum"], const: true) fn addresses() -> std.ffi.Ptr<u32>;
+    /// The bytes of "const name" and its NUL, the low byte of each word first.
+    @c_static("const_name", init: [0x736E6F63, 0x616E2074, 0x0000656D], const: true) fn name() -> std.ffi.Ptr<u8>;
+    /// Two `row_t` of `main/test_const.c`, fields below 32 bits packed from the low bit up:
+    /// `tag | bias << 8 | step << 16`, `limit | on << 16`, name, low, wide's low and high halves, hook, padding.
+    @c_static("const_rows", init: [
+        0xFED4FD07, 0x0001EA60, "const_name", 0xFFFFFFFB, 0x55667788, 0x11223344, "const_c_hook", 0,
+        0x7FFF80FF, 0x0000FFFF, 0, 0x80000000, 0xFFFFFFFE, 0xFFFFFFFF, 0, 0,
+    ], const: true) fn rows() -> std.ffi.Ptr<u32>;
+}
+
+@export("const_sum")
+pub fn sum() -> u32 {
+    provide { std.Unsafe, Tables } {
+        let total: u32 = 0
+        for i in 0..4u64 { total = total.wrapping_add(Tables.words().read_at(i)) }
+        total
+    }
+}
+
+/// Loads LLVM could answer from the words above, were they not C's to replace.
+@export("const_first_word")
+pub fn first_word() -> u32 { provide { std.Unsafe, Tables } { Tables.words().read() } }
+@export("const_first_replaced")
+pub fn first_replaced() -> u32 { provide { std.Unsafe, Tables } { Tables.replaced().read() } }
+
+/// Were LLVM to trust the alignment of Blood's own definition, it would join the offset on with an `or`.
+@export("const_pick_replaced")
+pub fn pick_replaced(i: u32) -> u32 {
+    provide { std.Unsafe, Tables } { std.ffi.Ptr<u32>.from_raw(Tables.replaced().raw() + ((i & 1) * 4).to_u64()).read() }
+}
+
+@export("const_bump")
+pub fn bump() -> u32 {
+    provide { std.Unsafe, Tables } {
+        let at = Tables.writable()
+        at.write(at.read() + 1)
+        at.read()
+    }
+}

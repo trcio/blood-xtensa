@@ -1,0 +1,2 @@
+/// A file of constants that ../moved/linker.lf keeps in RAM, driven by ../main/test_const.c.
+Package { name: "moved", entry: "moved.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,4 @@
+[mapping:blood_const_moved]
+archive: libmain.a
+entries:
+    moved (noflash)

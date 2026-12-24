@@ -260,9 +260,11 @@ priv fn collect_unit_c_decls_with_own_isa(m: BirModule, target: LlvmTarget, isa:
     decls
 }
 
-/// The definition an `@c_static` symbol carries ([[blood.ffi_static_symbol]]): a weak writable object of
+/// The definition an `@c_static` symbol carries ([[blood.ffi_static_symbol]]): a weak object of
 /// 32-bit words, 8-aligned as C's strictest scalar wants, so every unit that names it can define it
-/// and the linker keeps one. All zeros go to `.bss`.
+/// and the linker keeps one. A writable one goes to `.data`, or `.bss` when all zeros. With
+/// `const: true` it is an LLVM `constant`, in `.rodata.<name>` where gcc puts C's own; being weak, C may
+/// still replace it, so LLVM never folds a load from it.
 ///
 /// A `section` places it there with gcc's flags for the same C object. It is then 4-aligned, as gcc aligns
 /// an array of words: a linker script gathers records into an array, where 8 would leave holes.
@@ -274,9 +276,10 @@ pub fn c_static_row(symbol: str) -> Option<EmitRow> {
         let items: Vec<str> = [ if w.starts_with("$$") { "i32 ptrtoint (ptr @${w[1..w.len()]} to i32)" } else { "i32 ${std.num.parse_u64_radix(w, 16u8) ?? 0u64}" } for w in spec.split(".") ]
         "[${items.len()} x i32] [${std.text.join(items, ", ")}]"
     }
-    let section = blood.c_link_of(symbol).section
+    let link = blood.c_link_of(symbol)
+    let section = link.section
     let place: str = if section == "" { ", align 8" } else { c_static_place(section) }
-    Option.Some(global_row("@$name", "@$name = weak global $body$place", false))
+    Option.Some(global_row("@$name", "@$name = weak ${if link.constant { "constant" } else { "global" }} $body$place", false))
 }
 
 /// Where a `section` puts an object. Its COMDAT keeps one copy when several units define it: a linker script
@@ -300,6 +303,7 @@ priv fn c_static_refs(symbol: str) -> Vec<str> {
 pub fn c_static_refusal(target: LlvmTarget, symbol: str) -> Option<str> {
     let section = c_section_refusal(target, "c_static", symbol)
     if section is Option.Some(_) { return section }
+    if blood.c_link_of(symbol).constant && c_static_const_refusal(target, symbol) is Option.Some(why) { return Option.Some("@c_static(\"${blood.c_link_name(symbol)}\", const: true): $why") }
     Option.None
 }
 
@@ -309,6 +313,19 @@ pub fn c_section_refusal(target: LlvmTarget, attr: str, symbol: str) -> Option<s
     let section = blood.c_link_of(symbol).section
     if section == "" || target_is_esp_idf(target) { return Option.None }
     Option.Some("@$attr(\"${blood.c_link_name(symbol)}\", section: \"$section\") is built for esp32 only, where ESP-IDF's linker script says what the section means")
+}
+
+/// ELF and Mach-O have read-only data that C's own definition can replace, and Blood builds static archives
+/// of both for C to link.
+priv fn c_static_const_refusal(target: LlvmTarget, symbol: str) -> Option<str> {
+    let p = target_profile(target)
+    match p.obj_format {
+        ObjFormat.Wasm => return Option.Some("WebAssembly has no read-only memory, so a write would go through"),
+        ObjFormat.Coff => return Option.Some("Blood builds no static archive for Windows, so there is no C to link it into"),
+        ObjFormat.Elf | ObjFormat.MachO => (),
+    }
+    if p.ptr_width is PtrWidth.B64 && c_static_refs(symbol).len() > 0 { return Option.Some("`init` holds 32-bit words, and an address takes 64 bits on ${p.spelling()}") }
+    Option.None
 }
 
 /// Defines each of `symbols` that `declared` doesn't hold yet, then declares the C symbols they point at.

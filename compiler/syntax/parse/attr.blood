@@ -1,6 +1,7 @@
 namespace blood;
 
 /// Only a colon after a name introduces a key. An equals sign is part of the positional expression.
+/// `const` is a key as it stands (`@c_static(.., const: true)`); any other keyword still needs `r#`.
 pub fn parse_attrs(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceAttr> fails { Rejected } {
     let attrs: Vec<SurfaceAttr> = Vec.new()
     while at_punct(c, Punct.At) {
@@ -10,7 +11,7 @@ pub fn parse_attrs(mut c: ParseCursor, mut tree: Surface) -> Vec<SurfaceAttr> fa
         if eat_punct(mut c, Punct.LParen) {
             while !eat_punct(mut c, Punct.RParen) {
                 let key = if wordlike(peek_kind(c)) && next_kind(c) is Tok.Punct { p: Punct.Colon } {
-                    let k = parse_ident(mut c)?
+                    let k = if eat_kw(mut c, Keyword.Const) { "const" } else { parse_ident(mut c)? }
                     skip_token(mut c); k
                 } else { "" }
                 let value = parse_expr(mut c, mut tree)?
@@ -81,7 +82,11 @@ pub fn c_link_read(attr: str, key: str, written: Option<str>, mut link: CLink) -
         return Option.None
     }
     if text != "true" { return Option.Some("@$attr's `$key` takes only `true`; leave it out otherwise") }
-    if key == "const" { return Option.Some("@$attr's `const` isn't built yet") }
+    if key == "const" {
+        if link.constant { return Option.Some("@$attr says `const` once") }
+        link.constant = true
+        return Option.None
+    }
     if key == "weak" { return Option.Some("@$attr's `weak` isn't built yet") }
     if key == "variadic" { return Option.Some("@$attr's `variadic` isn't built yet") }
     Option.Some("@$attr has no option `$key`")

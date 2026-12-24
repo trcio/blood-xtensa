@@ -1,0 +1,13 @@
+/// Constants read while the flash cache is off. Nothing here says so: `linker.lf` moves the whole file's, as it
+/// would a C file's.
+namespace moved;
+
+priv extern service Tables {
+    @c_static("moved_words", init: [11, 22, 33], const: true) fn words() -> std.ffi.Ptr<u32>;
+    @c_static("moved_addresses", init: ["moved_words", "const_words"], const: true) fn addresses() -> std.ffi.Ptr<u32>;
+}
+
+@export("moved_sum")
+pub fn sum() -> u32 {
+    provide { std.Unsafe, Tables } { Tables.words().read_at(0) + Tables.words().read_at(1) + Tables.words().read_at(2) }
+}

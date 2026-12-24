@@ -65,6 +65,9 @@ test "item attrs retain path spans positional keyed and assignment arguments" {
     assert a[1].args.len() == 2 && a[1].args[0].key == "" && t.exprs[a[1].args[1].value.index()].kind is SurfaceExprKind.Field;
     assert a[2].path == "grammar.Parse" && a[2].args[0].key == "tag" && a[2].args[1].key == "prec";
     assert a[3].args[0].key == "" && t.exprs[a[3].args[0].value.index()].kind is SurfaceExprKind.Assign
+    let word = parse("@attr(const: true, r#const: true, r#fn: true) fn f() { x }")?.items[0].attrs[0]
+    assert word.args[0].key == "const" && word.args[1].key == "const" && word.args[2].key == "fn"
+    assert try { parse("@attr(fn: true) fn f() { x }")?; false } catch { Rejected {} => true }
 }
 
 test "item refuses malformed attrs at the missing part" {

@@ -143,6 +143,14 @@ priv fn foreign_address_holder(env: blood.Sigs, row: u32, types: blood.Types, ty
     true
 }
 
+/// Whether an address holder ([[foreign_address_holder]]) is `std.ffi.Ptr<T>`, the only one that writes
+/// nothing and calls nothing.
+priv fn foreign_const_holder(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.TyId) -> bool {
+    let blood.TyNode.Named { slot, .. } = types.nodes[blood.Ordinal.index(ty)] else { return false }
+    let .Some(target) = c_abi_row(env, row, slot) else { return false }
+    foreign_struct_origin(env, target) == .Some(STD_FFI_PTR_ORIGIN)
+}
+
 /// Symmetric C-ABI validation for `@export` functions, sharing `foreign_signature`'s crossing table.
 pub fn export_signature(env: blood.Sigs, types: blood.Types, params: Vec<blood.SigParam>, ret: blood.TyId) -> ExportSig fails { ForeignRefused } {
     let out: Vec<ForeignParam> = Vec.with_capacity(params.len())

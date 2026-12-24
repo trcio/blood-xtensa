@@ -31,11 +31,12 @@ BLOOD_CC=<esp-clang>/bin/clang blood build PKG --target esp32 --emit staticlib -
 
 `xtensa-esp32-elf` and `xtensa-esp-elf`, the names of ESP-IDF's gcc, mean `esp32` too. A static archive is all this target links.
 
-Four things C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
+What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 
 - `std.ffi.volatile_load_u8`/`_u16`/`_u32` and `volatile_store_*`: C's `volatile` access, for device registers.
 - `@c_symbol("name")`: a C symbol's address.
 - `@c_static("name", init: [w0, "sym", w2])` or `init: [0; n]`: defines a writable C global of 32-bit words and symbol addresses, and answers a `MutPtr`. The name is one object per linked image. An archive defines every one its package declares, called from Blood or not, so an object only C or the linker reads needs nothing but its declaration, and a package of tables alone needs no `@export`.
+- `@c_static(.., const: true)`: the same, read-only, and it answers a `Ptr`. It stays in flash as C's `const` does, in `.rodata.<name>`, so ldgen places it like C's. A write faults. C's own definition replaces it, and Blood reads C's words then. ELF and Apple targets have it, 64-bit ones without addresses in `init`. Windows and WebAssembly refuse it.
 - `@asm("rsr.prid %0") fn prid() -> u32;` on an extern op: C's `asm volatile` with a `memory` clobber. Operands are registers, numbered from the result, and an immediate goes in the template. ESP32 only; it needs `"@asm"` in `ffi.symbols`.
 
 ## Data and code in a named section
@@ -64,6 +65,8 @@ Four things C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - **State is `@c_static`.** Its name is a linker symbol, so give it the port's own.
 - **Every offset and constant copied from C goes into `layout.c`** as a `_Static_assert`. IDF's options change its structs: a constant that depends on one takes it from `sdkconfig`, a namespace the build writes for the options `port.cmake` lists.
 - **A function keeps its C name as its section.** An `@export` is in `.text.<C name>` and a helper in `.text.<Blood name>`, so `linker.lf` places Blood as it places C. Small helpers are always inlined.
+- **A `const` table is `@c_static(.., const: true)`**, whoever reads it. Fields below 32 bits are packed into words by hand, the first in the low bits: `{uint8_t a; int8_t b; int16_t c;}` holding 7, -3 and -300 is `0xFED4FD07`. A string it points at is a table of its own, named in `init`. `init` can't hold an address with an offset, or one that isn't on a word. `features/const` checks a packed struct against gcc's.
+- **C's `DRAM_ATTR` on one constant is a line in `linker.lf`**, `file: NAME (noflash)`, as in `ports/gpio_periph`.
 - **Data in instruction RAM is read and written with `idf.reg_*`.** That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). None of the ports keeps data there; the heap would.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 

@@ -908,6 +908,22 @@ test "@c_symbol parses on an extern op, replaces `= \"symbol\"`, and rejects mal
     }
 }
 
+test "@c_static's `const: true` travels in the symbol, and any other spelling of it is refused" {
+    let good = blood.parse("extern service Tables { @c_static(\"T\", init: [1, \"labs\"], const: true) fn t() -> u64; @c_static(\"V\", init: [1]) fn v() -> u64 }")?
+    let blood.SurfaceItemKind.Service { members } = good.items[0].kind else { assert false; return }
+    let .Some(t) = good.members[members[0].index()].extern_binding else { assert false; return }
+    assert t.name == "c_symbol:T$$link$$c$$storage$$00000001.$$labs" && blood.c_link_of(t.name) == blood.CLink { constant: true }
+    assert good.members[members[1].index()].extern_binding is Option.Some(v) && blood.c_link_plain(blood.c_link_of(v.name))
+    for options in ["const: false", "const: 1", "const: \"true\"", "const: true, const: true", "const", "readonly: true"] {
+        let refused = try { let _ = blood.parse("extern service S { @c_static(\"T\", init: [1], $options) fn t() -> u64 }")?; false } catch { blood.Rejected {} => true }
+        assert refused
+    }
+    let link = blood.CLink {}
+    assert blood.c_link_read("c_static", "const", .Some("false"), mut link) is .Some(why) && why.contains("only `true`") && !link.constant
+    assert blood.c_link_read("c_static", "const", .Some("true"), mut link) is .None && link.constant
+    assert blood.c_link_read("c_static", "const", .Some("true"), mut link) is .Some(again) && again.contains("once")
+}
+
 test "foreign_noalias_pairs: a writable pointer pairs with every other pointer C receives" {
     let copy = fo_derive(fo_op("copy_bytes", [fo_p(blood.Binder.Mut, 2), fo_view(2)], 10, false))?
     let one = foreign_noalias_pairs(copy)
@@ -2081,6 +2097,28 @@ test "@c_symbol pins std.ffi pointer origins, refuses spoofed origins, and refus
     }
     for idx in [10u32, 11u32, 12u32, 13u32, 14u32, 15u32] {
         assert fo_refused_in(env, fo_op("c_symbol:sym", [], idx, false), ForeignAt.Op, ForeignNeed.Address)
+    }
+    // A constant's address is a `Ptr<T>`: not a `MutPtr<T>`, which could write it, nor a `CFn<F>`.
+    let words: Vec<blood.StaticItem> = [blood.StaticItem.Word { value: 7 }]
+    let fixed = blood.ffi_binding_spell(blood.FfiBinding.Address, blood.ffi_static_symbol(blood.c_link_spell("T", blood.CLink { constant: true }), words))
+    let writable = blood.ffi_binding_spell(blood.FfiBinding.Address, blood.ffi_static_symbol("T", words))
+    let reason = foreign_need_text(ForeignNeed.Constant)
+    assert reason.contains("read-only") && reason.contains("std.ffi.Ptr<T>")
+    for idx in 4u32..10 {
+        assert fo_derive_in(env, fo_op(writable, [], idx, false))?.kind is compiler.FfiKind.Address
+        if idx == 4 || idx == 8 { assert fo_derive_in(env, fo_op(fixed, [], idx, false))?.kind is compiler.FfiKind.Address }
+        else { assert fo_refused_in(env, fo_op(fixed, [], idx, false), ForeignAt.Op, ForeignNeed.Constant) }
+    }
+    // The declaration alone decides it, for a table only C reads, in any realm: any other result is refused too.
+    for idx in 0u32..12 {
+        let op = fo_op(fixed, [], idx, false)
+        env.sigs[0] = blood.Sig { node: blood.SigNode.Service { origin: fo_origin(1), ops: [fo_op(writable, [], 5, false), op], foreign: true }, ..env.sigs[0].clone() }
+        for trust in [blood.PackageTrust.User, blood.PackageTrust.Std] {
+            let why: str = try { check_foreign_service_sigs_c_abi(env, 0, env.sigs[0], "tables.blood", "tables.T", .Some(trust))?; "" } catch {
+                blood.Rejected { diags } => match diags[0].args[0] { blood.DiagArg.Word { text } => text.clone(), _ => "?" }
+            }
+            assert (why == "") == (idx == 4 || idx == 8 || idx == 10) && (why == "" || why.contains(reason))
+        }
     }
 }
 

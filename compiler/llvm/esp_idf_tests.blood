@@ -89,6 +89,43 @@ test "only esp32 takes a section, and the refusal names what asked" {
     }
 }
 
+/// `weak constant` is the whole contract: `constant` puts it in `.rodata.<name>`, and `weak`, without
+/// `_odr`, keeps LLVM from folding a load that C's own definition would answer differently.
+test "a constant C static is a weak LLVM constant, zeros and symbols included, and plain ones stay writable" {
+    let words: Vec<blood.StaticItem> = [blood.StaticItem.Word { value: 7u32 }, blood.StaticItem.Symbol { name: "esp_random" }]
+    let zeros: Vec<blood.StaticItem> = [blood.StaticItem.Word { value: 0u32 }]
+    let fixed = blood.CLink { constant: true }
+    let .Some(t) = c_static_row(blood.ffi_static_symbol(blood.c_link_spell("t", fixed), words)) else { assert false; return }
+    assert t.key == "@t" && t.text == "@t = weak constant [2 x i32] [i32 7, i32 ptrtoint (ptr @esp_random to i32)], align 8\n"
+    let .Some(z) = c_static_row(blood.ffi_static_symbol(blood.c_link_spell("z", fixed), zeros)) else { assert false; return }
+    assert z.text == "@z = weak constant [1 x i32] zeroinitializer, align 8\n"
+    let .Some(w) = c_static_row(blood.ffi_static_symbol("t", words)) else { assert false; return }
+    assert w.text == "@t = weak global [2 x i32] [i32 7, i32 ptrtoint (ptr @esp_random to i32)], align 8\n"
+}
+
+test "a constant C static is refused where memory isn't read-only, no C links it, or an address is wider than a word" {
+    let fixed = blood.CLink { constant: true }
+    let words = blood.ffi_static_symbol(blood.c_link_spell("t", fixed), [blood.StaticItem.Word { value: 7u32 }])
+    let address = blood.ffi_static_symbol(blood.c_link_spell("t", fixed), [blood.StaticItem.Symbol { name: "f" }])
+    let writable = blood.ffi_static_symbol("t", [blood.StaticItem.Word { value: 7u32 }])
+    for p in TARGET_PROFILES {
+        assert c_static_refusal(p.target, writable) is .None
+        let why = c_static_refusal(p.target, words) ?? ""
+        match p.obj_format {
+            ObjFormat.Elf | ObjFormat.MachO => assert why == ""
+            ObjFormat.Wasm => assert why.contains("no read-only memory")
+            ObjFormat.Coff => assert why.contains("Windows")
+        }
+        assert (c_static_refusal(p.target, address) is .None) == target_is_esp_idf(p.target)
+    }
+    assert (c_static_refusal(.Aarch64Linux, address) ?? "").contains("32-bit words")
+    let ir: str = ""
+    let refused = try { push_c_statics_ir(mut ir, .Wasm32Unknown, [words.clone()])?; "" } catch { BodyGap { reason } => reason }
+    assert refused.contains("no read-only memory") && ir == ""
+    push_c_statics_ir(mut ir, .XtensaEsp32, [words, address.replace("t$$link", "u$$link")])?
+    assert ir.contains("@t = weak constant [1 x i32] [i32 7], align 8") && ir.contains("@u = weak constant") && ir.contains("@f = external global i8")
+}
+
 test "an asm template names only its own operands and can't end its string" {
     assert blood.asm_template_ok("rsr.prid %0", 1u64)
     assert blood.asm_template_ok("memw ; mov %0, %3 ; s32c1i %0, %1, 0", 4u64)

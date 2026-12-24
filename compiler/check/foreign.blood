@@ -48,6 +48,8 @@ pub enum ForeignNeed {
     /// `@c_symbol("name")`: the address of C function `name`, a `CFn<F>` with no parameters and
     /// no `fails` row.
     Address,
+    /// `@c_static(.., const: true)`: read-only data, whose address only a `Ptr<T>` holds.
+    Constant,
     /// `@ptr`: a `[T]`, `mut [T]` or `Option` of one, its elements flat, crossing as one pointer.
     SlicePtr,
     /// A fixed-size array `[T; N]` parameter, which cannot cross C ABI directly.
@@ -154,6 +156,9 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
     let address = binding is blood.FfiBinding.Address
     if address && !foreign_address_holder(env, row, sig.types, op.ret) {
         fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
+    }
+    if address && blood.c_link_of(symbol).constant && !foreign_const_holder(env, row, sig.types, op.ret) {
+        fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Constant }
     }
     let ret = c_abi_ret_seen(env, row, sig.types, op.ret, CrossingDir.Extern, 0, mut seen)?
     if cb_forwards && op.fails.len() == 0 { fail ForeignRefused { at: ForeignAt.Failure, need: ForeignNeed.Callback } }

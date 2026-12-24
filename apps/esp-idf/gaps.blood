@@ -136,7 +136,7 @@ priv fn note(k: Kind) -> (str, str) {
         Kind.MutZero => ("`esp_timer/src/esp_timer.c:88`", "**New:** `@c_static(\"s_ctx\", init: [0; 16])`, which is one linker symbol: two ports must not reuse a name.")
         Kind.MutInit => ("`esp_driver_uart/src/uart.c:207`", "**New:** `@c_static`, with words and symbol addresses in `init`.")
         Kind.MutExported => ("`esp_wifi/esp32/esp_adapter.c:623`", "**New:** `@c_static`, under the name C exports.")
-        Kind.ConstExported => ("`soc/esp32/gpio_periph.c:10`", "**Partly.** `@c_static` exports the words, but in RAM. A `const: true` argument would put them in flash.")
+        Kind.ConstExported => ("`soc/esp32/gpio_periph.c:10`", "**New:** `@c_static(.., const: true)`, in flash. Fields below 32 bits are packed into words by hand, and a string it points at is a table of its own. Two can't be written: one holds an address plus an offset, one an address off a word.")
         Kind.IntrAlloc => ("`esp_driver_uart/src/uart.c:1880`", "**Works.** An `@export` is an ordinary C function, so its address goes to `esp_intr_alloc`.")
         Kind.Tls => ("", "Blood's runtime has its own thread-locals. A program can't declare one.")
         Kind.Atomic => ("`esp_driver_gptimer/src/gptimer.c:346`", "**Works** on Blood's own `Atomic<T>`. For a word in a C struct a port uses `@asm`, because `std.rt`'s raw atomics are closed to packages.")
