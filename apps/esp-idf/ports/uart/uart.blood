@@ -1,0 +1,1794 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_uart/src/uart.c, with parts of
+// components/hal/esp32/include/hal/uart_ll.h.
+
+/// The UART driver: every function `components/esp_driver_uart/src/uart.c` exports on the ESP32, and its
+/// interrupt handler. The two FIFOs are filled and emptied by IDF's `uart_hal_iram.c`, which this calls as C
+/// does; what the hardware layer's macros would have inlined is written out here.
+///
+/// A port has a context, a static that is always there, and a driver object once it is installed. Both are
+/// this file's own, so every field here is a word, C's `bool`s and bytes included. What a task and the
+/// interrupt both change is changed inside the port's critical section.
+///
+/// With `CONFIG_UART_ISR_IN_IRAM` the handler runs while the flash cache is off: it, the function that fills
+/// the transmit FIFO and [[clear_intr_status]] go to IRAM by `linker.lf`, and what else they need from this file
+/// is inlined into them. `layout.c` holds gcc to the numbers below.
+namespace uart;
+
+priv const PORTS: u32 = 3
+priv const FIFO: i32 = 128
+
+/// One port's part of `uart_context`, by byte offset. `HAL` is a `uart_hal_context_t`: the address of the
+/// port's registers.
+priv const LOCK: u32 = 0
+priv const HAL: u32 = 4
+priv const MUX: u32 = 8
+priv const POWERED: u32 = 16
+priv const TX_PIN: u32 = 20
+priv const RX_PIN: u32 = 24
+priv const RTS_PIN: u32 = 28
+priv const CTS_PIN: u32 = 32
+priv const RESERVED: u32 = 36
+priv const CONTEXT_BYTES: u32 = 44
+
+/// The driver object.
+priv const PORT: u32 = 0
+priv const QUEUE_SIZE: u32 = 4
+priv const INTR: u32 = 8
+priv const MODE: u32 = 12
+priv const COLLISION: u32 = 16
+priv const ALWAYS_TIMEOUT: u32 = 20
+/// Bytes in the receive ring buffer.
+priv const BUFFERED: u32 = 24
+/// Set while the bytes in `STASH` have no room there.
+priv const RX_FULL: u32 = 28
+priv const STASH: u32 = 32
+priv const STASHED: u32 = 36
+/// The receive interrupts the user wants on, whether or not they are while the buffer is full.
+priv const WANTED: u32 = 40
+/// `uart_pat_rb_t`: a ring of the positions where the pattern was found.
+priv const PATTERN_WRITE: u32 = 44
+priv const PATTERN_READ: u32 = 48
+priv const PATTERN_LENGTH: u32 = 52
+priv const PATTERNS: u32 = 56
+priv const TX_BYTES: u32 = 60
+/// A task waits for room in the FIFO, as there is no transmit buffer.
+priv const TX_WAITING: u32 = 64
+priv const TX_AT: u32 = 68
+priv const TX_ITEM: u32 = 72
+priv const TX_LEFT: u32 = 76
+priv const TX_ITEM_LEFT: u32 = 80
+priv const BREAK_WANTED: u32 = 84
+priv const BREAK_LENGTH: u32 = 88
+priv const BREAKING: u32 = 92
+priv const ON_SELECT: u32 = 96
+priv const EVENTS: u32 = 100
+priv const RX_RING: u32 = 104
+priv const TX_RING: u32 = 108
+priv const RX_MUTEX: u32 = 112
+priv const TX_MUTEX: u32 = 116
+priv const TX_ROOM: u32 = 120
+priv const TX_DONE: u32 = 124
+priv const BREAK_DONE: u32 = 128
+priv const PM_LOCK: u32 = 132
+priv const OBJECT_BYTES: u32 = 136
+
+/// `uart_mode_t`.
+priv const PLAIN: u32 = 0
+priv const HALF_DUPLEX: u32 = 1
+priv const COLLISION_DETECT: u32 = 3
+priv const APP_CONTROL: u32 = 4
+
+/// `uart_event_type_t`.
+priv const DATA: u32 = 0
+priv const BREAK: u32 = 1
+priv const BUFFER_FULL: u32 = 2
+priv const FIFO_OVERFLOW: u32 = 3
+priv const FRAME_ERROR: u32 = 4
+priv const PARITY_ERROR: u32 = 5
+priv const DATA_BREAK: u32 = 6
+priv const PATTERN: u32 = 7
+priv const NO_EVENT: u32 = 8
+
+/// `uart_select_notif_t`.
+priv const READABLE: u32 = 0
+priv const WRITABLE: u32 = 1
+priv const FAILED: u32 = 2
+
+/// `uart_intr_t`.
+priv const INTR_RX_FULL: u32 = 1 << 0
+priv const INTR_TX_EMPTY: u32 = 1 << 1
+priv const INTR_PARITY: u32 = 1 << 2
+priv const INTR_FRAME: u32 = 1 << 3
+priv const INTR_OVERFLOW: u32 = 1 << 4
+priv const INTR_BREAK: u32 = 1 << 7
+priv const INTR_RX_TIMEOUT: u32 = 1 << 8
+priv const INTR_BREAK_DONE: u32 = 1 << 12
+priv const INTR_BREAK_IDLE: u32 = 1 << 13
+priv const INTR_TX_DONE: u32 = 1 << 14
+priv const INTR_RS485_PARITY: u32 = 1 << 15
+priv const INTR_RS485_FRAME: u32 = 1 << 16
+priv const INTR_RS485_CLASH: u32 = 1 << 17
+priv const INTR_PATTERN: u32 = 1 << 18
+priv const INTR_RX: u32 = INTR_RX_FULL | INTR_RX_TIMEOUT
+priv const INTR_RS485: u32 = INTR_RS485_PARITY | INTR_RS485_FRAME | INTR_RS485_CLASH
+priv const INTR_ALL: u32 = 0x7_FFFF
+
+/// A port's registers.
+priv const RAW: u32 = 0x04
+priv const ACTIVE: u32 = 0x08
+priv const ENABLE: u32 = 0x0C
+priv const CLEAR: u32 = 0x10
+priv const DIVIDER: u32 = 0x14
+priv const STATUS: u32 = 0x1C
+priv const CONF0: u32 = 0x20
+priv const CONF1: u32 = 0x24
+priv const PATTERN_CHAR: u32 = 0x54
+priv const RX_POINTERS: u32 = 0x60
+priv const CONF0_RTS: u32 = 1 << 6
+priv const CONF0_FROM_APB: u32 = 1 << 27
+
+/// `DEFAULT`s of the driver, and the most a register takes.
+priv const EMPTY_THRESHOLD: i32 = 10
+priv const FULL_THRESHOLD: u32 = 120
+priv const TIMEOUT_THRESHOLD: u32 = 10
+priv const PATTERN_QUEUE: u32 = 10
+priv const MOST_THRESHOLD: i32 = 0x7F
+priv const MOST_IDLE: i32 = 0xFF_FFFF
+priv const MOST_TX_IDLE: u32 = 0x3FF
+priv const LEAST_WAKEUP: i32 = 3
+priv const MOST_WAKEUP: i32 = 0x3FF
+
+/// `soc_module_clk_t`.
+priv const CLOCK_APB: u32 = 4
+priv const CLOCK_REF_TICK: u32 = 11
+priv const PM_APB_FREQ_MAX: u32 = 1
+
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+
+/// `UART_MALLOC_CAPS`.
+priv const CAPS: u32 = if sdkconfig.UART_ISR_IN_IRAM != 0 { 0x804 } else { 0x1000 }
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+
+priv const PADS: i32 = 40
+priv const VALID: u64 = 0xFF_0EFF_FFFF
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const FUNCTION_GPIO: u32 = 2
+priv const ALWAYS_HIGH: u32 = 0x38
+priv const ALWAYS_LOW: u32 = 0x30
+priv const KEEP_SLEEP_CONFIG: bool = sdkconfig.ESP_SLEEP_GPIO_RESET_WORKAROUND != 0 || sdkconfig.PM_SLP_DISABLE_GPIO != 0
+
+/// `ESP_FAIL` and `ESP_ERR_TIMEOUT`.
+priv const FAIL: i32 = -1
+priv const TIMEOUT: i32 = 0x107
+
+priv extern service Data {
+    /// `uart_context`, 11 words a port: no pins, the port's registers and a free spinlock.
+    @c_static("blood_uart_context", init: [
+        0, 0x3FF4_0000, 0xB33F_FFFF, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0,
+        0, 0x3FF5_0000, 0xB33F_FFFF, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0,
+        0, 0x3FF6_E000, 0xB33F_FFFF, 0, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0]) fn contexts() -> std.ffi.MutPtr<u32>;
+    /// `p_uart_obj`.
+    @c_static("blood_uart_objects", init: [0; 3]) fn objects() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_uart_select_lock", init: [0xB33F_FFFF, 0]) fn select_lock() -> std.ffi.MutPtr<u32>;
+    /// The handler's `pat_flg`, one for all ports: a pattern came while the buffer was full.
+    @c_static("blood_uart_pattern_missed", init: [0]) fn pattern_missed() -> std.ffi.MutPtr<u32>;
+    @c_symbol("uart_periph_signal") fn signals() -> std.ffi.Ptr<u32>;
+    @c_symbol("uart_rx_intr_handler_default") fn handler() -> std.ffi.CFn<u64>;
+}
+
+/// This file's own functions that others in it call.
+priv extern service Shared {
+    fn fill(port: u32, from: u32, bytes: u32) -> u32 = "uart_enable_tx_write_fifo";
+    fn enable_intr(port: u32, mask: u32) -> i32 = "uart_enable_intr_mask";
+    fn disable_intr(port: u32, mask: u32) -> i32 = "uart_disable_intr_mask";
+    fn enable_tx_intr(port: u32, enable: i32, threshold: i32) -> i32 = "uart_enable_tx_intr";
+    fn baud_rate(port: u32, mut out: Count) -> i32 = "uart_get_baudrate";
+    fn pattern_queue(port: u32, length: u32) -> i32 = "uart_pattern_queue_reset";
+    fn configure_intr(port: u32, config: IntrConfig) -> i32 = "uart_intr_config";
+    fn delete(port: u32) -> i32 = "uart_driver_delete";
+}
+
+/// `uart_hal.c` and `uart_hal_iram.c`. Each takes the address of the port's `HAL`.
+priv extern service Hal {
+    fn init(hal: u32, port: u32) = "uart_hal_init";
+    fn get_clock(hal: u32, out: u32) = "uart_hal_get_sclk";
+    fn get_baud_rate(hal: u32, out: u32, clock: u32) = "uart_hal_get_baudrate";
+    fn set_bits(hal: u32, bits: u32) = "uart_hal_set_data_bit_num";
+    fn get_bits(hal: u32, out: u32) = "uart_hal_get_data_bit_num";
+    fn set_stop(hal: u32, stop: u32) = "uart_hal_set_stop_bits";
+    fn get_stop(hal: u32, out: u32) = "uart_hal_get_stop_bits";
+    fn set_parity(hal: u32, parity: u32) = "uart_hal_set_parity";
+    fn get_parity(hal: u32, out: u32) = "uart_hal_get_parity";
+    fn set_flow(hal: u32, control: u32, threshold: u8) = "uart_hal_set_hw_flow_ctrl";
+    fn get_flow(hal: u32, out: u32) = "uart_hal_get_hw_flow_ctrl";
+    fn set_soft_flow(hal: u32, mut control: SoftFlow, on: bool) = "uart_hal_set_sw_flow_ctrl";
+    fn set_pattern(hal: u32, mut pattern: Pattern) = "uart_hal_set_at_cmd_char";
+    fn set_tx_idle(hal: u32, bits: u16) = "uart_hal_set_tx_idle_num";
+    fn set_dtr(hal: u32, level: i32) = "uart_hal_set_dtr";
+    fn set_full(hal: u32, threshold: u32) = "uart_hal_set_rxfifo_full_thr";
+    fn set_empty(hal: u32, threshold: u32) = "uart_hal_set_txfifo_empty_thr";
+    fn set_wakeup(hal: u32, threshold: u32) = "uart_hal_set_wakeup_thrd";
+    fn get_wakeup(hal: u32, out: u32) = "uart_hal_get_wakeup_thrd";
+    fn set_mode(hal: u32, mode: u32) = "uart_hal_set_mode";
+    fn has_hardware_rts(hal: u32) -> bool = "uart_hal_is_hw_rts_en";
+    fn invert(hal: u32, mask: u32) = "uart_hal_inverse_signal";
+    fn loop_back(hal: u32, on: bool) = "uart_hal_set_loop_back";
+    fn set_timeout(hal: u32, symbols: u8) = "uart_hal_set_rx_timeout";
+    fn most_timeout(hal: u32) -> u16 = "uart_hal_get_max_rx_timeout_thrd";
+    fn reset_tx(hal: u32) = "uart_hal_txfifo_rst";
+    fn reset_rx(hal: u32) = "uart_hal_rxfifo_rst";
+    fn send_break(hal: u32, bits: u32) = "uart_hal_tx_break";
+    fn write(hal: u32, from: u32, bytes: u32, mut written: Count) = "uart_hal_write_txfifo";
+    fn read(hal: u32, to: u32, mut bytes: Count) = "uart_hal_read_rxfifo";
+}
+
+/// A number a C function leaves in its caller's variable, and FreeRTOS's `BaseType_t` that says a task woke.
+@repr(C) @derive(Copy)
+pub struct Count { value: i32 }
+/// `uart_event_t`: `timed_out` is a `bool`, and the bytes after it are padding.
+@repr(C) @derive(Copy)
+pub struct Event { kind: u32, bytes: u32, timed_out: u32 }
+/// `uart_tx_data_t`: what goes into the transmit buffer in front of a write's bytes.
+@repr(C) @derive(Copy)
+pub struct Heading { kind: u32, break_bits: i32, bytes: u32 }
+/// `uart_at_cmd_t`: `what` holds the character and, above it, how many.
+@repr(C) @derive(Copy)
+pub struct Pattern { what: u32, gap: u32, before: u32, after: u32 }
+/// `uart_sw_flowctrl_t`: the XON and XOFF characters, then their thresholds.
+@repr(C) @derive(Copy)
+pub struct SoftFlow { characters_and_thresholds: u32 }
+/// `uart_intr_config_t`: `thresholds` holds the receive timeout, the transmit FIFO's and the receive FIFO's.
+@repr(C) @derive(Copy)
+pub struct IntrConfig { mask: u32, thresholds: u32 }
+/// `uart_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { baud: u32, bits: u32, parity: u32, stop: u32, flow: u32, flow_threshold: u32, clock: u32, flags: u32 }
+
+priv extern service Driver {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    /// `DPORT_REG_READ` with both cores running.
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn clock_hertz(source: u32, precision: u32, mut hertz: Count) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn clock_hertz_to(source: u32, precision: u32, out: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn clock_enable(source: u32, on: bool) -> i32 = "esp_clk_tree_enable_src";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn pm_create(kind: u32, arg: i32, name: std.ffi.CStr, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn ticks() -> u32 = "xTaskGetTickCount";
+    fn delay_us(us: u32) = "esp_rom_delay_us";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn two_numbers(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32) = "esp_log_write";
+}
+
+priv extern service Pin {
+    fn select(pad: i32, function: u32) -> i32 = "gpio_func_sel";
+    fn output_off(pad: i32) -> i32 = "gpio_output_disable";
+    fn input_on(pad: i32) -> i32 = "gpio_input_enable";
+    fn pull_up(pad: i32) -> i32 = "gpio_pullup_en";
+    fn sleep_config_on(pad: i32) -> i32 = "gpio_sleep_sel_en";
+    fn sleep_config_off(pad: i32) -> i32 = "gpio_sleep_sel_dis";
+    fn direct_out(pad: u8, function: i32, enable_inverted: bool) = "gpio_iomux_out";
+    fn direct_in(pad: i32, signal: u32) = "gpio_iomux_in";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+    fn connect_out(pad: i32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+    fn reserve(pads: u64) -> u64 = "esp_gpio_reserve";
+    fn revoke(pads: u64) -> u64 = "esp_gpio_revoke";
+}
+
+priv extern service Queue {
+    fn create(length: i32, bytes: u32, caps: u32) -> u32 = "xQueueCreateWithCaps";
+    fn delete(queue: u32) = "vQueueDeleteWithCaps";
+    fn room(queue: u32) -> u32 = "uxQueueSpacesAvailable";
+    fn send_from_isr(queue: u32, event: Event, mut woken: Count, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn create_semaphore(most: u32, first: u32, kind: u8, caps: u32) -> u32 = "xSemaphoreCreateGenericWithCaps";
+    fn delete_semaphore(semaphore: u32) = "vSemaphoreDeleteWithCaps";
+    fn give_from_isr(semaphore: u32, mut woken: Count) -> i32 = "xQueueGiveFromISR";
+}
+priv const BINARY_SEMAPHORE: u8 = 3
+
+priv extern service Ring {
+    fn create(bytes: i32, kind: u32, caps: u32) -> u32 = "xRingbufferCreateWithCaps";
+    fn delete(ring: u32) = "vRingbufferDeleteWithCaps";
+    fn most(ring: u32) -> u32 = "xRingbufferGetMaxItemSize";
+    fn send(ring: u32, from: u32, bytes: u32, ticks: u32) -> i32 = "xRingbufferSend";
+    fn send_heading(ring: u32, heading: Heading, bytes: u32, ticks: u32) -> i32 = "xRingbufferSend";
+    fn send_from_isr(ring: u32, from: u32, bytes: u32, mut woken: Count) -> i32 = "xRingbufferSendFromISR";
+    fn receive(ring: u32, mut bytes: Count, ticks: u32) -> u32 = "xRingbufferReceive";
+    fn receive_up_to(ring: u32, mut bytes: Count, ticks: u32, most: u32) -> u32 = "xRingbufferReceiveUpTo";
+    fn receive_from_isr(ring: u32, mut bytes: Count) -> u32 = "xRingbufferReceiveFromISR";
+    fn return_item(ring: u32, item: u32) = "vRingbufferReturnItem";
+    fn return_from_isr(ring: u32, item: u32, mut woken: Count) = "vRingbufferReturnItemFromISR";
+}
+priv const RING_ITEMS: u32 = 0
+priv const RING_BYTES: u32 = 2
+
+priv extern service Callback { @indirect fn on_select(callback: u64, port: u32, what: u32, mut woken: Count); }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"uart", func, line, text)
+    code
+}
+priv const BAD_PORT: std.ffi.CStr = c"uart_num error"
+priv const NO_DRIVER: std.ffi.CStr = c"uart driver error"
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// The port's context, and its driver object or 0.
+@inline(always) @overflow(wrap)
+priv fn context(port: u32) -> u32 needs { Data } { Data.contexts().raw().to_u32() + CONTEXT_BYTES * port }
+@inline(always) @overflow(wrap)
+priv fn object(port: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.objects().raw().to_u32() + 4 * port) }
+@inline(always)
+priv fn select_lock() -> u32 needs { Data } { Data.select_lock().raw().to_u32() }
+
+/// The port's critical section, as a task enters it, and as an interrupt or either does.
+@inline(always) @overflow(wrap)
+priv fn enter(port: u32) needs { Data, idf.Rtos } { idf.enter_from_task(context(port) + MUX) }
+@inline(always) @overflow(wrap)
+priv fn exit(port: u32) needs { Data, idf.Rtos } { idf.exit_from_task(context(port) + MUX) }
+@inline(always) @overflow(wrap)
+priv fn enter_isr(port: u32) needs { Data, idf.Rtos } { idf.enter(context(port) + MUX) }
+@inline(always) @overflow(wrap)
+priv fn exit_isr(port: u32) needs { Data, idf.Rtos } { idf.exit(context(port) + MUX) }
+
+@inline(always) @overflow(wrap)
+priv fn hal(port: u32) -> u32 needs { Data } { context(port) + HAL }
+/// The address of one of a port's registers.
+@inline(always) @overflow(wrap)
+priv fn reg(port: u32, register: u32) -> u32 needs { std.Unsafe, Data } { idf.load(hal(port)) + register }
+
+@inline(always)
+priv fn intr_clear(port: u32, mask: u32) needs { std.Unsafe, Data } { idf.reg_write(reg(port, CLEAR), mask) }
+@inline(always)
+priv fn intr_on(port: u32, mask: u32) needs { std.Unsafe, Data } { idf.reg_set(reg(port, ENABLE), mask) }
+@inline(always)
+priv fn intr_off(port: u32, mask: u32) needs { std.Unsafe, Data } { idf.reg_clear(reg(port, ENABLE), mask) }
+@inline(always)
+priv fn rts(port: u32, high: bool) needs { std.Unsafe, Data } { idf.reg_field(reg(port, CONF0), CONF0_RTS, if high { CONF0_RTS } else { 0 }) }
+
+/// `uart_ll_is_tx_idle`: nothing in the FIFO, and nothing going out.
+@inline(always)
+priv fn tx_idle(port: u32) -> bool needs { std.Unsafe, Data } { idf.reg_read(reg(port, STATUS)) & (0xFF << 16 | 15 << 24) == 0 }
+
+/// `uart_ll_get_rxfifo_len`. The count in the status register may be wrong (erratum UART-3.17), so the length
+/// is the distance between the two pointers into the FIFO's memory; the count only tells full from empty.
+@inline(always) @overflow(wrap)
+priv fn rx_length(port: u32) -> i32 needs { std.Unsafe, Data } {
+    let count = idf.reg_read(reg(port, STATUS)) & 0xFF
+    let pointers = idf.reg_read(reg(port, RX_POINTERS))
+    let (from, to) = (pointers >> 2 & 0x7FF, pointers >> 13 & 0x7FF)
+    if to > from { return (to - from).to_i32() }
+    if to < from { return (to + 128 - from).to_i32() }
+    if count > 0 { 128 } else { 0 }
+}
+
+/// The bit of the port in both of the system's registers, for its clock and for its reset.
+@inline
+priv fn port_bit(port: u32) -> u32 { if port == 0 { 1 << 2 } else if port == 1 { 1 << 5 } else { 1 << 23 } }
+
+@inline
+priv fn dport_read(at: u32) -> u32 needs { std.Unsafe, Driver } { if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(at) } else { Driver.dport_read(at) } }
+
+/// Turns the port's clock on or off, once. The console's port has been running since the bootloader: it is
+/// not reset, and never turned off.
+@overflow(wrap)
+priv fn power(port: u32, on: bool) needs { std.Unsafe, Data, Driver } {
+    let c = context(port)
+    let console = port == sdkconfig.ESP_CONSOLE_UART_NUM
+    Driver.lock(c + LOCK)
+    if get(c, POWERED) != (if on { 1 } else { 0 }) {
+        if on || !console {
+            Driver.rcc_enter()
+            idf.reg_write(CLOCK_ENABLE, dport_read(CLOCK_ENABLE) & ~port_bit(port) | (if on { port_bit(port) } else { 0 }))
+            Driver.rcc_exit()
+        }
+        if on && !console {
+            Driver.rcc_enter()
+            idf.reg_write(CLOCK_RESET, dport_read(CLOCK_RESET) | port_bit(port))
+            idf.reg_write(CLOCK_RESET, dport_read(CLOCK_RESET) & ~port_bit(port))
+            Driver.rcc_exit()
+        }
+        set(c, POWERED, if on { 1 } else { 0 })
+    }
+    Driver.unlock(c + LOCK)
+}
+
+@export("uart_get_sclk_freq")
+pub fn get_sclk_freq(source: u32, out: u32) -> i32 { provide { Driver } { Driver.clock_hertz_to(source, 0, out) } }
+
+@export("uart_set_word_length")
+pub fn set_word_length(port: u32, bits: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_word_length", 304, BAD_PORT) }
+        if bits >= 4 { return refuse(FAIL, c"uart_set_word_length", 305, c"data bit error") }
+        enter(port)
+        Hal.set_bits(hal(port), bits)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_word_length")
+pub fn get_word_length(port: u32, out: u32) -> i32 {
+    provide { Data, Hal, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_word_length", 314, BAD_PORT) }
+        Hal.get_bits(hal(port), out)
+        idf.OK
+    }
+}
+
+@export("uart_set_stop_bits")
+pub fn set_stop_bits(port: u32, stop: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_stop_bits", 321, BAD_PORT) }
+        if stop >= 4 { return refuse(FAIL, c"uart_set_stop_bits", 322, c"stop bit error") }
+        enter(port)
+        Hal.set_stop(hal(port), stop)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_stop_bits")
+pub fn get_stop_bits(port: u32, out: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_stop_bits", 331, BAD_PORT) }
+        enter(port)
+        Hal.get_stop(hal(port), out)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_parity")
+pub fn set_parity(port: u32, parity: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_parity", 340, BAD_PORT) }
+        enter(port)
+        Hal.set_parity(hal(port), parity)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_parity")
+pub fn get_parity(port: u32, out: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_parity", 349, BAD_PORT) }
+        enter(port)
+        Hal.get_parity(hal(port), out)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_ll_set_baudrate`: the clock's divider in sixteenths, written as its whole part and the rest. False
+/// for a rate too slow for it.
+@overflow(wrap)
+priv fn divide(port: u32, baud: u32, hertz: u32) -> bool needs { std.Unsafe, Data } {
+    if baud == 0 { return false }
+    let divider = (hertz << 4) / baud
+    if divider >> 4 > 0xF_FFFF { return false }
+    idf.reg_field(reg(port, DIVIDER), 0xF_FFFF, divider >> 4)
+    idf.reg_field(reg(port, DIVIDER), 15 << 20, divider << 20)
+    true
+}
+
+/// `uart_hal_get_sclk`: which clock the port runs from.
+@inline
+priv fn source_of(port: u32) -> u32 needs { std.Unsafe, Data } { if idf.reg_read(reg(port, CONF0)) & CONF0_FROM_APB != 0 { CLOCK_APB } else { CLOCK_REF_TICK } }
+
+@export("uart_set_baudrate")
+pub fn set_baudrate(port: u32, baud: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_baudrate", 358, BAD_PORT) }
+        let hertz = Count { value: 0 }
+        let e = Driver.clock_hertz(source_of(port), 0, mut hertz)
+        if e != idf.OK { return refuse(e, c"uart_set_baudrate", 364, c"Invalid src_clk") }
+        enter(port)
+        let done = divide(port, baud, hertz.value.to_u32())
+        exit(port)
+        if !done { return refuse(FAIL, c"uart_set_baudrate", 379, c"baud rate unachievable") }
+        idf.OK
+    }
+}
+
+@export("uart_get_baudrate")
+pub fn get_baudrate(port: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_baudrate", 385, BAD_PORT) }
+        let hertz = Count { value: 0 }
+        let e = Driver.clock_hertz(source_of(port), 0, mut hertz)
+        if e != idf.OK { return refuse(e, c"uart_get_baudrate", 391, c"Invalid src_clk") }
+        enter(port)
+        Hal.get_baud_rate(hal(port), out, hertz.value.to_u32())
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_line_inverse")
+pub fn set_line_inverse(port: u32, mask: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_line_inverse", 401, BAD_PORT) }
+        enter(port)
+        Hal.invert(hal(port), mask)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_sw_flow_ctrl")
+@overflow(wrap)
+pub fn set_sw_flow_ctrl(port: u32, on: bool, resume_at: u8, stop_at: u8) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_sw_flow_ctrl", 410, BAD_PORT) }
+        if resume_at >= 128 { return refuse(FAIL, c"uart_set_sw_flow_ctrl", 411, c"rx flow xon thresh error") }
+        if stop_at >= 128 { return refuse(FAIL, c"uart_set_sw_flow_ctrl", 412, c"rx flow xoff thresh error") }
+        // XON is 0x11 and XOFF 0x13.
+        let control = SoftFlow { characters_and_thresholds: 0x1311 | resume_at.to_u32() << 16 | stop_at.to_u32() << 24 }
+        enter(port)
+        Hal.set_soft_flow(hal(port), mut control, on)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_hw_flow_ctrl")
+pub fn set_hw_flow_ctrl(port: u32, control: u32, threshold: u8) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_hw_flow_ctrl", 427, BAD_PORT) }
+        if threshold >= 128 { return refuse(FAIL, c"uart_set_hw_flow_ctrl", 428, c"rx flow thresh error") }
+        if control >= 4 { return refuse(FAIL, c"uart_set_hw_flow_ctrl", 429, c"hw_flowctrl mode error") }
+        enter(port)
+        Hal.set_flow(hal(port), control, threshold)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_hw_flow_ctrl")
+pub fn get_hw_flow_ctrl(port: u32, out: u32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_hw_flow_ctrl", 438, BAD_PORT) }
+        enter(port)
+        Hal.get_flow(hal(port), out)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_clear_intr_status")
+pub fn clear_intr_status(port: u32, mask: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log, idf.Early } {
+        if port >= PORTS {
+            idf.refused_isr(c"uart", c"uart_clear_intr_status", 447, c"uart_num error")
+            return FAIL
+        }
+        intr_clear(port, mask)
+        idf.OK
+    }
+}
+
+/// Turns interrupts on, and remembers that the user wants them: the driver turns the receive ones off by
+/// itself while its buffer is full.
+@export("uart_enable_intr_mask")
+pub fn enable_intr_mask(port: u32, mask: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_enable_intr_mask", 454, BAD_PORT) }
+        enter(port)
+        set(object(port), WANTED, get(object(port), WANTED) | mask)
+        intr_clear(port, mask)
+        intr_on(port, mask)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_reenable_intr_mask`: turns on those of the interrupts that the user wants.
+priv fn restore_intr(port: u32, mask: u32) needs { std.Unsafe, Data, idf.Rtos } {
+    enter(port)
+    let wanted = get(object(port), WANTED) & mask
+    intr_clear(port, wanted)
+    intr_on(port, wanted)
+    exit(port)
+}
+
+@export("uart_disable_intr_mask")
+pub fn disable_intr_mask(port: u32, mask: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_disable_intr_mask", 492, BAD_PORT) }
+        enter(port)
+        set(object(port), WANTED, get(object(port), WANTED) & ~mask)
+        intr_off(port, mask)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_pattern_enqueue`: adds a position to the ring, which holds one fewer than its length.
+@inline(always) @overflow(wrap)
+priv fn add_pattern(driver: u32, position: i32) needs { std.Unsafe, idf.Log, idf.Early } {
+    let write = get(driver, PATTERN_WRITE)
+    let next = if (write + 1).to_i32() >= get(driver, PATTERN_LENGTH).to_i32() { 0 } else { write + 1 }
+    if next == get(driver, PATTERN_READ) {
+        if sdkconfig.UART_ISR_IN_IRAM == 0 { idf.early_warn(c"uart", c"Fail to enqueue pattern position, pattern queue is full.") }
+        return
+    }
+    idf.store_i32(get(driver, PATTERNS) + 4 * write, position)
+    set(driver, PATTERN_WRITE, next)
+}
+
+@inline @overflow(wrap)
+priv fn after(driver: u32, at: u32) -> u32 needs { std.Unsafe } { if (at + 1).to_i32() >= get(driver, PATTERN_LENGTH).to_i32() { 0 } else { at + 1 } }
+
+/// `uart_pattern_queue_update`: `bytes` have left the ring buffer, so each position moves down by that many,
+/// and those that left with them go.
+@overflow(wrap)
+priv fn move_patterns(driver: u32, bytes: i32) needs { std.Unsafe } {
+    let at = get(driver, PATTERN_READ)
+    while at != get(driver, PATTERN_WRITE) {
+        let position = get(driver, PATTERNS) + 4 * at
+        idf.store_i32(position, idf.load_i32(position) - bytes)
+        at = after(driver, at)
+        if idf.load_i32(position) < 0 { set(driver, PATTERN_READ, at) }
+    }
+}
+
+/// The oldest position, or -1, and takes it off the ring if `pop`.
+@overflow(wrap)
+priv fn oldest_pattern(port: u32, pop: bool) -> i32 needs { std.Unsafe, Data, idf.Rtos } {
+    let position: i32 = -1
+    enter(port)
+    let driver = object(port)
+    let at = get(driver, PATTERN_READ)
+    if at != get(driver, PATTERN_WRITE) {
+        position = idf.load_i32(get(driver, PATTERNS) + 4 * at)
+        if pop { set(driver, PATTERN_READ, after(driver, at)) }
+    }
+    exit(port)
+    position
+}
+
+/// As in C, these two do not check the port's number.
+@export("uart_pattern_pop_pos")
+pub fn pattern_pop_pos(port: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if object(port) == 0 { return refuse(-1, c"uart_pattern_pop_pos", 575, NO_DRIVER) }
+        oldest_pattern(port, true)
+    }
+}
+
+@export("uart_pattern_get_pos")
+pub fn pattern_get_pos(port: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if object(port) == 0 { return refuse(-1, c"uart_pattern_get_pos", 589, NO_DRIVER) }
+        oldest_pattern(port, false)
+    }
+}
+
+/// Puts another ring in place of the port's, or none, and frees the old one.
+priv fn replace_patterns(port: u32, ring: u32, length: u32) needs { std.Unsafe, Data, idf.Rtos, idf.Libc } {
+    enter(port)
+    let driver = object(port)
+    let old = get(driver, PATTERNS)
+    set(driver, PATTERNS, ring)
+    set(driver, PATTERN_LENGTH, length)
+    set(driver, PATTERN_READ, 0)
+    set(driver, PATTERN_WRITE, 0)
+    exit(port)
+    idf.Libc.free(old)
+}
+
+@export("uart_pattern_queue_reset")
+@overflow(wrap)
+pub fn pattern_queue_reset(port: u32, length: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_pattern_queue_reset", 602, BAD_PORT) }
+        if object(port) == 0 { return refuse(idf.INVALID_STATE, c"uart_pattern_queue_reset", 603, NO_DRIVER) }
+        let ring = Driver.malloc(4 * length, CAPS)
+        if ring == 0 { return idf.NO_MEM }
+        replace_patterns(port, ring, length)
+        idf.OK
+    }
+}
+
+/// The ESP32 counts the idle times in clocks of the APB, so they are given it as bits times its clocks a bit.
+@export("uart_enable_pattern_det_baud_intr")
+@overflow(wrap)
+pub fn enable_pattern_det_baud_intr(port: u32, character: u8, count: u8, gap: i32, after_it: i32, before_it: i32) -> i32 {
+    provide { std.Unsafe, Data, Shared, Hal, Driver, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_enable_pattern_det_baud_intr", 622, BAD_PORT) }
+        if gap < 0 || gap > MOST_IDLE { return refuse(FAIL, c"uart_enable_pattern_det_baud_intr", 623, c"uart pattern set error\n") }
+        if after_it < 0 || after_it > MOST_IDLE { return refuse(FAIL, c"uart_enable_pattern_det_baud_intr", 624, c"uart pattern set error\n") }
+        if before_it < 0 || before_it > MOST_IDLE { return refuse(FAIL, c"uart_enable_pattern_det_baud_intr", 625, c"uart pattern set error\n") }
+        let (baud, hertz) = (Count { value: 0 }, Count { value: 0 })
+        let _ = Shared.baud_rate(port, mut baud)
+        let _ = Driver.clock_hertz(CLOCK_APB, 2, mut hertz)
+        let bit = hertz.value.to_u32() / baud.value.to_u32()
+        let pattern = Pattern { what: character.to_u32() | count.to_u32() << 8, gap: gap.to_u32() * bit, before: before_it.to_u32() * bit, after: after_it.to_u32() * bit }
+        intr_clear(port, INTR_PATTERN)
+        enter(port)
+        Hal.set_pattern(hal(port), mut pattern)
+        intr_on(port, INTR_PATTERN)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_disable_pattern_det_intr")
+pub fn disable_pattern_det_intr(port: u32) -> i32 { provide { Shared } { Shared.disable_intr(port, INTR_PATTERN) } }
+@export("uart_enable_rx_intr")
+pub fn enable_rx_intr(port: u32) -> i32 { provide { Shared } { Shared.enable_intr(port, INTR_RX) } }
+@export("uart_disable_rx_intr")
+pub fn disable_rx_intr(port: u32) -> i32 { provide { Shared } { Shared.disable_intr(port, INTR_RX) } }
+@export("uart_disable_tx_intr")
+pub fn disable_tx_intr(port: u32) -> i32 { provide { Shared } { Shared.disable_intr(port, INTR_TX_EMPTY) } }
+
+@export("uart_enable_tx_intr")
+pub fn enable_tx_intr(port: u32, enable: i32, threshold: i32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_enable_tx_intr", 676, BAD_PORT) }
+        if threshold >= FIFO { return refuse(FAIL, c"uart_enable_tx_intr", 677, c"empty intr threshold error") }
+        intr_clear(port, INTR_TX_EMPTY)
+        enter(port)
+        Hal.set_empty(hal(port), threshold.to_u32())
+        intr_on(port, INTR_TX_EMPTY)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_periph_signal[port].pins[which]`: a bitfield of the pad the signal has a direct line to, the function
+/// that selects it there, whether it is an input, and its number in the GPIO matrix.
+priv const TX: u32 = 0
+priv const RX: u32 = 1
+priv const RTS: u32 = 2
+priv const CTS: u32 = 3
+@inline @overflow(wrap)
+priv fn signal_word(port: u32, which: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.signals().raw().to_u32() + 20 * port + 4 * which) }
+@inline @overflow(wrap)
+priv fn signal(port: u32, which: u32) -> u32 needs { std.Unsafe, Data } { signal_word(port, which) >> 20 }
+
+/// `uart_try_set_iomux_pin`: uses the direct line, if this is the pad that has it.
+@overflow(wrap)
+priv fn connect_directly(port: u32, pad: i32, which: u32) -> bool needs { std.Unsafe, Data, Pin } {
+    let word = signal_word(port, which)
+    let (own_pad, function) = ((word << 17).to_i32() >> 17, (word << 13).to_i32() >> 28)
+    if function == -1 || own_pad == -1 || own_pad != pad { return false }
+    Pin.direct_out(pad.to_u8(), function, false)
+    if word >> 19 & 1 != 0 { Pin.direct_in(pad, word >> 20) }
+    true
+}
+
+/// `uart_release_pin`: takes the port's signals off its pads. An input goes to a constant level instead.
+@overflow(wrap)
+priv fn release_pins(port: u32) needs { std.Unsafe, Data, Pin } {
+    let c = context(port)
+    let (tx, rx, rts, cts) = (idf.load_i32(c + TX_PIN), idf.load_i32(c + RX_PIN), idf.load_i32(c + RTS_PIN), idf.load_i32(c + CTS_PIN))
+    if tx >= 0 {
+        let _ = Pin.output_off(tx)
+        if KEEP_SLEEP_CONFIG { let _ = Pin.sleep_config_on(tx) }
+    }
+    if rx >= 0 {
+        Pin.connect_in(ALWAYS_HIGH, signal(port, RX), false)
+        if KEEP_SLEEP_CONFIG { let _ = Pin.sleep_config_on(rx) }
+    }
+    if rts >= 0 { let _ = Pin.output_off(rts) }
+    if cts >= 0 { Pin.connect_in(ALWAYS_LOW, signal(port, CTS), false) }
+    let _ = Pin.revoke(idf.load_i64(c + RESERVED).to_u64())
+    idf.store_i32(c + TX_PIN, -1)
+    idf.store_i32(c + RX_PIN, -1)
+    idf.store_i32(c + RTS_PIN, -1)
+    idf.store_i32(c + CTS_PIN, -1)
+    idf.store_i64(c + RESERVED, 0)
+}
+
+@inline
+priv fn in_mask(pad: i32, mask: u64) -> bool { pad < 0 || pad < PADS && mask >> pad.to_u64() & 1 != 0 }
+/// `BIT64(pad)`, and nothing for no pad or, as in C, for pad 0.
+@inline
+priv fn pad_bit(pad: i32) -> u64 { if pad > 0 { 1u64 << (pad.to_u32() & 63).to_u64() } else { 0 } }
+
+/// An output through the GPIO matrix. This turns the pad's output on too, after the signal is there.
+@overflow(wrap)
+priv fn connect_output(port: u32, pad: i32, which: u32) needs { std.Unsafe, Data, Pin } {
+    let _ = Pin.select(pad, FUNCTION_GPIO)
+    Pin.connect_out(pad, signal(port, which), false, false)
+}
+
+/// Gives the port its pads, a negative number for none.
+@export("uart_set_pin")
+@overflow(wrap)
+pub fn set_pin(port: u32, tx: i32, rx: i32, rts: i32, cts: i32) -> i32 {
+    provide { std.Unsafe, Data, Pin, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_pin", 792, BAD_PORT) }
+        if !in_mask(tx, VALID_OUTPUT) { return refuse(FAIL, c"uart_set_pin", 794, c"tx_io_num error") }
+        if !in_mask(rx, VALID) { return refuse(FAIL, c"uart_set_pin", 795, c"rx_io_num error") }
+        if !in_mask(rts, VALID_OUTPUT) { return refuse(FAIL, c"uart_set_pin", 796, c"rts_io_num error") }
+        if !in_mask(cts, VALID) { return refuse(FAIL, c"uart_set_pin", 797, c"cts_io_num error") }
+        release_pins(port)
+        let c = context(port)
+        let wanted = pad_bit(tx) | pad_bit(rx) | pad_bit(rts) | pad_bit(cts)
+        // One pad for both ways needs the matrix for both: a direct line would take the pad from it.
+        let one_wire = tx == rx
+        if tx >= 0 {
+            idf.store_i32(c + TX_PIN, tx)
+            // Isolated in light sleep, the pad would send garbage, or for `rx` receive it.
+            if KEEP_SLEEP_CONFIG { let _ = Pin.sleep_config_off(tx) }
+            if one_wire || !connect_directly(port, tx, TX) { connect_output(port, tx, TX) }
+        }
+        // An input through the matrix leaves its pad free for others to listen to as well.
+        if rx >= 0 {
+            idf.store_i32(c + RX_PIN, rx)
+            if KEEP_SLEEP_CONFIG { let _ = Pin.sleep_config_off(rx) }
+            if one_wire || !connect_directly(port, rx, RX) {
+                wanted = wanted & ~pad_bit(rx)
+                let _ = Pin.input_on(rx)
+                Pin.connect_in(rx.to_u32(), signal(port, RX), false)
+            }
+        }
+        if rts >= 0 {
+            idf.store_i32(c + RTS_PIN, rts)
+            if !connect_directly(port, rts, RTS) { connect_output(port, rts, RTS) }
+        }
+        if cts >= 0 {
+            idf.store_i32(c + CTS_PIN, cts)
+            if !connect_directly(port, cts, CTS) {
+                wanted = wanted & ~pad_bit(cts)
+                let _ = Pin.pull_up(cts)
+                let _ = Pin.input_on(cts)
+                Pin.connect_in(cts.to_u32(), signal(port, CTS), false)
+            }
+        }
+        idf.store_i64(c + RESERVED, wanted.to_i64())
+        let taken = Pin.reserve(wanted) & wanted
+        for pad in 0..PADS {
+            if taken >> pad.to_u64() & 1 != 0 {
+                idf.warn_number(c"uart", c"W (%lu) %s: GPIO %d is not usable, maybe used by others\n", c"\u{1b}[0;33mW (%lu) %s: GPIO %d is not usable, maybe used by others\u{1b}[0m\n", pad.to_u32())
+            }
+        }
+        idf.OK
+    }
+}
+
+@export("uart_set_rts")
+pub fn set_rts(port: u32, level: i32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_rts", 934, BAD_PORT) }
+        if Hal.has_hardware_rts(hal(port)) { return refuse(FAIL, c"uart_set_rts", 935, c"disable hw flowctrl before using sw control") }
+        enter(port)
+        rts(port, level & 1 != 0)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_dtr")
+pub fn set_dtr(port: u32, level: i32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_dtr", 944, BAD_PORT) }
+        enter(port)
+        Hal.set_dtr(hal(port), level)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_tx_idle_num")
+pub fn set_tx_idle_num(port: u32, bits: u16) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_set_tx_idle_num", 953, BAD_PORT) }
+        if bits.to_u32() > MOST_TX_IDLE { return refuse(FAIL, c"uart_set_tx_idle_num", 954, c"uart idle num error") }
+        enter(port)
+        Hal.set_tx_idle(hal(port), bits)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_ll_set_sclk`. C aborts for a clock the port cannot have, inside the critical section too.
+@inline
+priv fn pick_clock(port: u32, source: u32) needs { std.Unsafe, Data, idf.Libc } {
+    if source != CLOCK_APB && source != CLOCK_REF_TICK { idf.Libc.abort() }
+    idf.reg_field(reg(port, CONF0), CONF0_FROM_APB, if source == CLOCK_APB { CONF0_FROM_APB } else { 0 })
+}
+
+@export("uart_param_config")
+@overflow(wrap)
+pub fn param_config(port: u32, config: Option<std.ffi.Ptr<Config>>) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_param_config", 963, BAD_PORT) }
+        let Option.Some(given) = config else { return refuse(FAIL, c"uart_param_config", 964, c"param null") }
+        let c = given.read_unchecked()
+        // A `uint8_t`, and padding after it.
+        let threshold = (c.flow_threshold & 0xFF).to_u8()
+        if threshold >= 128 { return refuse(FAIL, c"uart_param_config", 965, c"rx flow thresh error") }
+        if c.flow >= 4 { return refuse(FAIL, c"uart_param_config", 966, c"hw_flowctrl mode error") }
+        if c.bits >= 4 { return refuse(FAIL, c"uart_param_config", 967, c"data bit error") }
+        // `allow_pd` and its older name: the ESP32 cannot save the registers through light sleep.
+        if c.flags & 3 != 0 { return refuse(idf.NOT_SUPPORTED, c"uart_param_config", 971, c"not able to power down in light sleep") }
+        power(port, true)
+        let source = if c.clock != 0 { c.clock } else { CLOCK_APB }
+        let hertz = Count { value: 0 }
+        let e = Driver.clock_hertz(source, 0, mut hertz)
+        if e != idf.OK { return refuse(e, c"uart_param_config", 1014, c"Invalid src_clk") }
+        enter(port)
+        Hal.init(hal(port), port)
+        let _ = Driver.clock_enable(source, true)
+        pick_clock(port, source)
+        let done = divide(port, c.baud, hertz.value.to_u32())
+        Hal.set_parity(hal(port), c.parity)
+        Hal.set_bits(hal(port), c.bits)
+        Hal.set_stop(hal(port), c.stop)
+        Hal.set_tx_idle(hal(port), 0)
+        Hal.set_flow(hal(port), c.flow, threshold)
+        exit(port)
+        Hal.reset_rx(hal(port))
+        Hal.reset_tx(hal(port))
+        if !done { return refuse(FAIL, c"uart_param_config", 1042, c"baud rate unachievable") }
+        idf.OK
+    }
+}
+
+@export("uart_intr_config")
+@overflow(wrap)
+pub fn intr_config(port: u32, config: Option<std.ffi.Ptr<IntrConfig>>) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_intr_config", 1048, BAD_PORT) }
+        let Option.Some(given) = config else { return refuse(FAIL, c"uart_intr_config", 1049, c"param null") }
+        let c = given.read_unchecked()
+        intr_clear(port, INTR_ALL)
+        enter(port)
+        // No timeout threshold turns that interrupt off.
+        Hal.set_timeout(hal(port), if c.mask & INTR_RX_TIMEOUT != 0 { (c.thresholds & 0xFF).to_u8() } else { 0 })
+        if c.mask & INTR_RX_FULL != 0 { Hal.set_full(hal(port), c.thresholds >> 16 & 0xFF) }
+        if c.mask & INTR_TX_EMPTY != 0 { Hal.set_empty(hal(port), c.thresholds >> 8 & 0xFF) }
+        intr_on(port, c.mask)
+        exit(port)
+        idf.OK
+    }
+}
+
+/// `uart_find_pattern_from_last`: where the last `count` characters in a row start, looking back from
+/// `last`, or -1.
+@inline(always) @overflow(wrap)
+priv fn find_pattern(from: u32, last: i32, character: u32, count: u32) -> i32 needs { std.Unsafe } {
+    let seen: u32 = 0
+    let at = last
+    while at >= 0 {
+        seen = if idf.load_u8(from + at.to_u32()) == character { seen + 1 } else { 0 }
+        if seen >= count { break }
+        at -= 1
+    }
+    at
+}
+
+/// Puts as much into the transmit FIFO as it has room for, and answers how much. In half-duplex mode this also
+/// takes the line, until the interrupt sees the last bit go.
+@export("uart_enable_tx_write_fifo")
+pub fn enable_tx_write_fifo(port: u32, from: u32, bytes: u32) -> u32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos } {
+        let written = Count { value: 0 }
+        enter_isr(port)
+        if get(object(port), MODE) == HALF_DUPLEX {
+            rts(port, false)
+            // An old one would let go of the line while the new bytes are on their way.
+            intr_clear(port, INTR_TX_DONE)
+            intr_on(port, INTR_TX_DONE)
+        }
+        Hal.write(hal(port), from, bytes, mut written)
+        exit_isr(port)
+        written.value.to_u32()
+    }
+}
+
+/// `uart_select_notif_callback`, which `select()` sets, under a lock of its own.
+@inline(always)
+priv fn notify_select(driver: u32, port: u32, what: u32, mut woken: Count) needs { std.Unsafe, Data, Callback, idf.Rtos } {
+    idf.enter(select_lock())
+    let on_select = get(driver, ON_SELECT)
+    if on_select != 0 { Callback.on_select(on_select.to_u64(), port, what, mut woken) }
+    idf.exit(select_lock())
+}
+
+@inline(always)
+priv fn send_event(driver: u32, event: Event, mut woken: Count) needs { std.Unsafe, Queue, idf.Log, idf.Early } {
+    if Queue.send_from_isr(get(driver, EVENTS), event, mut woken, 0) != idf.TRUE && sdkconfig.UART_ISR_IN_IRAM == 0 {
+        idf.early_verbose(c"uart", c"UART event queue full")
+    }
+}
+
+/// Takes the next thing out of the transmit buffer: the heading of a write, or the bytes after it. False when
+/// there is none. `more` is set when there are bytes to send.
+@inline(always) @overflow(wrap)
+priv fn next_tx_item(driver: u32, mut woken: Count, mut more: bool) -> bool needs { std.Unsafe, Ring } {
+    let bytes = Count { value: 0 }
+    let item = Ring.receive_from_isr(get(driver, TX_RING), mut bytes)
+    set(driver, TX_ITEM, item)
+    if item == 0 { return false }
+    if get(driver, TX_LEFT) == 0 {
+        set(driver, TX_AT, 0)
+        set(driver, TX_LEFT, get(item, 8))
+        if get(item, 0) == DATA_BREAK {
+            set(driver, BREAK_WANTED, 1)
+            set(driver, BREAK_LENGTH, get(item, 4) & 0xFF)
+        }
+        Ring.return_from_isr(get(driver, TX_RING), item, mut woken)
+    } else if get(driver, TX_AT) == 0 {
+        set(driver, TX_AT, item)
+        set(driver, TX_ITEM_LEFT, bytes.value.to_u32())
+        more = true
+    }
+    true
+}
+
+/// The transmit FIFO is nearly empty: wakes the task that waits for that, or fills it from the buffer, with as
+/// many items as fit.
+@inline(always) @overflow(wrap)
+priv fn on_tx_empty(driver: u32, port: u32, mut woken: Count) needs { std.Unsafe, Data, Shared, Hal, Queue, Ring, Callback, idf.Rtos } {
+    enter_isr(port)
+    intr_off(port, INTR_TX_EMPTY)
+    exit_isr(port)
+    intr_clear(port, INTR_TX_EMPTY)
+    if get(driver, BREAKING) != 0 { return }
+    if get(driver, TX_BYTES) == 0 {
+        if get(driver, TX_WAITING) != 0 {
+            set(driver, TX_WAITING, 0)
+            let _ = Queue.give_from_isr(get(driver, TX_ROOM), mut woken)
+        }
+        return
+    }
+    // Whether to come back when it is empty again.
+    let more = false
+    let room = 128 - (idf.reg_read(reg(port, STATUS)) >> 16 & 0xFF)
+    while room != 0 {
+        if get(driver, TX_LEFT) == 0 || get(driver, TX_AT) == 0 || get(driver, TX_ITEM_LEFT) == 0 {
+            if !next_tx_item(driver, mut woken, mut more) { break }
+        }
+        let (left, at, item_left) = (get(driver, TX_LEFT), get(driver, TX_AT), get(driver, TX_ITEM_LEFT))
+        if left == 0 || at == 0 || item_left == 0 { continue }
+        let sent = Shared.fill(port, at, if item_left < room { item_left } else { room })
+        set(driver, TX_AT, at + sent)
+        set(driver, TX_LEFT, left - sent)
+        set(driver, TX_ITEM_LEFT, item_left - sent)
+        room -= sent
+        more = true
+        if item_left != sent { continue }
+        Ring.return_from_isr(get(driver, TX_RING), get(driver, TX_ITEM), mut woken)
+        set(driver, TX_ITEM, 0)
+        set(driver, TX_AT, 0)
+        if left == sent && get(driver, BREAK_WANTED) == 1 {
+            // The break goes out once the FIFO is empty, and its own interrupt goes on from there.
+            intr_clear(port, INTR_BREAK_DONE)
+            enter_isr(port)
+            Hal.send_break(hal(port), get(driver, BREAK_LENGTH))
+            intr_on(port, INTR_BREAK_DONE)
+            exit_isr(port)
+            set(driver, BREAKING, 1)
+            more = false
+        }
+        notify_select(driver, port, WRITABLE, mut woken)
+    }
+    if more {
+        intr_clear(port, INTR_TX_EMPTY)
+        enter_isr(port)
+        intr_on(port, INTR_TX_EMPTY)
+        exit_isr(port)
+    }
+}
+
+/// Bytes have come, or the pattern: moves what is in the FIFO to the ring buffer, by way of the stash. With no
+/// room there the receive interrupts go off, and the reader empties the stash and turns them on again.
+/// `length` is what the last call read.
+@inline(always) @overflow(wrap)
+priv fn on_received(driver: u32, port: u32, active: u32, mut length: Count, mut woken: Count) -> Event needs { std.Unsafe, Data, Hal, Queue, Ring, Callback, idf.Rtos, idf.Log, idf.Early } {
+    let missed = Data.pattern_missed().raw().to_u32()
+    let found = active & INTR_PATTERN != 0
+    if idf.load(missed) == 1 {
+        found = true
+        idf.store(missed, 0)
+    }
+    if get(driver, RX_FULL) != 0 {
+        enter_isr(port)
+        intr_off(port, INTR_RX)
+        exit_isr(port)
+        intr_clear(port, INTR_RX)
+        if !found { return Event { kind: NO_EVENT, bytes: 0, timed_out: 0 } }
+        intr_clear(port, INTR_PATTERN)
+        idf.store(missed, 1)
+        return Event { kind: PATTERN, bytes: length.value.to_u32(), timed_out: 0 }
+    }
+    length.value = rx_length(port)
+    // One byte stays behind, so that the timeout interrupt still comes.
+    if get(driver, ALWAYS_TIMEOUT) != 0 && active & INTR_RX_TIMEOUT == 0 { length.value -= 1 }
+    Hal.read(hal(port), get(driver, STASH), mut length)
+    let count = length.value
+    let character = idf.reg_read(reg(port, PATTERN_CHAR)) & 0xFF
+    let times = (idf.reg_read(reg(port, PATTERN_CHAR)) >> 8 & 0xFF).to_i32()
+    let event = Event { kind: DATA, bytes: count.to_u32(), timed_out: 0 }
+    let at: i32 = -1
+    if found {
+        intr_clear(port, INTR_PATTERN)
+        event.kind = PATTERN
+        at = find_pattern(get(driver, STASH), count - 1, character, times.to_u32())
+    } else {
+        intr_clear(port, INTR_RX)
+        event.timed_out = if active & INTR_RX_TIMEOUT != 0 { 1 } else { 0 }
+    }
+    set(driver, STASHED, count.to_u32() & 0xFF)
+    let sent = Ring.send_from_isr(get(driver, RX_RING), get(driver, STASH), get(driver, STASHED), mut woken) != idf.FALSE
+    let (stashed, buffered) = (get(driver, STASHED).to_i32(), 0i32)
+    if !sent {
+        set(driver, RX_FULL, 1)
+        enter_isr(port)
+        intr_off(port, INTR_RX)
+        exit_isr(port)
+    }
+    if sent || found {
+        enter_isr(port)
+        buffered = idf.load_i32(driver + BUFFERED)
+        if found {
+            // Its first characters may have gone with the bytes before these.
+            if count < times { add_pattern(driver, buffered - (times - count)) } else if at >= 0 { add_pattern(driver, buffered + at) } else if !sent { add_pattern(driver, buffered + stashed) }
+        }
+        if sent { idf.store_i32(driver + BUFFERED, buffered + stashed) }
+        exit_isr(port)
+    }
+    if !sent {
+        if found { send_event(driver, event, mut woken) }
+        event.kind = BUFFER_FULL
+    }
+    if event.kind == DATA { notify_select(driver, port, READABLE, mut woken) }
+    event
+}
+
+/// The break that followed a write is out: goes on with the buffer, or wakes the task that asked for it.
+@inline(always)
+priv fn on_break_done(driver: u32, port: u32, mut woken: Count) needs { std.Unsafe, Data, Hal, Queue, idf.Rtos } {
+    let buffered = get(driver, BREAK_WANTED) == 1
+    enter_isr(port)
+    Hal.send_break(hal(port), 0)
+    intr_off(port, INTR_BREAK_DONE)
+    if buffered { intr_on(port, INTR_TX_EMPTY) }
+    exit_isr(port)
+    intr_clear(port, INTR_BREAK_DONE)
+    if buffered {
+        set(driver, BREAK_WANTED, 0)
+        set(driver, BREAKING, 0)
+    } else {
+        let _ = Queue.give_from_isr(get(driver, BREAK_DONE), mut woken)
+    }
+}
+
+/// The last bit is out. In half-duplex mode the line is let go, and what came back of the port's own bytes is
+/// thrown away.
+@inline(always)
+priv fn on_tx_done(driver: u32, port: u32, mut woken: Count) needs { std.Unsafe, Data, Hal, Queue, idf.Rtos } {
+    let half_duplex = get(driver, MODE) == HALF_DUPLEX
+    // Still sending: the interrupt stays as it is, and comes again.
+    if half_duplex && !tx_idle(port) { return }
+    intr_clear(port, INTR_TX_DONE)
+    enter_isr(port)
+    intr_off(port, INTR_TX_DONE)
+    if half_duplex {
+        Hal.reset_rx(hal(port))
+        rts(port, true)
+    }
+    exit_isr(port)
+    let _ = Queue.give_from_isr(get(driver, TX_DONE), mut woken)
+}
+
+/// Handles one of the port's active interrupts, the first in C's order, and answers with the event to tell the
+/// user of.
+@inline(always)
+priv fn handle(driver: u32, port: u32, active: u32, mut length: Count, mut woken: Count) -> Event needs { std.Unsafe, Data, Shared, Hal, Queue, Ring, Callback, idf.Rtos, idf.Log, idf.Early } {
+    let kind = NO_EVENT
+    if active & INTR_TX_EMPTY != 0 {
+        on_tx_empty(driver, port, mut woken)
+    } else if active & (INTR_RX | INTR_PATTERN) != 0 {
+        return on_received(driver, port, active, mut length, mut woken)
+    } else if active & INTR_OVERFLOW != 0 {
+        enter_isr(port)
+        Hal.reset_rx(hal(port))
+        exit_isr(port)
+        notify_select(driver, port, FAILED, mut woken)
+        intr_clear(port, INTR_OVERFLOW)
+        kind = FIFO_OVERFLOW
+    } else if active & INTR_BREAK != 0 {
+        intr_clear(port, INTR_BREAK)
+        kind = BREAK
+    } else if active & (INTR_FRAME | INTR_PARITY) != 0 {
+        notify_select(driver, port, FAILED, mut woken)
+        let frame = active & INTR_FRAME != 0
+        intr_clear(port, if frame { INTR_FRAME } else { INTR_PARITY })
+        kind = if frame { FRAME_ERROR } else { PARITY_ERROR }
+    } else if active & INTR_BREAK_DONE != 0 {
+        on_break_done(driver, port, mut woken)
+    } else if active & INTR_BREAK_IDLE != 0 {
+        enter_isr(port)
+        intr_off(port, INTR_BREAK_IDLE)
+        exit_isr(port)
+        intr_clear(port, INTR_BREAK_IDLE)
+    } else if active & INTR_RS485 != 0 {
+        enter_isr(port)
+        Hal.reset_rx(hal(port))
+        set(driver, COLLISION, 1)
+        exit_isr(port)
+        intr_clear(port, INTR_RS485)
+    } else if active & INTR_TX_DONE != 0 {
+        on_tx_done(driver, port, mut woken)
+    } else {
+        intr_clear(port, active)
+    }
+    Event { kind: kind, bytes: 0, timed_out: 0 }
+}
+
+/// The interrupt handler. It stays until no interrupt of the port is active.
+@export("uart_rx_intr_handler_default")
+pub fn rx_intr_handler_default(driver: u32) {
+    provide { std.Unsafe, Data, Shared, Hal, Driver, Queue, Ring, idf.Rtos, idf.Log, idf.Early } { provide { Callback } {
+        let port = get(driver, PORT)
+        let (length, woken) = (Count { value: 0 }, Count { value: idf.FALSE })
+        while true {
+            let active = idf.reg_read(reg(port, ACTIVE))
+            if active == 0 { break }
+            let event = handle(driver, port, active, mut length, mut woken)
+            if event.kind != NO_EVENT && get(driver, EVENTS) != 0 { send_event(driver, event, mut woken) }
+        }
+        if woken.value == idf.TRUE { Driver.switch_after_isr() }
+    } }
+}
+
+/// `esp_pm_lock_acquire` and `esp_pm_lock_release`, in a build that has them.
+@inline
+priv fn hold_clock(driver: u32) needs { std.Unsafe, Driver } { if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_acquire(get(driver, PM_LOCK)) } }
+@inline
+priv fn release_clock(driver: u32) needs { std.Unsafe, Driver } { if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_release(get(driver, PM_LOCK)) } }
+
+@export("uart_wait_tx_done")
+@overflow(wrap)
+pub fn wait_tx_done(port: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_wait_tx_done", 1443, BAD_PORT) }
+        if object(port) == 0 { return refuse(FAIL, c"uart_wait_tx_done", 1444, NO_DRIVER) }
+        let start = Driver.ticks()
+        if idf.Semaphore.take(get(object(port), TX_MUTEX), ticks) == idf.FALSE { return TIMEOUT }
+        // In half-duplex mode the interrupt is on for every write and only its handler may clear it. Otherwise an
+        // old one is cleared first.
+        enter(port)
+        let half_duplex = get(object(port), MODE) == HALF_DUPLEX
+        let off = idf.reg_read(reg(port, ENABLE)) & INTR_TX_DONE == 0
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && half_duplex && off {
+            idf.check(idf.reg_read(reg(port, RAW)) & INTR_TX_DONE == 0, c"/IDF/components/esp_driver_uart/src/uart.c", 1460, c"uart_wait_tx_done",
+                c"!(is_rs485_mode && disabled && uart_ll_get_intraw_mask((&(uart_context[uart_num].hal))->dev) & UART_INTR_TX_DONE)")
+        }
+        if off && !half_duplex { intr_clear(port, INTR_TX_DONE) }
+        exit(port)
+        let _ = idf.Semaphore.take(get(object(port), TX_DONE), 0)
+        // The status register learns of the end up to 6 APB clocks and 3 of the port's later than the interrupt.
+        Driver.delay_us(2)
+        if tx_idle(port) {
+            let _ = idf.give(get(object(port), TX_MUTEX))
+            return idf.OK
+        }
+        enter(port)
+        intr_on(port, INTR_TX_DONE)
+        exit(port)
+        let gone = Driver.ticks() - start
+        hold_clock(object(port))
+        // The handler gives this, and turns the interrupt off.
+        let done = idf.Semaphore.take(get(object(port), TX_DONE), if gone > ticks { 0 } else { ticks - gone })
+        release_clock(object(port))
+        let _ = idf.give(get(object(port), TX_MUTEX))
+        if done == idf.FALSE { TIMEOUT } else { idf.OK }
+    }
+}
+
+@export("uart_tx_chars")
+pub fn tx_chars(port: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Shared, idf.Semaphore, idf.Log } {
+        if port >= PORTS { return refuse(-1, c"uart_tx_chars", 1506, BAD_PORT) }
+        if object(port) == 0 { return refuse(-1, c"uart_tx_chars", 1507, NO_DRIVER) }
+        if from == 0 { return refuse(-1, c"uart_tx_chars", 1508, c"buffer null") }
+        if bytes == 0 { return 0 }
+        let mutex = get(object(port), TX_MUTEX)
+        let _ = idf.Semaphore.take(mutex, idf.FOREVER)
+        let sent = Shared.fill(port, from, bytes)
+        let _ = idf.give(mutex)
+        sent.to_i32()
+    }
+}
+
+/// Puts a write into the transmit buffer, waiting for room: a heading, then the bytes in pieces of at most half
+/// of what one item may hold.
+@overflow(wrap)
+priv fn send_buffered(driver: u32, port: u32, from: u32, bytes: u32, break_bits: i32) needs { std.Unsafe, Shared, Ring } {
+    let ring = get(driver, TX_RING)
+    let most = Ring.most(ring) / 2
+    let _ = Ring.send_heading(ring, Heading { kind: if break_bits > 0 { DATA_BREAK } else { DATA }, break_bits: break_bits, bytes: bytes }, 12, idf.FOREVER)
+    let (at, left) = (from, bytes)
+    while left > 0 {
+        let piece = if left > most { most } else { left }
+        let _ = Ring.send(ring, at, piece, idf.FOREVER)
+        left -= piece
+        at += piece
+        let _ = Shared.enable_tx_intr(port, 1, EMPTY_THRESHOLD)
+    }
+}
+
+/// Puts a write straight into the FIFO, and waits for the interrupt each time that is full.
+@overflow(wrap)
+priv fn send_directly(driver: u32, port: u32, from: u32, bytes: u32, break_bits: i32) needs { std.Unsafe, Data, Shared, Hal, idf.Rtos, idf.Semaphore } {
+    let (at, left) = (from, bytes)
+    while left > 0 {
+        if idf.Semaphore.take(get(driver, TX_ROOM), idf.FOREVER) != idf.TRUE { continue }
+        let sent = Shared.fill(port, at, left)
+        if sent < left {
+            set(driver, TX_WAITING, 1)
+            let _ = Shared.enable_tx_intr(port, 1, EMPTY_THRESHOLD)
+        }
+        left -= sent
+        at += sent
+    }
+    if break_bits > 0 {
+        intr_clear(port, INTR_BREAK_DONE)
+        enter(port)
+        Hal.send_break(hal(port), break_bits.to_u32())
+        intr_on(port, INTR_BREAK_DONE)
+        exit(port)
+        let _ = idf.Semaphore.take(get(driver, BREAK_DONE), idf.FOREVER)
+    }
+    let _ = idf.give(get(driver, TX_ROOM))
+}
+
+/// `uart_tx_all`. A break of 0 bits is none.
+priv fn send(port: u32, from: u32, bytes: u32, break_bits: i32) -> i32 needs { std.Unsafe, Data, Shared, Hal, Driver, Ring, idf.Rtos, idf.Semaphore } {
+    if bytes == 0 { return 0 }
+    let driver = object(port)
+    let _ = idf.Semaphore.take(get(driver, TX_MUTEX), idf.FOREVER)
+    hold_clock(driver)
+    set(driver, COLLISION, 0)
+    if get(driver, TX_BYTES).to_i32() > 0 { send_buffered(driver, port, from, bytes, break_bits) } else { send_directly(driver, port, from, bytes, break_bits) }
+    release_clock(driver)
+    let _ = idf.give(get(driver, TX_MUTEX))
+    bytes.to_i32()
+}
+
+@export("uart_write_bytes")
+pub fn write_bytes(port: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Shared, Hal, Driver, Ring, idf.Rtos, idf.Semaphore, idf.Log } {
+        if port >= PORTS { return refuse(-1, c"uart_write_bytes", 1583, BAD_PORT) }
+        if object(port) == 0 { return refuse(-1, c"uart_write_bytes", 1584, NO_DRIVER) }
+        if from == 0 { return refuse(-1, c"uart_write_bytes", 1585, c"buffer null") }
+        send(port, from, bytes, 0)
+    }
+}
+
+@export("uart_write_bytes_with_break")
+pub fn write_bytes_with_break(port: u32, from: u32, bytes: u32, break_bits: i32) -> i32 {
+    provide { std.Unsafe, Data, Shared, Hal, Driver, Ring, idf.Rtos, idf.Semaphore, idf.Log } {
+        if port >= PORTS { return refuse(-1, c"uart_write_bytes_with_break", 1591, BAD_PORT) }
+        if object(port) == 0 { return refuse(-1, c"uart_write_bytes_with_break", 1592, NO_DRIVER) }
+        if bytes == 0 { return refuse(-1, c"uart_write_bytes_with_break", 1593, c"uart size error") }
+        if from == 0 { return refuse(-1, c"uart_write_bytes_with_break", 1594, c"uart data null") }
+        if break_bits <= 0 || break_bits >= 256 { return refuse(-1, c"uart_write_bytes_with_break", 1595, c"break_num error") }
+        send(port, from, bytes, break_bits)
+    }
+}
+
+/// Moves the stash to the ring buffer, if it holds bytes and there is room for them now.
+@overflow(wrap)
+priv fn unstash(driver: u32, port: u32) -> bool needs { std.Unsafe, Data, Ring, idf.Rtos } {
+    if get(driver, RX_FULL) == 0 || Ring.send(get(driver, RX_RING), get(driver, STASH), get(driver, STASHED), 0) != idf.TRUE { return false }
+    enter(port)
+    set(driver, BUFFERED, get(driver, BUFFERED) + get(driver, STASHED))
+    set(driver, RX_FULL, 0)
+    exit(port)
+    true
+}
+/// `uart_check_buf_full`: [[unstash]], after which the receive interrupts can go on.
+priv fn make_room(driver: u32, port: u32) -> bool needs { std.Unsafe, Data, Ring, idf.Rtos } {
+    if !unstash(driver, port) { return false }
+    restore_intr(get(driver, PORT), INTR_RX)
+    true
+}
+
+/// `bytes` have been taken from the ring buffer: counts them, and moves the patterns down.
+@overflow(wrap)
+priv fn taken(driver: u32, port: u32, bytes: i32) needs { std.Unsafe, Data, idf.Rtos } {
+    enter(port)
+    idf.store_i32(driver + BUFFERED, idf.load_i32(driver + BUFFERED) - bytes)
+    move_patterns(driver, bytes)
+    exit(port)
+}
+
+@export("uart_read_bytes")
+@overflow(wrap)
+pub fn read_bytes(port: u32, to: u32, bytes: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Data, Ring, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        if port >= PORTS { return refuse(-1, c"uart_read_bytes", 1619, BAD_PORT) }
+        if to == 0 { return refuse(-1, c"uart_read_bytes", 1620, c"uart data null") }
+        if object(port) == 0 { return refuse(-1, c"uart_read_bytes", 1621, NO_DRIVER) }
+        let driver = object(port)
+        if idf.Semaphore.take(get(driver, RX_MUTEX), ticks) != idf.TRUE { return -1 }
+        let read: u32 = 0
+        while read < bytes {
+            let size = Count { value: 0 }
+            let item = Ring.receive_up_to(get(driver, RX_RING), mut size, ticks, bytes - read)
+            if item == 0 {
+                // The other core's interrupt may have filled the stash since the last look.
+                if make_room(driver, port) { continue }
+                break
+            }
+            let _ = idf.Libc.copy(to + read, item, size.value.to_u32())
+            taken(driver, port, size.value)
+            read += size.value.to_u32()
+            Ring.return_item(get(driver, RX_RING), item)
+            let _ = make_room(driver, port)
+        }
+        let _ = idf.give(get(driver, RX_MUTEX))
+        read.to_i32()
+    }
+}
+
+@export("uart_get_buffered_data_len")
+pub fn get_buffered_data_len(port: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_get_buffered_data_len", 1660, BAD_PORT) }
+        if object(port) == 0 { return refuse(FAIL, c"uart_get_buffered_data_len", 1661, NO_DRIVER) }
+        enter(port)
+        idf.store(out, get(object(port), BUFFERED))
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_tx_buffer_free_size")
+@overflow(wrap)
+pub fn get_tx_buffer_free_size(port: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_get_tx_buffer_free_size", 1670, BAD_PORT) }
+        if object(port) == 0 { return refuse(idf.INVALID_ARG, c"uart_get_tx_buffer_free_size", 1671, NO_DRIVER) }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"uart_get_tx_buffer_free_size", 1672, c"arg pointer is NULL") }
+        idf.store(out, get(object(port), TX_BYTES) - get(object(port), TX_LEFT))
+        idf.OK
+    }
+}
+
+/// Throws away everything received so far. `uart_flush` is a second name of it (`port.cmake`).
+@export("uart_flush_input")
+@overflow(wrap)
+pub fn flush_input(port: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Ring, idf.Rtos, idf.Semaphore, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_flush_input", 1681, BAD_PORT) }
+        let driver = object(port)
+        if driver == 0 { return refuse(FAIL, c"uart_flush_input", 1682, NO_DRIVER) }
+        let _ = idf.Semaphore.take(get(driver, RX_MUTEX), idf.FOREVER)
+        enter(port)
+        intr_off(port, INTR_RX)
+        exit(port)
+        while true {
+            let size = Count { value: 0 }
+            let item = Ring.receive(get(driver, RX_RING), mut size, 0)
+            if item == 0 { break }
+            taken(driver, port, size.value)
+            Ring.return_item(get(driver, RX_RING), item)
+            let _ = unstash(driver, port)
+        }
+        enter(port)
+        let wrong = get(driver, BUFFERED) != 0
+        set(driver, BUFFERED, 0)
+        set(driver, RX_FULL, 0)
+        exit(port)
+        if wrong { idf.log_text(idf.ERROR, c"uart", c"rx_buffered_len error") }
+        Hal.reset_rx(hal(port))
+        restore_intr(port, INTR_RX)
+        let _ = idf.give(get(driver, RX_MUTEX))
+        idf.OK
+    }
+}
+
+/// `uart_free_driver_obj`.
+@overflow(wrap)
+priv fn free_object(driver: u32) needs { std.Unsafe, Driver, Queue, Ring, idf.Libc } {
+    for field in [TX_ROOM, TX_DONE, BREAK_DONE, TX_MUTEX, RX_MUTEX] {
+        if get(driver, field) != 0 { Queue.delete_semaphore(get(driver, field)) }
+    }
+    if get(driver, EVENTS) != 0 { Queue.delete(get(driver, EVENTS)) }
+    if get(driver, RX_RING) != 0 { Ring.delete(get(driver, RX_RING)) }
+    if get(driver, TX_RING) != 0 { Ring.delete(get(driver, TX_RING)) }
+    idf.Libc.free(get(driver, STASH))
+    if sdkconfig.PM_ENABLE != 0 && get(driver, PM_LOCK) != 0 { let _ = Driver.pm_delete(get(driver, PM_LOCK)) }
+    idf.Libc.free(driver)
+}
+
+/// Fills in a zeroed driver object's memory, queues and semaphores. False when one could not be made.
+@overflow(wrap)
+priv fn make_parts(driver: u32, events: i32, tx_bytes: i32, rx_bytes: i32) -> bool needs { std.Unsafe, Driver, Queue, Ring, idf.Libc } {
+    set(driver, STASH, idf.Libc.calloc(FIFO.to_u32(), 4, CAPS))
+    if get(driver, STASH) == 0 { return false }
+    if events > 0 {
+        set(driver, EVENTS, Queue.create(events, 12, CAPS))
+        if get(driver, EVENTS) == 0 { return false }
+    }
+    if tx_bytes > 0 {
+        set(driver, TX_RING, Ring.create(tx_bytes, RING_ITEMS, CAPS))
+        if get(driver, TX_RING) == 0 { return false }
+    }
+    set(driver, RX_RING, Ring.create(rx_bytes, RING_BYTES, CAPS))
+    set(driver, TX_MUTEX, Queue.create_semaphore(0, 0, idf.MUTEX, CAPS))
+    set(driver, RX_MUTEX, Queue.create_semaphore(0, 0, idf.MUTEX, CAPS))
+    set(driver, BREAK_DONE, Queue.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    set(driver, TX_DONE, Queue.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    set(driver, TX_ROOM, Queue.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    for field in [RX_RING, RX_MUTEX, TX_MUTEX, BREAK_DONE, TX_DONE, TX_ROOM] {
+        if get(driver, field) == 0 { return false }
+    }
+    sdkconfig.PM_ENABLE == 0 || Driver.pm_create(PM_APB_FREQ_MAX, 0, c"uart_driver", driver + PM_LOCK) == idf.OK
+}
+
+/// Makes the port's driver object, and its queue of positions, which may fail without a word, as in C.
+@overflow(wrap)
+priv fn new_object(port: u32, events: i32, tx_bytes: i32, rx_bytes: i32) -> u32 needs { std.Unsafe, Data, Shared, Driver, Queue, Ring, idf.Semaphore, idf.Libc } {
+    let driver = idf.Libc.calloc(1, OBJECT_BYTES, CAPS)
+    if driver == 0 { return 0 }
+    if !make_parts(driver, events, tx_bytes, rx_bytes) {
+        free_object(driver)
+        return 0
+    }
+    set(driver, PORT, port)
+    set(driver, MODE, PLAIN)
+    idf.store_i32(driver + QUEUE_SIZE, events)
+    set(driver, WANTED, INTR_RX)
+    idf.store_i32(driver + TX_BYTES, tx_bytes)
+    idf.store(Data.objects().raw().to_u32() + 4 * port, driver)
+    let _ = idf.give(get(driver, TX_ROOM))
+    let _ = Shared.pattern_queue(port, PATTERN_QUEUE)
+    driver
+}
+
+@export("uart_driver_install")
+@overflow(wrap)
+pub fn driver_install(port: u32, rx_bytes: i32, tx_bytes: i32, events: i32, queue: u32, intr_flags: u32) -> i32 {
+    provide { std.Unsafe, Data, Shared, Driver, Queue, Ring, idf.Semaphore, idf.Libc, idf.Log } {
+        if sdkconfig.ESP_SYSTEM_GDBSTUB_RUNTIME != 0 && port == sdkconfig.ESP_CONSOLE_UART_NUM {
+            return refuse(FAIL, c"uart_driver_install", 1819, c"UART used by GDB-stubs! Please disable GDB in menuconfig.")
+        }
+        if port >= PORTS { return refuse(FAIL, c"uart_driver_install", 1821, BAD_PORT) }
+        if rx_bytes <= FIFO { return refuse(FAIL, c"uart_driver_install", 1822, c"uart rx buffer length error") }
+        if tx_bytes <= FIFO && tx_bytes != 0 { return refuse(FAIL, c"uart_driver_install", 1823, c"uart tx buffer length error") }
+        let flags = intr_flags
+        if sdkconfig.UART_ISR_IN_IRAM != 0 {
+            if flags & INTR_FLAG_IRAM == 0 { idf.log_text(idf.INFO, c"uart", c"ESP_INTR_FLAG_IRAM flag not set while CONFIG_UART_ISR_IN_IRAM is enabled, flag updated") }
+            flags = flags | INTR_FLAG_IRAM
+        } else {
+            if flags & INTR_FLAG_IRAM != 0 { idf.log_text(idf.WARN, c"uart", c"ESP_INTR_FLAG_IRAM flag is set while CONFIG_UART_ISR_IN_IRAM is not enabled, flag updated") }
+            flags = flags & ~INTR_FLAG_IRAM
+        }
+        if object(port) != 0 {
+            idf.log_text(idf.ERROR, c"uart", c"UART driver already installed")
+            return FAIL
+        }
+        let driver = new_object(port, events, tx_bytes, rx_bytes)
+        if driver == 0 {
+            idf.log_text(idf.ERROR, c"uart", c"UART driver malloc error")
+            return FAIL
+        }
+        if queue != 0 {
+            idf.store(queue, get(driver, EVENTS))
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+                idf.Log.number(idf.INFO, c"uart", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: queue free spaces: %lu\u{1b}[0m\n" } else { c"I (%lu) %s: queue free spaces: %lu\n" }, idf.Log.timestamp(), c"uart", Queue.room(get(driver, EVENTS)))
+            }
+        }
+        power(port, true)
+        intr_off(port, INTR_ALL)
+        intr_clear(port, INTR_ALL)
+        // Its handler and the port: `uart_periph_signal[port].irq` is a byte.
+        let source = idf.load(Data.signals().raw().to_u32() + 20 * port + 16) & 0xFF
+        let installed = Driver.intr_alloc(source, flags, std.ffi.CFn.raw(Data.handler()).to_u32(), driver, driver + INTR)
+        if installed != idf.OK {
+            let _ = refuse(installed, c"uart_driver_install", 1883, c"Could not allocate an interrupt for UART")
+            let _ = Shared.delete(port)
+            return installed
+        }
+        let configured = Shared.configure_intr(port, IntrConfig { mask: INTR_RX | INTR_OVERFLOW | INTR_BREAK | INTR_PARITY,
+            thresholds: TIMEOUT_THRESHOLD | EMPTY_THRESHOLD.to_u32() << 8 | FULL_THRESHOLD << 16 })
+        if configured != idf.OK {
+            let _ = refuse(configured, c"uart_driver_install", 1886, c"Could not configure the interrupt for UART")
+            let _ = Shared.delete(port)
+        }
+        configured
+    }
+}
+
+@export("uart_driver_delete")
+@overflow(wrap)
+pub fn driver_delete(port: u32) -> i32 {
+    provide { std.Unsafe, Data, Shared, Driver, Pin, Queue, Ring, idf.Rtos, idf.Libc, idf.Log } {
+        if port >= PORTS { return refuse(FAIL, c"uart_driver_delete", 1898, BAD_PORT) }
+        let driver = object(port)
+        if driver == 0 {
+            idf.log_text(idf.INFO, c"uart", c"ALREADY NULL")
+            return idf.OK
+        }
+        release_pins(port)
+        let _ = Driver.intr_free(get(driver, INTR))
+        let _ = Shared.disable_intr(port, INTR_RX)
+        let _ = Shared.disable_intr(port, INTR_TX_EMPTY)
+        replace_patterns(port, 0, 0)
+        free_object(driver)
+        idf.store(Data.objects().raw().to_u32() + 4 * port, 0)
+        power(port, false)
+        idf.OK
+    }
+}
+
+@export("uart_is_driver_installed")
+pub fn is_driver_installed(port: u32) -> bool { provide { std.Unsafe, Data } { port < PORTS && object(port) != 0 } }
+
+@export("uart_set_select_notif_callback")
+pub fn set_select_notif_callback(port: u32, callback: u32) {
+    provide { std.Unsafe, Data } { if port < PORTS && object(port) != 0 { set(object(port), ON_SELECT, callback) } }
+}
+
+@export("uart_get_selectlock")
+pub fn get_selectlock() -> u32 { provide { Data } { select_lock() } }
+
+@export("uart_set_mode")
+pub fn set_mode(port: u32, mode: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_mode", 1957, BAD_PORT) }
+        if object(port) == 0 { return refuse(idf.INVALID_STATE, c"uart_set_mode", 1958, NO_DRIVER) }
+        if (mode == COLLISION_DETECT || mode == APP_CONTROL || mode == HALF_DUPLEX) && Hal.has_hardware_rts(hal(port)) {
+            return refuse(idf.INVALID_ARG, c"uart_set_mode", 1961, c"disable hw flowctrl before using RS485 mode")
+        }
+        enter(port)
+        Hal.set_mode(hal(port), mode)
+        if mode == COLLISION_DETECT {
+            set(object(port), COLLISION, 0)
+            intr_on(port, INTR_RX | INTR_RS485)
+        }
+        set(object(port), MODE, mode)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_rx_full_threshold")
+pub fn set_rx_full_threshold(port: u32, threshold: i32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_rx_full_threshold", 1986, BAD_PORT) }
+        if threshold >= MOST_THRESHOLD || threshold <= 0 { return refuse(idf.INVALID_ARG, c"uart_set_rx_full_threshold", 1987, c"rx fifo full threshold value error") }
+        if object(port) == 0 {
+            idf.log_text(idf.ERROR, c"uart", c"call uart_driver_install API first")
+            return idf.INVALID_STATE
+        }
+        enter(port)
+        if idf.reg_read(reg(port, ENABLE)) & INTR_RX_FULL != 0 { Hal.set_full(hal(port), threshold.to_u32()) }
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_tx_empty_threshold")
+pub fn set_tx_empty_threshold(port: u32, threshold: i32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_tx_empty_threshold", 2003, BAD_PORT) }
+        if threshold >= MOST_THRESHOLD || threshold <= 0 { return refuse(idf.INVALID_ARG, c"uart_set_tx_empty_threshold", 2004, c"tx fifo empty threshold value error") }
+        if object(port) == 0 {
+            idf.log_text(idf.ERROR, c"uart", c"call uart_driver_install API first")
+            return idf.INVALID_STATE
+        }
+        enter(port)
+        if idf.reg_read(reg(port, ENABLE)) & INTR_TX_EMPTY != 0 { Hal.set_empty(hal(port), threshold.to_u32()) }
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_set_rx_timeout")
+pub fn set_rx_timeout(port: u32, symbols: u8) -> i32 {
+    provide { Data, Hal, Driver, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_rx_timeout", 2020, BAD_PORT) }
+        let most = Hal.most_timeout(hal(port)).to_u32()
+        if symbols.to_u32() > most {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: tout_thresh = %d > maximum value = %d\u{1b}[0m\n" } else { c"E (%lu) %s: tout_thresh = %d > maximum value = %d\n" }
+                Driver.two_numbers(idf.ERROR, c"uart", format, idf.Log.timestamp(), c"uart", symbols.to_u32(), most)
+            }
+            return idf.INVALID_ARG
+        }
+        enter(port)
+        Hal.set_timeout(hal(port), symbols)
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_collision_flag")
+pub fn get_collision_flag(port: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_get_collision_flag", 2035, BAD_PORT) }
+        if object(port) == 0 { return refuse(FAIL, c"uart_get_collision_flag", 2036, NO_DRIVER) }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"uart_get_collision_flag", 2037, c"wrong parameter pointer") }
+        let mode = get(object(port), MODE)
+        if mode != HALF_DUPLEX && mode != COLLISION_DETECT { return refuse(idf.INVALID_ARG, c"uart_get_collision_flag", 2038, c"wrong mode") }
+        // A `bool`.
+        idf.store_u8(out, get(object(port), COLLISION))
+        idf.OK
+    }
+}
+
+@export("uart_set_wakeup_threshold")
+pub fn set_wakeup_threshold(port: u32, threshold: i32) -> i32 {
+    provide { Data, Hal, idf.Rtos, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_wakeup_threshold", 2046, BAD_PORT) }
+        if threshold > MOST_WAKEUP || threshold < LEAST_WAKEUP { return refuse(idf.INVALID_ARG, c"uart_set_wakeup_threshold", 2047, c"wakeup_threshold out of bounds") }
+        enter(port)
+        Hal.set_wakeup(hal(port), threshold.to_u32())
+        exit(port)
+        idf.OK
+    }
+}
+
+@export("uart_get_wakeup_threshold")
+pub fn get_wakeup_threshold(port: u32, out: u32) -> i32 {
+    provide { Data, Hal, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_get_wakeup_threshold", 2060, BAD_PORT) }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"uart_get_wakeup_threshold", 2061, c"argument is NULL") }
+        Hal.get_wakeup(hal(port), out)
+        idf.OK
+    }
+}
+
+@export("uart_wait_tx_idle_polling")
+pub fn wait_tx_idle_polling(port: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_wait_tx_idle_polling", 2068, BAD_PORT) }
+        // `uart_ll_is_enabled`: a port without a clock would never answer.
+        if dport_read(CLOCK_RESET) & port_bit(port) == 0 && dport_read(CLOCK_ENABLE) & port_bit(port) != 0 {
+            while !tx_idle(port) {}
+        }
+        idf.OK
+    }
+}
+
+@export("uart_set_loop_back")
+pub fn set_loop_back(port: u32, on: bool) -> i32 {
+    provide { Data, Hal, idf.Log } {
+        if port >= PORTS { return refuse(idf.INVALID_ARG, c"uart_set_loop_back", 2077, BAD_PORT) }
+        Hal.loop_back(hal(port), on)
+        idf.OK
+    }
+}
+
+/// `uart_hal_get_rx_tout_thr`: 0 when the timeout is off or, counted in the slow clock, under 8.
+@export("uart_set_always_rx_timeout")
+@overflow(wrap)
+pub fn set_always_rx_timeout(port: u32, always: bool) {
+    provide { std.Unsafe, Data } {
+        let conf1 = idf.reg_read(reg(port, CONF1))
+        let threshold = conf1 >> 24 & 0x7F
+        let on = conf1 >> 31 != 0 && (if source_of(port) == CLOCK_REF_TICK { threshold / 8 } else { threshold }) != 0
+        set(object(port), ALWAYS_TIMEOUT, if always && on { 1 } else { 0 })
+    }
+}
+
+pub fn root() {}

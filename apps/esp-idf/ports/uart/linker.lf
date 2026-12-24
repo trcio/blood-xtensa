@@ -1,0 +1,8 @@
+# The functions uart.c marks UART_ISR_ATTR: IRAM_ATTR with this option, nothing without.
+[mapping:blood_uart]
+archive: libesp_driver_uart.a
+entries:
+    if UART_ISR_IN_IRAM = y:
+        uart: uart_rx_intr_handler_default (noflash)
+        uart: uart_enable_tx_write_fifo (noflash)
+        uart: uart_clear_intr_status (noflash)

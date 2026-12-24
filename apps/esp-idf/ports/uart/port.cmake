@@ -1,0 +1,4 @@
+blood_replace(COMPONENT esp_driver_uart OBJECT uart SOURCES uart.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG PM_ENABLE UART_ISR_IN_IRAM ESP_CONSOLE_UART_NUM ESP_SYSTEM_GDBSTUB_RUNTIME
+                     ESP_SLEEP_GPIO_RESET_WORKAROUND PM_SLP_DISABLE_GPIO
+              ALIASES uart_flush=uart_flush_input)
