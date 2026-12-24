@@ -1,0 +1,2 @@
+/// `components/esp_driver_rmt/src/rmt_tx.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "rmt_tx", entry: "rmt_tx.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

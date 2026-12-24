@@ -1,0 +1,9 @@
+# The functions rmt_tx.c marks IRAM_ATTR, and the message it keeps in RAM with ESP_DRAM_LOGE.
+[mapping:blood_rmt_tx]
+archive: libesp_driver_rmt.a
+entries:
+    rmt_tx: rmt_tx_default_isr (noflash)
+    rmt_tx: rmt_tx_do_transaction (noflash)
+    rmt_tx: rmt_encode_check_result (noflash)
+    rmt_tx: blood_rmt_tx_tag (noflash)
+    rmt_tx: blood_rmt_tx_too_long (noflash)

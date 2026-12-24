@@ -1,0 +1,807 @@
+// SPDX-FileCopyrightText: 2022-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_rmt/src/rmt_tx.c, with parts of
+// components/hal/esp32/include/hal/rmt_ll.h and gpio_ll.h.
+
+/// The transmit half of the RMT driver: every function `components/esp_driver_rmt/src/rmt_tx.c` exports on
+/// the ESP32, a channel's methods and its interrupt handler.
+///
+/// A transmission waits in the channel's queue as a descriptor. When its turn comes the encoder fills the
+/// channel's memory and the hardware starts. Each time half of that memory has gone out, the threshold
+/// interrupt has the encoder fill that half again, until an empty symbol ends it.
+///
+/// The interrupt's code is in IRAM, as C has it: the handler, and the two functions it shares with the
+/// others, which are called by their C symbols so that there is one copy of each. `layout.c` holds gcc to
+/// the offsets below. The ESP32 has no DMA here, no counted loops and no synchronized channels, so C's code
+/// for those is left out.
+namespace rmt_tx;
+
+/// `rmt_group_t`, by byte offset.
+priv const GROUP_ID: u32 = 0
+priv const GROUP_MUX: u32 = 4
+priv const GROUP_HAL: u32 = 12
+priv const GROUP_RESOLUTION: u32 = 20
+priv const GROUP_OCCUPIED: u32 = 24
+priv const GROUP_CHANNELS: u32 = 28
+
+/// `rmt_channel_t`, which starts a `rmt_tx_channel_t`.
+priv const ID: u32 = 0
+priv const PIN: u32 = 4
+priv const MASK: u32 = 8
+priv const BLOCKS: u32 = 12
+priv const GROUP: u32 = 16
+priv const MUX: u32 = 20
+priv const RESOLUTION: u32 = 28
+priv const INTR: u32 = 32
+priv const STATE: u32 = 36
+priv const DIRECTION: u32 = 40
+priv const MEMORY: u32 = 44
+priv const PM_LOCK: u32 = 52
+priv const DELETE: u32 = 56 + 16 * sdkconfig.PM_ENABLE
+priv const SET_CARRIER: u32 = DELETE + 4
+priv const ENABLE: u32 = DELETE + 8
+priv const DISABLE: u32 = DELETE + 12
+
+/// The rest of a `rmt_tx_channel_t`, up to its pool of descriptors.
+priv const OFFSET: u32 = DELETE + 24
+priv const END: u32 = OFFSET + 4
+priv const PING_PONG: u32 = OFFSET + 8
+priv const QUEUE_SIZE: u32 = OFFSET + 12
+priv const IN_FLIGHT: u32 = OFFSET + 16
+priv const READY: u32 = OFFSET + 20
+priv const PROGRESS: u32 = OFFSET + 24
+priv const FINISHED: u32 = OFFSET + 28
+priv const CURRENT: u32 = OFFSET + 32
+priv const USER: u32 = OFFSET + 36
+priv const ON_DONE: u32 = OFFSET + 40
+priv const POOL: u32 = OFFSET + 52
+priv const QUEUES: u32 = 3
+
+/// `rmt_tx_trans_desc_t`.
+priv const ENCODER: u32 = 0
+priv const PAYLOAD: u32 = 4
+priv const PAYLOAD_BYTES: u32 = 8
+priv const LOOP_COUNT: u32 = 12
+priv const LOOPS_LEFT: u32 = 16
+priv const SENT: u32 = 20
+priv const FLAGS: u32 = 24
+priv const DESCRIPTOR_BYTES: u32 = 28
+priv const EOT_LEVEL: u32 = 1
+priv const ENCODED: u32 = 2
+
+/// `rmt_fsm_t`. `CHANGING` is `RMT_FSM_WAIT`, held by whoever is moving the channel between the others.
+priv const INIT: u32 = 0
+priv const ENABLED: u32 = 1
+priv const RUNNING: u32 = 2
+priv const CHANGING: u32 = 3
+
+/// `rmt_encode_state_t`.
+priv const COMPLETE: u32 = 1
+priv const MEM_FULL: u32 = 2
+
+/// `RMT_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.RMT_ISR_IRAM_SAFE != 0 || sdkconfig.RMT_RECV_FUNC_IN_IRAM != 0 { 0x804 } else { 0x1000 }
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+priv const TIMEOUT: i32 = 0x107
+
+/// The peripheral's registers: two for each channel's config, 8 bytes apart, and one word a channel for its
+/// carrier and its threshold.
+priv const CONF0: u32 = 0x3FF5_6020
+priv const CONF1: u32 = 0x3FF5_6024
+priv const INTR_RAW: u32 = 0x3FF5_60A0
+priv const INTR_STATUS: u32 = 0x3FF5_60A4
+priv const INTR_ENABLE: u32 = 0x3FF5_60A8
+priv const INTR_CLEAR: u32 = 0x3FF5_60AC
+priv const CARRIER: u32 = 0x3FF5_60B0
+priv const LIMIT: u32 = 0x3FF5_60D0
+priv const APB_CONF: u32 = 0x3FF5_60F0
+
+priv const CONF0_BLOCKS: u32 = 15 << 24
+priv const CONF0_CARRIER: u32 = 1 << 28
+priv const CONF0_CARRIER_HIGH: u32 = 1 << 29
+priv const CONF1_START: u32 = 1 << 0
+priv const CONF1_RESET_READ: u32 = 1 << 3
+priv const CONF1_RESET_APB: u32 = 1 << 4
+priv const CONF1_LOOP: u32 = 1 << 6
+priv const CONF1_IDLE_LEVEL: u32 = 1 << 18
+priv const CONF1_IDLE_ENABLE: u32 = 1 << 19
+priv const LIMIT_SYMBOLS: u32 = 0x1FF
+priv const APB_CONF_WRAP: u32 = 1 << 1
+
+/// The channels' memory, `RMTMEM`: whole words only.
+priv const RMT_MEMORY: u32 = 0x3FF5_6800
+priv const SYMBOLS: u32 = 64
+priv const CHANNELS: u32 = 8
+
+priv const PADS: u32 = 40
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const FUNCTION_GPIO: u32 = 2
+priv const PAD_MUX: u32 = 0x3FF4_9000
+priv const PAD_MUX_INPUT: u32 = 1 << 9
+priv const GPIO_PIN: u32 = 0x3FF4_4088
+priv const GPIO_PIN_OPEN_DRAIN: u32 = 1 << 2
+
+priv extern service Data {
+    @c_symbol("rmt_periph_signals") fn signals() -> std.ffi.Ptr<u32>;
+    @c_symbol("GPIO_PIN_MUX_REG_OFFSET") fn mux_offsets() -> std.ffi.Ptr<u8>;
+    /// C's `DRAM_STR`s: `linker.lf` keeps them in RAM, for a message printed with the flash cache off. The first
+    /// is "rmt", the second "E %s: encoding artifacts can't exceed hw memory block for loop transmission\n".
+    @c_static("blood_rmt_tx_tag", init: [0x0074_6D72], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_rmt_tx_too_long", init: [0x7325_2045, 0x6E65_203A, 0x6964_6F63, 0x6120_676E, 0x6669_7472, 0x7374_6361, 0x6E61_6320,
+        0x6520_7427, 0x6565_6378, 0x7768_2064, 0x6D65_6D20, 0x2079_726F, 0x636F_6C62, 0x6F66_206B, 0x6F6C_2072, 0x7420_706F, 0x736E_6172,
+        0x7373_696D, 0x0A6E_6F69, 0x0000_0000], const: true) fn too_long() -> std.ffi.Ptr<u32>;
+    @c_symbol("rmt_tx_default_isr") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_del_tx_channel") fn delete() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_tx_modulate_carrier") fn set_carrier() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_tx_enable") fn enable() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_tx_disable") fn disable() -> std.ffi.CFn<u64>;
+}
+
+/// This file's own functions that the interrupt shares with tasks.
+priv extern service Shared {
+    fn encode(channel: u32, transaction: u32) -> u32 = "rmt_encode_check_result";
+    fn start(channel: u32, transaction: u32) = "rmt_tx_do_transaction";
+}
+
+priv extern service Driver {
+    fn acquire_group(id: u32) -> u32 = "rmt_acquire_group_handle";
+    fn release_group(group: u32) = "rmt_release_group_handle";
+    fn select_clock(channel: u32, source: u32, resolution: u32) -> i32 = "rmt_select_periph_clock";
+    fn set_priority(group: u32, priority: u32) -> bool = "rmt_set_intr_priority_to_group";
+    fn intr_flags(group: u32) -> u32 = "rmt_get_isr_flags";
+    fn reset_encoder(encoder: u32) -> i32 = "rmt_encoder_reset";
+    fn hal_reset(hal: u32, channel: u32) = "rmt_hal_tx_channel_reset";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bits: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn created(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, channel: u32, at: u32, pin: u32, hertz: u32, memory: u32, dma: u32, nodes: u32, half: u32, depth: u32) = "esp_log_write";
+    fn carrier(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, channel: u32, value: u32) = "esp_log_write";
+}
+
+priv extern service Pin {
+    fn select(pad: u32, function: u32) -> i32 = "gpio_func_sel";
+    fn output_off(pad: u32) -> i32 = "gpio_output_disable";
+    fn reserve(pads: u64) -> u64 = "esp_gpio_reserve";
+    fn revoke(pads: u64) -> u64 = "esp_gpio_revoke";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+}
+
+/// A pointer that a queue copies in or out.
+@repr(C) @derive(Copy)
+pub struct Item { at: u32 }
+/// `BaseType_t`, which the queues set when they wake a task.
+@repr(C) @derive(Copy)
+pub struct Woken { value: i32 }
+
+priv extern service Queue {
+    fn create(length: u32, bytes: u32, caps: u32) -> u32 = "xQueueCreateWithCaps";
+    fn delete(queue: u32) = "vQueueDeleteWithCaps";
+    fn receive(queue: u32, mut item: Item, ticks: u32) -> i32 = "xQueueReceive";
+    fn send(queue: u32, item: Item, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn receive_from_isr(queue: u32, mut item: Item, mut woken: Woken) -> i32 = "xQueueReceiveFromISR";
+    fn send_from_isr(queue: u32, item: Item, mut woken: Woken, position: i32) -> i32 = "xQueueGenericSendFromISR";
+}
+
+/// `rmt_tx_done_event_data_t`, and the `rmt_encode_state_t` an encoder answers with.
+@repr(C) @derive(Copy)
+pub struct Event { symbols: u32 }
+@repr(C) @derive(Copy)
+pub struct Encoding { state: u32 }
+
+priv extern service Callback {
+    @indirect fn encode(encode: u64, encoder: u32, channel: u32, payload: u32, bytes: u32, mut encoding: Encoding) -> u32;
+    @indirect fn on_done(callback: u64, channel: u32, event: Event, user: u32) -> bool;
+}
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"rmt", func, line, text)
+    code
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// Sets or clears bits of one of a channel's config registers: one bitfield assignment in C.
+@inline(always) @overflow(wrap)
+priv fn conf0(id: u32, mask: u32, value: u32) needs { std.Unsafe } { idf.reg_field(CONF0 + 8 * id, mask, value) }
+@inline(always) @overflow(wrap)
+priv fn conf1(id: u32, bits: u32, on: bool) needs { std.Unsafe } { idf.reg_field(CONF1 + 8 * id, bits, if on { bits } else { 0 }) }
+
+/// `RMT_LL_EVENT_TX_DONE` and `RMT_LL_EVENT_TX_THRES`.
+@inline(always) @overflow(wrap)
+priv fn done_bit(id: u32) -> u32 { 1u32 << (id * 3 & 31) }
+@inline(always) @overflow(wrap)
+priv fn threshold_bit(id: u32) -> u32 { 1u32 << (id + 24 & 31) }
+@inline(always)
+priv fn intr_switch(bits: u32, on: bool) needs { std.Unsafe } { if on { idf.reg_set(INTR_ENABLE, bits) } else { idf.reg_clear(INTR_ENABLE, bits) } }
+
+/// `rmt_ll_tx_fix_idle_level(.., level, true)`.
+@inline(always)
+priv fn idle_at(id: u32, high: bool) needs { std.Unsafe } {
+    conf1(id, CONF1_IDLE_ENABLE, true)
+    conf1(id, CONF1_IDLE_LEVEL, high)
+}
+
+@inline(always)
+priv fn valid_output(pad: u32) -> bool { pad < PADS && VALID_OUTPUT >> pad.to_u64() & 1 != 0 }
+@inline(always)
+priv fn pad_bit(pad: u32) -> u64 { 1u64 << (pad & 63).to_u64() }
+/// `rmt_periph_signals.groups[0].channels[id].tx_sig`.
+@inline(always) @overflow(wrap)
+priv fn signal(id: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.signals().raw().to_u32() + 4 + 8 * id) }
+
+/// Gives the channel as many of the group's blocks of memory, all in a row, as its symbols need. A channel
+/// is named by its first block.
+@overflow(wrap)
+priv fn join_group(channel: u32, symbols: u32) -> i32 needs { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+    let blocks = symbols / SYMBOLS
+    if blocks * SYMBOLS < symbols { blocks += 1 }
+    set(channel, PING_PONG, blocks * SYMBOLS / 2)
+    set(channel, BLOCKS, blocks)
+    let mask = (1u32 << (blocks & 31)) - 1
+    let group = Driver.acquire_group(0)
+    if group == 0 {
+        idf.refused_number(c"rmt", c"rmt_tx_register_to_group", 148, c"E (%lu) %s: %s(%d): no mem for group (%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no mem for group (%d)\u{1b}[0m\n", 0)
+        return idf.NO_MEM
+    }
+    let place = CHANNELS
+    idf.enter_from_task(group + GROUP_MUX)
+    for i in 0..CHANNELS {
+        if get(group, GROUP_OCCUPIED) & mask << (i & 31) == 0 {
+            set(group, GROUP_OCCUPIED, get(group, GROUP_OCCUPIED) | mask << (i & 31))
+            set(group, GROUP_CHANNELS + 4 * i, channel)
+            place = i
+            break
+        }
+    }
+    idf.exit_from_task(group + GROUP_MUX)
+    if place == CHANNELS {
+        Driver.release_group(group)
+        return refuse(idf.NOT_FOUND, c"rmt_tx_register_to_group", 170, c"no free tx channels")
+    }
+    set(channel, ID, place)
+    set(channel, MASK, mask)
+    set(channel, GROUP, group)
+    idf.OK
+}
+
+@overflow(wrap)
+priv fn leave_group(channel: u32, group: u32) needs { std.Unsafe, Driver, idf.Rtos } {
+    let id = get(channel, ID)
+    idf.enter_from_task(group + GROUP_MUX)
+    set(group, GROUP_CHANNELS + 4 * id, 0)
+    set(group, GROUP_OCCUPIED, get(group, GROUP_OCCUPIED) & ~(get(channel, MASK) << (id & 31)))
+    idf.exit_from_task(group + GROUP_MUX)
+    Driver.release_group(group)
+}
+
+/// Frees the queues there are.
+@overflow(wrap)
+priv fn delete_queues(channel: u32) needs { std.Unsafe, Queue } {
+    for i in 0..QUEUES {
+        let queue = get(channel, READY + 4 * i)
+        if queue != 0 {
+            Queue.delete(queue)
+            set(channel, READY + 4 * i, 0)
+        }
+    }
+}
+
+/// Makes the three queues, each of pointers to descriptors, and puts the pool's in the first.
+@overflow(wrap)
+priv fn create_queues(channel: u32, depth: u32) -> i32 needs { std.Unsafe, Queue, idf.Log } {
+    set(channel, QUEUE_SIZE, depth)
+    for i in 0..QUEUES {
+        let queue = Queue.create(depth, 4, CAPS)
+        set(channel, READY + 4 * i, queue)
+        if queue == 0 {
+            let _ = refuse(idf.NO_MEM, c"rmt_tx_create_trans_queue", 192, c"no mem for queues")
+            delete_queues(channel)
+            return idf.NO_MEM
+        }
+    }
+    for i in 0..depth {
+        if Queue.send(get(channel, READY), Item { at: channel + POOL + DESCRIPTOR_BYTES * i }, 0, 0) != idf.TRUE {
+            let _ = refuse(idf.INVALID_STATE, c"rmt_tx_create_trans_queue", 199, c"ready queue full")
+            delete_queues(channel)
+            return idf.INVALID_STATE
+        }
+    }
+    idf.OK
+}
+
+@overflow(wrap)
+priv fn destroy(channel: u32) -> i32 needs { std.Unsafe, Driver, Pin, Queue, idf.Rtos, idf.Libc, idf.Log } {
+    let pad = get(channel, PIN)
+    // -1 until there is one.
+    if pad.to_i32() >= 0 {
+        let _ = Pin.output_off(pad)
+        let _ = Pin.revoke(pad_bit(pad))
+    }
+    if get(channel, INTR) != 0 {
+        let e = Driver.intr_free(get(channel, INTR))
+        if e != idf.OK { return refuse(e, c"rmt_tx_destroy", 222, c"delete interrupt service failed") }
+    }
+    if get(channel, PM_LOCK) != 0 {
+        let e = Driver.pm_delete(get(channel, PM_LOCK))
+        if e != idf.OK { return refuse(e, c"rmt_tx_destroy", 225, c"delete pm_lock failed") }
+    }
+    delete_queues(channel)
+    if get(channel, GROUP) != 0 { leave_group(channel, get(channel, GROUP)) }
+    idf.Libc.free(channel)
+    idf.OK
+}
+
+/// `rmt_tx_channel_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { pin: u32, clock: u32, resolution: u32, symbols: u32, depth: u32, priority: i32, flags: u32 }
+priv const CONFIG_INVERT: u32 = 1
+priv const CONFIG_DMA: u32 = 2
+priv const CONFIG_LOOP_BACK: u32 = 4
+priv const CONFIG_OPEN_DRAIN: u32 = 8
+priv const CONFIG_POWER_DOWN: u32 = 16
+
+@cold
+priv fn bad_priority(line: i32, priority: i32) -> i32 needs { idf.Log } {
+    idf.refused_number(c"rmt", c"rmt_new_tx_channel", line, c"E (%lu) %s: %s(%d): invalid interrupt priority:%d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid interrupt priority:%d\u{1b}[0m\n", priority.to_u32())
+    idf.INVALID_ARG
+}
+@cold
+priv fn bad_pin(func: std.ffi.CStr, line: i32, pin: u32) -> i32 needs { idf.Log } {
+    idf.refused_number(c"rmt", func, line, c"E (%lu) %s: %s(%d): invalid GPIO number %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid GPIO number %d\u{1b}[0m\n", pin)
+    idf.INVALID_ARG
+}
+
+@overflow(wrap)
+priv fn check_config(c: Config) -> i32 needs { idf.Log } {
+    if !valid_output(c.pin) { return bad_pin(c"rmt_new_tx_channel", 264, c.pin) }
+    if c.symbols & 1 != 0 || c.symbols < SYMBOLS {
+        idf.refused_number(c"rmt", c"rmt_new_tx_channel", 265, c"E (%lu) %s: %s(%d): mem_block_symbols must be even and at least %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): mem_block_symbols must be even and at least %d\u{1b}[0m\n", SYMBOLS)
+        return idf.INVALID_ARG
+    }
+    if c.flags & CONFIG_DMA != 0 { return refuse(idf.NOT_SUPPORTED, c"rmt_new_tx_channel", 268, c"DMA not supported") }
+    if c.flags & CONFIG_POWER_DOWN != 0 { return refuse(idf.NOT_SUPPORTED, c"rmt_new_tx_channel", 272, c"not able to power down in light sleep") }
+    idf.OK
+}
+
+/// Reserves a pad's output path and gives it the channel's signal.
+priv fn connect(id: u32, pad: u32, inverted: bool) needs { std.Unsafe, Data, Pin, idf.Log } {
+    if Pin.reserve(pad_bit(pad)) & pad_bit(pad) != 0 {
+        idf.warn_number(c"rmt", c"W (%lu) %s: GPIO %d is not usable, maybe conflict with others\n", c"\u{1b}[0;33mW (%lu) %s: GPIO %d is not usable, maybe conflict with others\u{1b}[0m\n", pad)
+    }
+    let _ = Pin.select(pad, FUNCTION_GPIO)
+    Pin.connect_out(pad, signal(id), inverted, false)
+}
+
+/// Joins the group and sets the hardware up: the interrupt, the clock, the channel's registers and its pad.
+@overflow(wrap)
+priv fn set_up(channel: u32, c: Config) -> i32 needs { std.Unsafe, Data, Driver, Pin, Queue, idf.Rtos, idf.Libc, idf.Log } {
+    let queued = create_queues(channel, c.depth)
+    if queued != idf.OK { return refuse(queued, c"rmt_new_tx_channel", 299, c"install trans queues failed") }
+    let joined = join_group(channel, c.symbols)
+    if joined != idf.OK { return refuse(joined, c"rmt_new_tx_channel", 301, c"register channel failed") }
+    let (group, id) = (get(channel, GROUP), get(channel, ID))
+    idf.enter_from_task(group + GROUP_MUX)
+    Driver.hal_reset(group + GROUP_HAL, id)
+    idf.exit_from_task(group + GROUP_MUX)
+    if Driver.set_priority(group, c.priority.to_u32()) { return refuse(idf.INVALID_ARG, c"rmt_new_tx_channel", 322, c"intr_priority conflict") }
+    let installed = Driver.intr_alloc(idf.load(Data.signals().raw().to_u32()), Driver.intr_flags(group), INTR_STATUS, done_bit(id) | threshold_bit(id),
+        std.ffi.CFn.raw(Data.handler()).to_u32(), channel, channel + INTR)
+    if installed != idf.OK { return refuse(installed, c"rmt_new_tx_channel", 330, c"install tx interrupt failed") }
+    set(channel, DIRECTION, 0)
+    let clocked = Driver.select_clock(channel, c.clock, c.resolution)
+    if clocked != idf.OK { return refuse(clocked, c"rmt_new_tx_channel", 339, c"set clock resolution failed") }
+    conf0(id, CONF0_BLOCKS, get(channel, BLOCKS) << 24)
+    // The threshold interrupt comes when this many symbols have gone out.
+    idf.reg_field(LIMIT + 4 * id, LIMIT_SYMBOLS, get(channel, PING_PONG))
+    conf0(id, CONF0_CARRIER, 0)
+    idle_at(id, false)
+    idf.reg_set(APB_CONF, APB_CONF_WRAP)
+    connect(id, c.pin, c.flags & CONFIG_INVERT != 0)
+    set(channel, PIN, c.pin)
+    if c.flags & CONFIG_LOOP_BACK != 0 {
+        let offset = std.ffi.Ptr<u8>.from_raw(Data.mux_offsets().raw() + c.pin.to_u64()).read_unchecked().to_u32()
+        idf.reg_set(PAD_MUX + offset, PAD_MUX_INPUT)
+    }
+    if c.flags & CONFIG_OPEN_DRAIN != 0 { idf.reg_set(GPIO_PIN + 4 * c.pin, GPIO_PIN_OPEN_DRAIN) }
+    set(channel, MUX, idf.MUX_FREE)
+    set(channel, MUX + 4, 0)
+    set(channel, STATE, INIT)
+    set(channel, MEMORY, RMT_MEMORY + 4 * SYMBOLS * id)
+    set(channel, DELETE, std.ffi.CFn.raw(Data.delete()).to_u32())
+    set(channel, SET_CARRIER, std.ffi.CFn.raw(Data.set_carrier()).to_u32())
+    set(channel, ENABLE, std.ffi.CFn.raw(Data.enable()).to_u32())
+    set(channel, DISABLE, std.ffi.CFn.raw(Data.disable()).to_u32())
+    idf.OK
+}
+
+/// As in C, a null config is read before it is checked.
+@export("rmt_new_tx_channel")
+@overflow(wrap)
+pub fn new_tx_channel(config: std.ffi.Ptr<Config>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Pin, Queue, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 { Driver.log_level(c"rmt", idf.DEBUG) }
+        let c = config.read_unchecked()
+        if c.priority < 0 { return bad_priority(260, c.priority) }
+        if c.priority > 0 && 1u32 << (c.priority.to_u32() & 31) & LOW_MEDIUM_PRIORITIES == 0 { return bad_priority(261, c.priority) }
+        if out == 0 || c.resolution == 0 || c.depth == 0 { return refuse(idf.INVALID_ARG, c"rmt_new_tx_channel", 263, c"invalid argument") }
+        let fine = check_config(c)
+        if fine != idf.OK { return fine }
+        let channel = idf.Libc.calloc(1, POOL + DESCRIPTOR_BYTES * c.depth, CAPS)
+        if channel == 0 { return refuse(idf.NO_MEM, c"rmt_new_tx_channel", 278, c"no mem for tx channel") }
+        set(channel, PIN, 0xFFFF_FFFF)
+        let ready = set_up(channel, c)
+        if ready != idf.OK {
+            let _ = destroy(channel)
+            return ready
+        }
+        idf.store(out, channel)
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            Driver.created(idf.DEBUG, c"rmt", c"D (%lu) %s: new tx channel(%d,%d) at %p, gpio=%d, res=%luHz, hw_mem_base=%p, dma_mem_base=%p, dma_nodes=%p, ping_pong_size=%zu, queue_depth=%zu\n",
+                idf.Log.timestamp(), c"rmt", get(get(channel, GROUP), GROUP_ID), get(channel, ID), channel, c.pin, get(channel, RESOLUTION), get(channel, MEMORY), 0, 0, get(channel, PING_PONG), get(channel, QUEUE_SIZE))
+        }
+        idf.OK
+    }
+}
+
+@export("rmt_del_tx_channel")
+@overflow(wrap)
+pub fn del_tx_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, Pin, Queue, idf.Rtos, idf.Cpu, idf.Libc, idf.Log } {
+        if idf.atomic_load(channel + STATE) != INIT { return refuse(idf.INVALID_STATE, c"rmt_del_tx_channel", 397, c"channel not in init state") }
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            Driver.carrier(idf.DEBUG, c"rmt", c"D (%lu) %s: del tx channel(%d,%d)\n", idf.Log.timestamp(), c"rmt", get(get(channel, GROUP), GROUP_ID), get(channel, ID), 0)
+        }
+        let e = destroy(channel)
+        if e != idf.OK { refuse(e, c"rmt_del_tx_channel", 405, c"destroy tx channel failed") } else { idf.OK }
+    }
+}
+
+/// The ESP32's channels cannot start together.
+@export("rmt_new_sync_manager")
+pub fn new_sync_manager(config: u32, out: u32) -> i32 { provide { idf.Log } { refuse(idf.NOT_SUPPORTED, c"rmt_new_sync_manager", 412, c"sync manager not supported") } }
+
+@export("rmt_sync_reset")
+pub fn sync_reset(manager: u32) -> i32 { provide { idf.Log } { refuse(idf.NOT_SUPPORTED, c"rmt_sync_reset", 481, c"sync manager not supported") } }
+
+@export("rmt_del_sync_manager")
+pub fn del_sync_manager(manager: u32) -> i32 { provide { idf.Log } { refuse(idf.NOT_SUPPORTED, c"rmt_del_sync_manager", 500, c"sync manager not supported") } }
+
+@export("rmt_tx_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(channel: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if channel == 0 || callbacks == 0 { return refuse(idf.INVALID_ARG, c"rmt_tx_register_event_callbacks", 522, c"invalid argument") }
+        if get(channel, DIRECTION) != 0 { return refuse(idf.INVALID_ARG, c"rmt_tx_register_event_callbacks", 523, c"invalid channel direction") }
+        let on_done = idf.load(callbacks)
+        if sdkconfig.RMT_ISR_IRAM_SAFE != 0 {
+            if on_done != 0 && !idf.in_iram(on_done) { return refuse(idf.INVALID_ARG, c"rmt_tx_register_event_callbacks", 528, c"on_trans_done callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"rmt_tx_register_event_callbacks", 531, c"user context not in internal RAM") }
+        }
+        set(channel, ON_DONE, on_done)
+        set(channel, USER, user)
+        idf.OK
+    }
+}
+
+/// Starts the channel's next waiting transmission, if it is enabled and there is one. An interrupt or another
+/// task that comes meanwhile finds the state `CHANGING` and leaves it alone.
+@inline(always) @overflow(wrap)
+priv fn start_next(channel: u32) needs { std.Unsafe, Shared, Queue, idf.Cpu, idf.Libc } {
+    if !idf.exchange(channel + STATE, ENABLED, CHANGING) { return }
+    let next = Item { at: 0 }
+    if Queue.receive(get(channel, PROGRESS), mut next, 0) != idf.TRUE {
+        idf.atomic_store(channel + STATE, ENABLED)
+        return
+    }
+    idf.check(next.at != 0, c"/IDF/components/esp_driver_rmt/src/rmt_tx.c", 801, c"rmt_tx_enable", c"t")
+    idf.atomic_store(channel + STATE, RUNNING)
+    Shared.start(channel, next.at)
+}
+
+@export("rmt_transmit")
+@overflow(wrap)
+pub fn transmit(channel: u32, encoder: u32, payload: u32, bytes: u32, config: u32) -> i32 {
+    provide { std.Unsafe, Shared, Queue, idf.Cpu, idf.Libc, idf.Log } {
+        if channel == 0 || encoder == 0 || payload == 0 || bytes == 0 || config == 0 { return refuse(idf.INVALID_ARG, c"rmt_transmit", 542, c"invalid argument") }
+        if get(channel, DIRECTION) != 0 { return refuse(idf.INVALID_ARG, c"rmt_transmit", 543, c"invalid channel direction") }
+        let loops = idf.load_i32(config)
+        if loops > 0 { return refuse(idf.NOT_SUPPORTED, c"rmt_transmit", 545, c"loop count is not supported") }
+        if sdkconfig.RMT_ISR_IRAM_SAFE != 0 && !idf.internal(payload) { return refuse(idf.INVALID_ARG, c"rmt_transmit", 549, c"payload not in internal RAM") }
+        let flags = get(config, 4)
+        let item = Item { at: 0 }
+        // A descriptor nobody has used, or the oldest one that is finished.
+        if Queue.receive(get(channel, READY), mut item, 0) != idf.TRUE && Queue.receive(get(channel, FINISHED), mut item, if flags & 2 != 0 { 0 } else { idf.FOREVER }) == idf.TRUE {
+            set(channel, IN_FLIGHT, get(channel, IN_FLIGHT) - 1)
+        }
+        let transaction = item.at
+        if transaction == 0 { return refuse(idf.INVALID_STATE, c"rmt_transmit", 563, c"no free transaction descriptor, please consider increasing trans_queue_depth") }
+        set(transaction, ENCODER, encoder)
+        set(transaction, PAYLOAD, payload)
+        set(transaction, PAYLOAD_BYTES, bytes)
+        idf.store_i32(transaction + LOOP_COUNT, loops)
+        idf.store_i32(transaction + LOOPS_LEFT, loops)
+        set(transaction, SENT, 0)
+        set(transaction, FLAGS, flags & EOT_LEVEL)
+        if Queue.send(get(channel, PROGRESS), item, 0, 0) == idf.TRUE {
+            set(channel, IN_FLIGHT, get(channel, IN_FLIGHT) + 1)
+        } else if Queue.send(get(channel, READY), item, 0, 0) != idf.TRUE {
+            return refuse(idf.INVALID_STATE, c"rmt_transmit", 579, c"ready queue full")
+        }
+        start_next(channel)
+        idf.OK
+    }
+}
+
+@export("rmt_tx_wait_all_done")
+@overflow(wrap)
+pub fn wait_all_done(channel: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Queue, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"rmt_tx_wait_all_done", 600, c"invalid argument") }
+        // `pdMS_TO_TICKS`, in 32 bits as FreeRTOS has it.
+        let ticks = if ms < 0 { idf.FOREVER } else { ms.to_u32() * sdkconfig.FREERTOS_HZ / 1000 }
+        for i in 0..get(channel, IN_FLIGHT) {
+            let item = Item { at: 0 }
+            if Queue.receive(get(channel, FINISHED), mut item, ticks) != idf.TRUE { return refuse(TIMEOUT, c"rmt_tx_wait_all_done", 607, c"flush timeout") }
+            if Queue.send(get(channel, READY), item, 0, 0) != idf.TRUE { return refuse(idf.INVALID_STATE, c"rmt_tx_wait_all_done", 609, c"ready queue full") }
+            set(channel, IN_FLIGHT, get(channel, IN_FLIGHT) - 1)
+        }
+        idf.OK
+    }
+}
+
+/// `rmt_tx_mark_eof`: an empty symbol, which stops the transmitter and leaves the pad at the level the user
+/// asked for. No more symbols come after it, so the threshold interrupt goes off.
+@inline(always) @overflow(wrap)
+priv fn mark_end(channel: u32) needs { std.Unsafe, idf.Rtos, idf.Words } {
+    let mux = get(channel, GROUP) + GROUP_MUX
+    let offset = get(channel, OFFSET)
+    idf.set_word(get(channel, MEMORY) + 4 * offset, if get(get(channel, CURRENT), FLAGS) & EOT_LEVEL != 0 { 0x8000_8000 } else { 0 })
+    set(channel, OFFSET, offset + 1)
+    idf.enter(mux)
+    intr_switch(threshold_bit(get(channel, ID)), false)
+    idf.exit(mux)
+}
+
+/// Has the encoder fill the room there is, and ends the transmission if it finished with room to spare.
+@export("rmt_encode_check_result")
+@overflow(wrap)
+pub fn encode_check_result(channel: u32, transaction: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Words, idf.Early } { provide { Callback } {
+        let encoding = Encoding { state: 0 }
+        let encoder = get(transaction, ENCODER)
+        let symbols = Callback.encode(get(encoder, 0).to_u64(), encoder, channel, get(transaction, PAYLOAD), get(transaction, PAYLOAD_BYTES), mut encoding)
+        if encoding.state & COMPLETE != 0 {
+            set(transaction, FLAGS, get(transaction, FLAGS) | ENCODED)
+            if encoding.state & MEM_FULL == 0 {
+                mark_end(channel)
+                symbols += 1
+            }
+        }
+        if get(transaction, LOOP_COUNT) != 0 && symbols > get(channel, BLOCKS) * SYMBOLS { idf.ram_error(Data.too_long().raw().to_u32(), Data.tag().raw().to_u32()) }
+        symbols
+    } }
+}
+
+/// Fills the channel's memory with the start of a transmission, and starts the hardware.
+@export("rmt_tx_do_transaction")
+@overflow(wrap)
+pub fn do_transaction(channel: u32, transaction: u32) {
+    provide { std.Unsafe, Shared, idf.Rtos } {
+        let (id, group) = (get(channel, ID), get(channel, GROUP))
+        set(channel, CURRENT, transaction)
+        let once = get(transaction, LOOP_COUNT) == 0
+        idf.enter(channel + MUX)
+        conf1(id, CONF1_RESET_READ, true)
+        conf1(id, CONF1_RESET_READ, false)
+        conf1(id, CONF1_RESET_APB, true)
+        conf1(id, CONF1_RESET_APB, false)
+        conf1(id, CONF1_LOOP, !once)
+        idf.exit(channel + MUX)
+        // A loop goes round by itself: it needs no new symbols and never ends.
+        idf.enter(group + GROUP_MUX)
+        intr_switch(threshold_bit(id), once)
+        // One may be left from the last transmission.
+        idf.reg_write(INTR_CLEAR, threshold_bit(id))
+        intr_switch(done_bit(id), once)
+        idf.exit(group + GROUP_MUX)
+        let half = get(channel, PING_PONG)
+        set(channel, OFFSET, 0)
+        set(channel, END, half * 2)
+        set(transaction, SENT, Shared.encode(channel, transaction))
+        // From here on it is one half at a time.
+        set(channel, END, half)
+        idf.enter(channel + MUX)
+        idle_at(id, get(transaction, FLAGS) & EOT_LEVEL != 0)
+        conf1(id, CONF1_START, true)
+        idf.exit(channel + MUX)
+    }
+}
+
+@export("rmt_tx_enable")
+@overflow(wrap)
+pub fn enable(channel: u32) -> i32 {
+    provide { std.Unsafe, Shared, Driver, Queue, idf.Cpu, idf.Libc, idf.Log } {
+        if !idf.exchange(channel + STATE, INIT, CHANGING) { return refuse(idf.INVALID_STATE, c"rmt_tx_enable", 770, c"channel not in init state") }
+        if get(channel, PM_LOCK) != 0 { let _ = Driver.pm_acquire(get(channel, PM_LOCK)) }
+        idf.atomic_store(channel + STATE, ENABLED)
+        start_next(channel)
+        idf.OK
+    }
+}
+
+/// Stops a running transmission. The ESP32's RMT has no command for that, so an empty symbol goes in at the
+/// start of the memory, where the transmitter soon comes round, and this waits until it has stopped there.
+@inline @overflow(wrap)
+priv fn stop(channel: u32, id: u32, group: u32) needs { std.Unsafe, idf.Rtos, idf.Words } {
+    idf.enter_from_task(channel + MUX)
+    conf1(id, CONF1_LOOP, false)
+    idf.exit_from_task(channel + MUX)
+    idf.enter_from_task(group + GROUP_MUX)
+    intr_switch(done_bit(id) | threshold_bit(id), false)
+    idf.set_word(get(channel, MEMORY), 0)
+    while idf.reg_read(INTR_RAW) & done_bit(id) == 0 {}
+    idf.reg_write(INTR_CLEAR, done_bit(id) | threshold_bit(id))
+    idf.exit_from_task(group + GROUP_MUX)
+}
+
+@export("rmt_tx_disable")
+@overflow(wrap)
+pub fn disable(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, Queue, idf.Rtos, idf.Cpu, idf.Words, idf.Log } {
+        if !idf.exchange(channel + STATE, ENABLED, CHANGING) {
+            let state = idf.Cpu.compare_and_swap(channel + STATE, RUNNING, CHANGING)
+            if state != RUNNING {
+                idf.refused_number(c"rmt", c"rmt_tx_disable", 847, c"E (%lu) %s: %s(%d): channel can't be disabled in state %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): channel can't be disabled in state %d\u{1b}[0m\n", state)
+                return idf.INVALID_STATE
+            }
+            stop(channel, get(channel, ID), get(channel, GROUP))
+        }
+        let transaction = get(channel, CURRENT)
+        if transaction != 0 {
+            let _ = Queue.send(get(channel, FINISHED), Item { at: transaction }, 0, 0)
+            let _ = Driver.reset_encoder(get(transaction, ENCODER))
+        }
+        set(channel, CURRENT, 0)
+        if get(channel, PM_LOCK) != 0 {
+            let e = Driver.pm_release(get(channel, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"rmt_tx_disable", 872, c"release pm_lock failed") }
+        }
+        idf.atomic_store(channel + STATE, INIT)
+        idf.OK
+    }
+}
+
+/// `rmt_ll_tx_set_carrier_high_low_ticks`, where 0 means 65536.
+@overflow(wrap)
+priv fn carrier_ticks(id: u32, high: u32, low: u32) needs { std.Unsafe, idf.Libc } {
+    idf.hal_check(high >= 1 && high <= 65536 && low >= 1 && low <= 65536, c"/IDF/components/hal/esp32/include/hal/rmt_ll.h", 309, c"rmt_ll_tx_set_carrier_high_low_ticks",
+        c"high_ticks >= 1 && high_ticks <= 65536 && low_ticks >= 1 && low_ticks <= 65536 && \"out of range high/low ticks\"")
+    idf.reg_field(CARRIER + 4 * id, 0xFFFF << 16, (if high >= 65536 { 0 } else { high }) << 16)
+    idf.reg_field(CARRIER + 4 * id, 0xFFFF, if low >= 65536 { 0 } else { low })
+}
+
+/// `rmt_carrier_config_t`.
+@repr(C) @derive(Copy)
+pub struct Carrier { hertz: u32, duty: f32, flags: u32 }
+
+/// Modulates the output with a carrier of the group's clock, or stops that when there is no config or its
+/// frequency is 0.
+@export("rmt_tx_modulate_carrier")
+@overflow(wrap)
+pub fn modulate_carrier(channel: u32, config: Option<std.ffi.Ptr<Carrier>>) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        let (id, group) = (get(channel, ID), get(channel, GROUP))
+        let real: u32 = 0
+        if config is .Some(given) {
+            let c = given.read_unchecked()
+            if c.hertz != 0 {
+                let ticks = get(group, GROUP_RESOLUTION) / c.hertz
+                let high = (ticks.to_f32() * c.duty).to_u32()
+                idf.enter_from_task(channel + MUX)
+                conf0(id, CONF0_CARRIER_HIGH, if c.flags & 1 == 0 { CONF0_CARRIER_HIGH } else { 0 })
+                carrier_ticks(id, high, ticks - high)
+                idf.exit_from_task(channel + MUX)
+                real = get(group, GROUP_RESOLUTION) / ticks
+            }
+        }
+        idf.enter_from_task(channel + MUX)
+        conf0(id, CONF0_CARRIER, if real > 0 { CONF0_CARRIER } else { 0 })
+        idf.exit_from_task(channel + MUX)
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            let format = if real > 0 { c"D (%lu) %s: enable carrier modulation for channel(%d,%d), freq=%luHz\n" } else { c"D (%lu) %s: disable carrier modulation for channel(%d,%d)\n" }
+            Driver.carrier(idf.DEBUG, c"rmt", format, idf.Log.timestamp(), c"rmt", get(group, GROUP_ID), id, real)
+        }
+        idf.OK
+    }
+}
+
+/// Half the memory has gone out: fills it again, or ends the transmission if the last fill had no room for that.
+@inline(always) @overflow(wrap)
+priv fn on_threshold(channel: u32) needs { std.Unsafe, Shared, idf.Rtos, idf.Words } {
+    let transaction = get(channel, CURRENT)
+    let sent = get(transaction, SENT)
+    if get(transaction, FLAGS) & ENCODED != 0 {
+        mark_end(channel)
+        sent += 1
+    } else {
+        sent += Shared.encode(channel, transaction)
+    }
+    set(transaction, SENT, sent)
+    // The end of the first half and of the second, in turn.
+    set(channel, END, get(channel, PING_PONG) * 3 - get(channel, END))
+}
+
+/// The transmission has ended: hands its descriptor back, tells the user, and starts the next. Answers whether
+/// a task woke that should run now.
+@inline(always) @overflow(wrap)
+priv fn on_end(channel: u32) -> bool needs { std.Unsafe, Shared, Queue, Callback, idf.Cpu, idf.Libc } {
+    let woken = Woken { value: idf.FALSE }
+    let yields = false
+    if idf.exchange(channel + STATE, RUNNING, CHANGING) {
+        let transaction = get(channel, CURRENT)
+        let _ = Queue.send_from_isr(get(channel, FINISHED), Item { at: transaction }, mut woken, 0)
+        yields = woken.value == idf.TRUE
+        set(channel, CURRENT, 0)
+        idf.atomic_store(channel + STATE, ENABLED)
+        let on_done = get(channel, ON_DONE)
+        if on_done != 0 && Callback.on_done(on_done.to_u64(), channel, Event { symbols: get(transaction, SENT) }, get(channel, USER)) { yields = true }
+    }
+    if idf.exchange(channel + STATE, ENABLED, CHANGING) {
+        let next = Item { at: 0 }
+        if Queue.receive_from_isr(get(channel, PROGRESS), mut next, mut woken) == idf.TRUE {
+            idf.check(next.at != 0, c"/IDF/components/esp_driver_rmt/src/rmt_tx.c", 972, c"rmt_isr_handle_tx_done", c"trans_desc")
+            idf.atomic_store(channel + STATE, RUNNING)
+            Shared.start(channel, next.at)
+            if woken.value == idf.TRUE { yields = true }
+        } else {
+            idf.atomic_store(channel + STATE, ENABLED)
+        }
+    }
+    yields
+}
+
+@export("rmt_tx_default_isr")
+@overflow(wrap)
+pub fn default_isr(channel: u32) {
+    provide { std.Unsafe, Shared, Driver, Queue, idf.Rtos, idf.Cpu, idf.Libc, idf.Words } { provide { Callback } {
+        let id = get(channel, ID)
+        let status = idf.reg_read(INTR_STATUS) & (done_bit(id) | threshold_bit(id))
+        idf.reg_write(INTR_CLEAR, status)
+        if status & threshold_bit(id) != 0 { on_threshold(channel) }
+        if status & done_bit(id) != 0 && on_end(channel) { Driver.switch_after_isr() }
+    } }
+}
+
+@export("rmt_tx_switch_gpio")
+@overflow(wrap)
+pub fn switch_gpio(channel: u32, pad: u32, inverted: bool) -> i32 {
+    provide { std.Unsafe, Data, Driver, Pin, idf.Cpu, idf.Log } {
+        if channel == 0 || get(channel, DIRECTION) != 0 { return refuse(idf.INVALID_ARG, c"rmt_tx_switch_gpio", 1143, c"invalid channel") }
+        if !valid_output(pad) { return bad_pin(c"rmt_tx_switch_gpio", 1144, pad) }
+        if !idf.exchange(channel + STATE, INIT, CHANGING) { return refuse(idf.INVALID_STATE, c"rmt_tx_switch_gpio", 1178, c"channel is not in init state") }
+        let old = get(channel, PIN)
+        if old.to_i32() >= 0 {
+            let _ = Pin.output_off(old)
+            let _ = Pin.revoke(pad_bit(old))
+        }
+        connect(get(channel, ID), pad, inverted)
+        set(channel, PIN, pad)
+        idf.atomic_store(channel + STATE, INIT)
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            Driver.carrier(idf.DEBUG, c"rmt", c"D (%lu) %s: switch tx channel(%d,%d) gpio to %d\n", idf.Log.timestamp(), c"rmt", get(get(channel, GROUP), GROUP_ID), get(channel, ID), pad)
+        }
+        idf.OK
+    }
+}
+
+pub fn root() {}
