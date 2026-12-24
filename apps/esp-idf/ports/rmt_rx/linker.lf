@@ -1,0 +1,9 @@
+# The function rmt_rx.c marks IRAM_ATTR, and the messages it keeps in RAM with ESP_DRAM_LOGE. IDF's own
+# linker.lf places rmt_receive.
+[mapping:blood_rmt_rx]
+archive: libesp_driver_rmt.a
+entries:
+    rmt_rx: rmt_rx_default_isr (noflash)
+    rmt_rx: blood_rmt_rx_tag (noflash)
+    rmt_rx: blood_rmt_rx_user_small (noflash)
+    rmt_rx: blood_rmt_rx_memory_small (noflash)

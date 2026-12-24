@@ -1,0 +1,525 @@
+// SPDX-FileCopyrightText: 2022-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_rmt/src/rmt_rx.c, with parts of
+// components/hal/esp32/include/hal/rmt_ll.h and gpio_ll.h.
+
+/// The receive half of the RMT driver: every function `components/esp_driver_rmt/src/rmt_rx.c` exports on
+/// the ESP32, a channel's methods and its interrupt handler.
+///
+/// The hardware writes the pulses it sees into the channel's memory as symbols until the line rests, and its
+/// interrupt copies them to the user's buffer. The ESP32 cannot go on past the end of that memory: a longer
+/// frame loses its end, so C's code for receiving piece by piece is left out, with the code for DMA.
+///
+/// The handler is in IRAM, and [[receive]] too with `CONFIG_RMT_RECV_FUNC_IN_IRAM`. `layout.c` holds gcc to
+/// the offsets below.
+namespace rmt_rx;
+
+/// `rmt_group_t`, by byte offset.
+priv const GROUP_ID: u32 = 0
+priv const GROUP_MUX: u32 = 4
+priv const GROUP_HAL: u32 = 12
+priv const GROUP_OCCUPIED: u32 = 24
+priv const GROUP_CHANNELS: u32 = 60
+
+/// `rmt_channel_t`, which starts a `rmt_rx_channel_t`.
+priv const ID: u32 = 0
+priv const PIN: u32 = 4
+priv const MASK: u32 = 8
+priv const BLOCKS: u32 = 12
+priv const GROUP: u32 = 16
+priv const MUX: u32 = 20
+priv const RESOLUTION: u32 = 28
+priv const INTR: u32 = 32
+priv const STATE: u32 = 36
+priv const DIRECTION: u32 = 40
+priv const MEMORY: u32 = 44
+priv const PM_LOCK: u32 = 52
+priv const DELETE: u32 = 56 + 16 * sdkconfig.PM_ENABLE
+priv const SET_CARRIER: u32 = DELETE + 4
+priv const ENABLE: u32 = DELETE + 8
+priv const DISABLE: u32 = DELETE + 12
+
+/// The rest of a `rmt_rx_channel_t`, its one transaction included.
+priv const FILTER_HERTZ: u32 = DELETE + 16
+priv const OFFSET: u32 = FILTER_HERTZ + 4
+priv const PING_PONG: u32 = FILTER_HERTZ + 8
+priv const ON_DONE: u32 = FILTER_HERTZ + 12
+priv const USER: u32 = FILTER_HERTZ + 16
+priv const BUFFER: u32 = FILTER_HERTZ + 20
+priv const BUFFER_BYTES: u32 = FILTER_HERTZ + 24
+priv const RECEIVED: u32 = FILTER_HERTZ + 28
+priv const COPIED: u32 = FILTER_HERTZ + 32
+priv const DMA_INDEX: u32 = FILTER_HERTZ + 36
+priv const FLAGS: u32 = FILTER_HERTZ + 40
+priv const BYTES: u32 = FILTER_HERTZ + 60
+
+/// `rmt_channel_direction_t`.
+priv const RECEIVES: u32 = 1
+
+/// `rmt_fsm_t`. `CHANGING` is `RMT_FSM_WAIT`, held by whoever is moving the channel between the others.
+priv const INIT: u32 = 0
+priv const ENABLED: u32 = 1
+priv const RUNNING: u32 = 2
+priv const CHANGING: u32 = 3
+
+/// `RMT_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.RMT_ISR_IRAM_SAFE != 0 || sdkconfig.RMT_RECV_FUNC_IN_IRAM != 0 { 0x804 } else { 0x1000 }
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+priv const CLOCK_APB: u32 = 4
+
+/// The peripheral's registers: two for each channel's config, 8 bytes apart, and one status word a channel.
+priv const CONF0: u32 = 0x3FF5_6020
+priv const CONF1: u32 = 0x3FF5_6024
+priv const STATUS: u32 = 0x3FF5_6060
+priv const INTR_RAW: u32 = 0x3FF5_60A0
+priv const INTR_STATUS: u32 = 0x3FF5_60A4
+priv const INTR_ENABLE: u32 = 0x3FF5_60A8
+priv const INTR_CLEAR: u32 = 0x3FF5_60AC
+
+priv const CONF0_IDLE: u32 = 0xFFFF << 8
+priv const CONF0_BLOCKS: u32 = 15 << 24
+priv const CONF1_RECEIVE: u32 = 1 << 1
+priv const CONF1_RESET_WRITE: u32 = 1 << 2
+priv const CONF1_RESET_APB: u32 = 1 << 4
+priv const CONF1_HARDWARE_OWNS: u32 = 1 << 5
+priv const CONF1_FILTER_ENABLE: u32 = 1 << 7
+priv const CONF1_FILTER: u32 = 0xFF << 8
+priv const STATUS_WRITTEN: u32 = 0x3FF
+priv const MOST_FILTER: u32 = 255
+priv const MOST_IDLE: u32 = 65535
+
+/// The channels' memory, `RMTMEM`: whole words only, which is how the ROM's `memcpy` reads aligned ones.
+priv const RMT_MEMORY: u32 = 0x3FF5_6800
+priv const SYMBOLS: u32 = 64
+priv const CHANNELS: u32 = 8
+
+priv const PADS: u32 = 40
+priv const VALID: u64 = 0xFF_0EFF_FFFF
+priv const FUNCTION_GPIO: u32 = 2
+priv const ALWAYS_LOW: u32 = 0x30
+priv const OUTPUT_ENABLE: u32 = 0x3FF4_4024
+priv const OUTPUT1_ENABLE: u32 = 0x3FF4_4030
+
+priv extern service Data {
+    @c_symbol("rmt_periph_signals") fn signals() -> std.ffi.Ptr<u32>;
+    /// C's `DRAM_STR`s: `linker.lf` keeps them in RAM, for messages printed with the flash cache off. They are
+    /// "rmt", "E %s: user buffer too small, received symbols truncated\n" and "E %s: hw buffer too small, ..".
+    @c_static("blood_rmt_rx_tag", init: [0x0074_6D72], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_rmt_rx_user_small", init: [0x7325_2045, 0x7375_203A, 0x6220_7265, 0x6566_6675, 0x6F74_2072, 0x6D73_206F, 0x2C6C_6C61,
+        0x6365_7220, 0x6576_6965, 0x7973_2064, 0x6C6F_626D, 0x7274_2073, 0x6163_6E75, 0x0A64_6574, 0x0000_0000], const: true) fn user_small() -> std.ffi.Ptr<u32>;
+    @c_static("blood_rmt_rx_memory_small", init: [0x7325_2045, 0x7768_203A, 0x6675_6220, 0x2072_6566, 0x206F_6F74, 0x6C61_6D73, 0x7220_2C6C,
+        0x6965_6365, 0x2064_6576, 0x626D_7973, 0x2073_6C6F, 0x6E75_7274, 0x6574_6163, 0x0000_0A64], const: true) fn memory_small() -> std.ffi.Ptr<u32>;
+    @c_symbol("rmt_rx_default_isr") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_del_rx_channel") fn delete() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_rx_demodulate_carrier") fn set_carrier() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_rx_enable") fn enable() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_rx_disable") fn disable() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Driver {
+    fn acquire_group(id: u32) -> u32 = "rmt_acquire_group_handle";
+    fn release_group(group: u32) = "rmt_release_group_handle";
+    fn select_clock(channel: u32, source: u32, resolution: u32) -> i32 = "rmt_select_periph_clock";
+    fn set_priority(group: u32, priority: u32) -> bool = "rmt_set_intr_priority_to_group";
+    fn intr_flags(group: u32) -> u32 = "rmt_get_isr_flags";
+    fn hal_reset(hal: u32, channel: u32) = "rmt_hal_rx_channel_reset";
+    fn clock_hertz(source: u32, precision: u32, out: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bits: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn created(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, channel: u32, at: u32, pin: u32, hertz: u32, memory: u32, half: u32) = "esp_log_write";
+    fn deleted(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, channel: u32) = "esp_log_write";
+}
+
+priv extern service Pin {
+    fn select(pad: u32, function: u32) -> i32 = "gpio_func_sel";
+    fn input_on(pad: u32) -> i32 = "gpio_input_enable";
+    fn pull_up(pad: u32) -> i32 = "gpio_pullup_en";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+}
+
+/// `rmt_rx_done_event_data_t`.
+@repr(C) @derive(Copy)
+pub struct Event { symbols: u32, count: u32, flags: u32 }
+priv const LAST: u32 = 1
+
+priv extern service Callback { @indirect fn on_done(callback: u64, channel: u32, event: Event, user: u32) -> bool; }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"rmt", func, line, text)
+    code
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// Sets or clears bits of one of a channel's config registers: one bitfield assignment in C.
+@inline(always) @overflow(wrap)
+priv fn conf0(id: u32, mask: u32, value: u32) needs { std.Unsafe } { idf.reg_field(CONF0 + 8 * id, mask, value) }
+@inline(always) @overflow(wrap)
+priv fn conf1(id: u32, bits: u32, on: bool) needs { std.Unsafe } { idf.reg_field(CONF1 + 8 * id, bits, if on { bits } else { 0 }) }
+/// `rmt_ll_rx_reset_pointer`: the next symbol goes to the start of the memory.
+@inline(always)
+priv fn reset_pointer(id: u32) needs { std.Unsafe } {
+    conf1(id, CONF1_RESET_WRITE, true)
+    conf1(id, CONF1_RESET_WRITE, false)
+    conf1(id, CONF1_RESET_APB, true)
+    conf1(id, CONF1_RESET_APB, false)
+}
+
+/// `RMT_LL_EVENT_RX_DONE` and `RMT_LL_EVENT_RX_ERROR`.
+@inline(always) @overflow(wrap)
+priv fn done_bit(id: u32) -> u32 { 1u32 << (id * 3 + 1 & 31) }
+@inline(always) @overflow(wrap)
+priv fn error_bit(id: u32) -> u32 { 1u32 << (id * 3 + 2 & 31) }
+
+@inline(always)
+priv fn valid(pad: u32) -> bool { pad < PADS && VALID >> pad.to_u64() & 1 != 0 }
+/// `rmt_periph_signals.groups[0].channels[id].rx_sig`.
+@inline(always) @overflow(wrap)
+priv fn signal(id: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.signals().raw().to_u32() + 8 + 8 * id) }
+
+/// Gives the channel as many of the group's blocks of memory, all in a row, as its symbols need. A channel
+/// is named by its first block.
+@overflow(wrap)
+priv fn join_group(channel: u32, symbols: u32) -> i32 needs { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+    let blocks = symbols / SYMBOLS
+    if blocks * SYMBOLS < symbols { blocks += 1 }
+    set(channel, PING_PONG, blocks * SYMBOLS / 2)
+    set(channel, BLOCKS, blocks)
+    let mask = (1u32 << (blocks & 31)) - 1
+    let group = Driver.acquire_group(0)
+    if group == 0 {
+        idf.refused_number(c"rmt", c"rmt_rx_register_to_group", 119, c"E (%lu) %s: %s(%d): no mem for group (%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no mem for group (%d)\u{1b}[0m\n", 0)
+        return idf.NO_MEM
+    }
+    let place = CHANNELS
+    idf.enter_from_task(group + GROUP_MUX)
+    for i in 0..CHANNELS {
+        if get(group, GROUP_OCCUPIED) & mask << (i & 31) == 0 {
+            set(group, GROUP_OCCUPIED, get(group, GROUP_OCCUPIED) | mask << (i & 31))
+            set(group, GROUP_CHANNELS + 4 * i, channel)
+            place = i
+            break
+        }
+    }
+    idf.exit_from_task(group + GROUP_MUX)
+    if place == CHANNELS {
+        Driver.release_group(group)
+        return refuse(idf.NOT_FOUND, c"rmt_rx_register_to_group", 141, c"no free rx channels")
+    }
+    set(channel, ID, place)
+    set(channel, MASK, mask)
+    set(channel, GROUP, group)
+    idf.OK
+}
+
+@overflow(wrap)
+priv fn leave_group(channel: u32, group: u32) needs { std.Unsafe, Driver, idf.Rtos } {
+    let id = get(channel, ID)
+    idf.enter_from_task(group + GROUP_MUX)
+    set(group, GROUP_CHANNELS + 4 * id, 0)
+    set(group, GROUP_OCCUPIED, get(group, GROUP_OCCUPIED) & ~(get(channel, MASK) << (id & 31)))
+    idf.exit_from_task(group + GROUP_MUX)
+    Driver.release_group(group)
+}
+
+@overflow(wrap)
+priv fn destroy(channel: u32) -> i32 needs { std.Unsafe, Data, Driver, Pin, idf.Rtos, idf.Libc, idf.Log } {
+    // -1 until there is a pad. The peripheral then listens to a constant low instead.
+    if idf.load_i32(channel + PIN) >= 0 { Pin.connect_in(ALWAYS_LOW, signal(get(channel, ID)), false) }
+    if get(channel, INTR) != 0 {
+        let e = Driver.intr_free(get(channel, INTR))
+        if e != idf.OK { return refuse(e, c"rmt_rx_destroy", 165, c"delete interrupt service failed") }
+    }
+    if get(channel, PM_LOCK) != 0 {
+        let e = Driver.pm_delete(get(channel, PM_LOCK))
+        if e != idf.OK { return refuse(e, c"rmt_rx_destroy", 168, c"delete pm_lock failed") }
+    }
+    if get(channel, GROUP) != 0 { leave_group(channel, get(channel, GROUP)) }
+    idf.Libc.free(channel)
+    idf.OK
+}
+
+/// `rmt_rx_channel_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { pin: u32, clock: u32, resolution: u32, symbols: u32, priority: i32, flags: u32 }
+priv const CONFIG_INVERT: u32 = 1
+priv const CONFIG_DMA: u32 = 2
+priv const CONFIG_LOOP_BACK: u32 = 4
+priv const CONFIG_POWER_DOWN: u32 = 8
+
+@cold
+priv fn bad_priority(line: i32, priority: i32) -> i32 needs { idf.Log } {
+    idf.refused_number(c"rmt", c"rmt_new_rx_channel", line, c"E (%lu) %s: %s(%d): invalid interrupt priority:%d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid interrupt priority:%d\u{1b}[0m\n", priority.to_u32())
+    idf.INVALID_ARG
+}
+
+@overflow(wrap)
+priv fn check_config(c: Config) -> i32 needs { idf.Log } {
+    if !valid(c.pin) {
+        idf.refused_number(c"rmt", c"rmt_new_rx_channel", 199, c"E (%lu) %s: %s(%d): invalid GPIO number %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid GPIO number %d\u{1b}[0m\n", c.pin)
+        return idf.INVALID_ARG
+    }
+    if c.symbols & 1 != 0 || c.symbols < SYMBOLS {
+        idf.refused_number(c"rmt", c"rmt_new_rx_channel", 200, c"E (%lu) %s: %s(%d): mem_block_symbols must be even and at least %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): mem_block_symbols must be even and at least %d\u{1b}[0m\n", SYMBOLS)
+        return idf.INVALID_ARG
+    }
+    if c.flags & CONFIG_DMA != 0 { return refuse(idf.NOT_SUPPORTED, c"rmt_new_rx_channel", 203, c"DMA not supported") }
+    if c.flags & CONFIG_POWER_DOWN != 0 { return refuse(idf.NOT_SUPPORTED, c"rmt_new_rx_channel", 207, c"not able to power down in light sleep") }
+    idf.OK
+}
+
+/// Joins the group and sets the hardware up: the interrupt, the clock, the channel's registers and its pad.
+@overflow(wrap)
+priv fn set_up(channel: u32, c: Config) -> i32 needs { std.Unsafe, Data, Driver, Pin, idf.Rtos, idf.Log } {
+    let joined = join_group(channel, c.symbols)
+    if joined != idf.OK { return refuse(joined, c"rmt_new_rx_channel", 243, c"register channel failed") }
+    let (group, id) = (get(channel, GROUP), get(channel, ID))
+    idf.enter_from_task(group + GROUP_MUX)
+    Driver.hal_reset(group + GROUP_HAL, id)
+    idf.exit_from_task(group + GROUP_MUX)
+    if Driver.set_priority(group, c.priority.to_u32()) { return refuse(idf.INVALID_ARG, c"rmt_new_rx_channel", 272, c"intr_priority conflict") }
+    let installed = Driver.intr_alloc(idf.load(Data.signals().raw().to_u32()), Driver.intr_flags(group), INTR_STATUS, done_bit(id),
+        std.ffi.CFn.raw(Data.handler()).to_u32(), channel, channel + INTR)
+    if installed != idf.OK { return refuse(installed, c"rmt_new_rx_channel", 279, c"install rx interrupt failed") }
+    set(channel, DIRECTION, RECEIVES)
+    let clocked = Driver.select_clock(channel, c.clock, c.resolution)
+    if clocked != idf.OK { return refuse(clocked, c"rmt_new_rx_channel", 284, c"set clock resolution failed") }
+    // The filter counts APB clocks, whatever clock the channel has. C writes the group's resolution here first.
+    let _ = Driver.clock_hertz(CLOCK_APB, 0, channel + FILTER_HERTZ)
+    conf0(id, CONF0_BLOCKS, get(channel, BLOCKS) << 24)
+    conf1(id, CONF1_HARDWARE_OWNS, true)
+    let _ = Pin.select(c.pin, FUNCTION_GPIO)
+    let _ = Pin.input_on(c.pin)
+    let _ = Pin.pull_up(c.pin)
+    Pin.connect_in(c.pin, signal(id), c.flags & CONFIG_INVERT != 0)
+    set(channel, PIN, c.pin)
+    if c.flags & CONFIG_LOOP_BACK != 0 {
+        if c.pin < 32 { idf.reg_write(OUTPUT_ENABLE, 1u32 << (c.pin & 31)) } else { idf.reg_field(OUTPUT1_ENABLE, 0xFF, 1u32 << (c.pin - 32 & 31)) }
+    }
+    set(channel, MUX, idf.MUX_FREE)
+    set(channel, MUX + 4, 0)
+    set(channel, STATE, INIT)
+    set(channel, MEMORY, RMT_MEMORY + 4 * SYMBOLS * id)
+    set(channel, DELETE, std.ffi.CFn.raw(Data.delete()).to_u32())
+    set(channel, SET_CARRIER, std.ffi.CFn.raw(Data.set_carrier()).to_u32())
+    set(channel, ENABLE, std.ffi.CFn.raw(Data.enable()).to_u32())
+    set(channel, DISABLE, std.ffi.CFn.raw(Data.disable()).to_u32())
+    idf.OK
+}
+
+/// As in C, a null config is read before it is checked.
+@export("rmt_new_rx_channel")
+@overflow(wrap)
+pub fn new_rx_channel(config: std.ffi.Ptr<Config>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Pin, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 { Driver.log_level(c"rmt", idf.DEBUG) }
+        let c = config.read_unchecked()
+        if c.priority < 0 { return bad_priority(195, c.priority) }
+        if c.priority > 0 && 1u32 << (c.priority.to_u32() & 31) & LOW_MEDIUM_PRIORITIES == 0 { return bad_priority(196, c.priority) }
+        if out == 0 || c.resolution == 0 { return refuse(idf.INVALID_ARG, c"rmt_new_rx_channel", 198, c"invalid argument") }
+        let fine = check_config(c)
+        if fine != idf.OK { return fine }
+        let channel = idf.Libc.calloc(1, BYTES, CAPS)
+        if channel == 0 { return refuse(idf.NO_MEM, c"rmt_new_rx_channel", 213, c"no mem for rx channel") }
+        set(channel, PIN, 0xFFFF_FFFF)
+        let ready = set_up(channel, c)
+        if ready != idf.OK {
+            let _ = destroy(channel)
+            return ready
+        }
+        idf.store(out, channel)
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            Driver.created(idf.DEBUG, c"rmt", c"D (%lu) %s: new rx channel(%d,%d) at %p, gpio=%d, res=%luHz, hw_mem_base=%p, ping_pong_size=%d\n",
+                idf.Log.timestamp(), c"rmt", get(get(channel, GROUP), GROUP_ID), get(channel, ID), channel, c.pin, get(channel, RESOLUTION), get(channel, MEMORY), get(channel, PING_PONG))
+        }
+        idf.OK
+    }
+}
+
+@export("rmt_del_rx_channel")
+@overflow(wrap)
+pub fn del_rx_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Pin, idf.Rtos, idf.Cpu, idf.Libc, idf.Log } {
+        if idf.atomic_load(channel + STATE) != INIT { return refuse(idf.INVALID_STATE, c"rmt_del_rx_channel", 344, c"channel not in init state") }
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 {
+            Driver.deleted(idf.DEBUG, c"rmt", c"D (%lu) %s: del rx channel(%d,%d)\n", idf.Log.timestamp(), c"rmt", get(get(channel, GROUP), GROUP_ID), get(channel, ID))
+        }
+        let e = destroy(channel)
+        if e != idf.OK { refuse(e, c"rmt_del_rx_channel", 352, c"destroy rx channel failed") } else { idf.OK }
+    }
+}
+
+@export("rmt_rx_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(channel: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if channel == 0 || callbacks == 0 { return refuse(idf.INVALID_ARG, c"rmt_rx_register_event_callbacks", 358, c"invalid argument") }
+        if get(channel, DIRECTION) != RECEIVES { return refuse(idf.INVALID_ARG, c"rmt_rx_register_event_callbacks", 359, c"invalid channel direction") }
+        let on_done = idf.load(callbacks)
+        if sdkconfig.RMT_ISR_IRAM_SAFE != 0 {
+            if on_done != 0 && !idf.in_iram(on_done) { return refuse(idf.INVALID_ARG, c"rmt_rx_register_event_callbacks", 364, c"on_recv_done callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"rmt_rx_register_event_callbacks", 367, c"user context not in internal RAM") }
+        }
+        set(channel, ON_DONE, on_done)
+        set(channel, USER, user)
+        idf.OK
+    }
+}
+
+@inline(always)
+priv fn refuse_isr(code: i32, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    idf.refused_isr(c"rmt", c"rmt_receive", line, text)
+    code
+}
+
+/// `ns` as a count of `hertz`, and the longest time a register that holds up to `most` can stand for, which
+/// only a message asks for: a build without messages has no division by zero to check for in IRAM.
+@inline(always) @overflow(wrap)
+priv fn count_of(ns: u32, hertz: u32) -> u32 { (hertz.to_u64() * ns.to_u64() / 1_000_000_000).to_u32() }
+@inline(always) @overflow(wrap)
+priv fn longest(most: u32, hertz: u32) -> u32 { if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT != 0 { 0 } else { (most.to_u64() * 1_000_000_000 / hertz.to_u64()).to_u32() } }
+
+/// Starts receiving one frame into `buffer`. The user may call it from the callback of the frame before.
+@export("rmt_receive")
+@overflow(wrap)
+pub fn receive(channel: u32, buffer: u32, bytes: u32, config: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Log, idf.Early } {
+        if channel == 0 || buffer == 0 || bytes == 0 || config == 0 { return refuse_isr(idf.INVALID_ARG, 378, c"invalid argument") }
+        if get(channel, DIRECTION) != RECEIVES { return refuse_isr(idf.INVALID_ARG, 379, c"invalid channel direction") }
+        if get(config, 8) & 1 != 0 { return refuse_isr(idf.NOT_SUPPORTED, 381, c"partial receive not supported") }
+        if (buffer | bytes) & 3 != 0 {
+            idf.refused_number_isr(c"rmt", c"rmt_receive", 400, c"E (%lu) %s: %s(%d): buffer address or size are not %zu bytes aligned\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): buffer address or size are not %zu bytes aligned\u{1b}[0m\n", 4)
+            return idf.INVALID_ARG
+        }
+        let id = get(channel, ID)
+        let shortest = get(config, 0)
+        let filter = count_of(shortest, get(channel, FILTER_HERTZ))
+        let idle = count_of(get(config, 4), get(channel, RESOLUTION))
+        if filter > MOST_FILTER {
+            idf.refused_number_isr(c"rmt", c"rmt_receive", 409, c"E (%lu) %s: %s(%d): signal_range_min_ns too big, should be less than %lu ns\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): signal_range_min_ns too big, should be less than %lu ns\u{1b}[0m\n", longest(MOST_FILTER, get(channel, FILTER_HERTZ)))
+            return idf.INVALID_ARG
+        }
+        if idle > MOST_IDLE {
+            idf.refused_number_isr(c"rmt", c"rmt_receive", 410, c"E (%lu) %s: %s(%d): signal_range_max_ns too big, should be less than %lu ns\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): signal_range_max_ns too big, should be less than %lu ns\u{1b}[0m\n", longest(MOST_IDLE, get(channel, RESOLUTION)))
+            return idf.INVALID_ARG
+        }
+        if !idf.exchange(channel + STATE, ENABLED, CHANGING) { return refuse_isr(idf.INVALID_STATE, 414, c"channel not in enable state") }
+        set(channel, BUFFER, buffer)
+        set(channel, BUFFER_BYTES, bytes)
+        set(channel, RECEIVED, 0)
+        set(channel, COPIED, 0)
+        set(channel, DMA_INDEX, 0)
+        set(channel, FLAGS, 0)
+        set(channel, OFFSET, 0)
+        idf.enter(channel + MUX)
+        reset_pointer(id)
+        conf1(id, CONF1_HARDWARE_OWNS, true)
+        // Pulses shorter than the filter are noise, and a line at rest for longer than the threshold ends the frame.
+        idf.reg_field(CONF1 + 8 * id, CONF1_FILTER, filter << 8)
+        conf1(id, CONF1_FILTER_ENABLE, shortest != 0)
+        conf0(id, CONF0_IDLE, idle << 8)
+        conf1(id, CONF1_RECEIVE, true)
+        // Until the interrupt that ends the frame.
+        idf.atomic_store(channel + STATE, RUNNING)
+        idf.exit(channel + MUX)
+        idf.OK
+    }
+}
+
+/// The ESP32's receiver cannot take a carrier off the signal.
+@export("rmt_rx_demodulate_carrier")
+pub fn demodulate_carrier(channel: u32, config: u32) -> i32 { provide { idf.Log } { refuse(idf.NOT_SUPPORTED, c"rmt_rx_demodulate_carrier", 468, c"rx demodulation not supported") } }
+
+@export("rmt_rx_enable")
+@overflow(wrap)
+pub fn enable(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Cpu, idf.Log } {
+        if !idf.exchange(channel + STATE, INIT, CHANGING) { return refuse(idf.INVALID_STATE, c"rmt_rx_enable", 508, c"channel not in init state") }
+        let group = get(channel, GROUP)
+        if get(channel, PM_LOCK) != 0 { let _ = Driver.pm_acquire(get(channel, PM_LOCK)) }
+        idf.enter_from_task(group + GROUP_MUX)
+        idf.reg_set(INTR_ENABLE, done_bit(get(channel, ID)))
+        idf.exit_from_task(group + GROUP_MUX)
+        idf.atomic_store(channel + STATE, ENABLED)
+        idf.OK
+    }
+}
+
+@export("rmt_rx_disable")
+@overflow(wrap)
+pub fn disable(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Cpu, idf.Log } {
+        if !idf.exchange(channel + STATE, ENABLED, CHANGING) && !idf.exchange(channel + STATE, RUNNING, CHANGING) {
+            return refuse(idf.INVALID_STATE, c"rmt_rx_disable", 551, c"channel not in enable or run state")
+        }
+        let (group, id) = (get(channel, GROUP), get(channel, ID))
+        idf.enter_from_task(channel + MUX)
+        conf1(id, CONF1_RECEIVE, false)
+        idf.exit_from_task(channel + MUX)
+        idf.enter_from_task(group + GROUP_MUX)
+        idf.reg_clear(INTR_ENABLE, done_bit(id))
+        idf.reg_write(INTR_CLEAR, done_bit(id))
+        idf.exit_from_task(group + GROUP_MUX)
+        if get(channel, PM_LOCK) != 0 { let _ = Driver.pm_release(get(channel, PM_LOCK)) }
+        idf.atomic_store(channel + STATE, INIT)
+        idf.OK
+    }
+}
+
+/// The frame has ended: copies its symbols out, as many as there is room for, and tells the user, who may start
+/// the next. Answers whether a task woke that should run now.
+@inline(always) @overflow(wrap)
+priv fn on_end(channel: u32, id: u32) -> bool needs { std.Unsafe, Data, Callback, idf.Rtos, idf.Cpu, idf.Libc, idf.Early } {
+    let on_done = get(channel, ON_DONE)
+    idf.reg_write(INTR_CLEAR, done_bit(id))
+    idf.enter(channel + MUX)
+    conf1(id, CONF1_RECEIVE, false)
+    idf.exit(channel + MUX)
+    let end = (idf.reg_read(STATUS + 4 * id) & STATUS_WRITTEN) - SYMBOLS * id
+    let start = get(channel, OFFSET)
+    let bytes = 4 * (if end >= start { end - start } else { start - end })
+    let room = get(channel, BUFFER_BYTES) - get(channel, COPIED)
+    if bytes > room {
+        idf.ram_error(Data.user_small().raw().to_u32(), Data.tag().raw().to_u32())
+        bytes = room
+    }
+    idf.enter(channel + MUX)
+    conf1(id, CONF1_HARDWARE_OWNS, false)
+    let _ = idf.Libc.copy(get(channel, BUFFER) + get(channel, COPIED), get(channel, MEMORY) + 4 * start, bytes)
+    conf1(id, CONF1_HARDWARE_OWNS, true)
+    idf.exit(channel + MUX)
+    // The hardware had more to write than its memory holds. That flag clears only once the pointer is back.
+    if idf.reg_read(INTR_RAW) & error_bit(id) != 0 {
+        idf.enter(channel + MUX)
+        reset_pointer(id)
+        idf.exit(channel + MUX)
+        idf.reg_write(INTR_CLEAR, error_bit(id))
+        idf.ram_error(Data.memory_small().raw().to_u32(), Data.tag().raw().to_u32())
+    }
+    set(channel, COPIED, get(channel, COPIED) + bytes)
+    set(channel, RECEIVED, get(channel, RECEIVED) + bytes / 4)
+    idf.atomic_store(channel + STATE, ENABLED)
+    on_done != 0 && Callback.on_done(on_done.to_u64(), channel, Event { symbols: get(channel, BUFFER), count: get(channel, RECEIVED), flags: LAST }, get(channel, USER))
+}
+
+@export("rmt_rx_default_isr")
+@overflow(wrap)
+pub fn default_isr(channel: u32) {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Cpu, idf.Libc, idf.Early } { provide { Callback } {
+        let id = get(channel, ID)
+        if idf.reg_read(INTR_STATUS) & done_bit(id) != 0 && on_end(channel, id) { Driver.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}
