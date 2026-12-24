@@ -1,0 +1,38 @@
+/// Two link options on one definition, for the Unity cases in `main/test_together.c`. Each option alone has
+/// an app of its own beside this one. C defines the `tg_win_` functions again and leaves the `tg_def_` ones.
+namespace together;
+
+priv extern service Data {
+    /// `static const DRAM_ATTR`: read-only to C and Blood, in RAM for code that runs without flash.
+    @c_static("tg_table", init: [0x11112222, 77, "tg_def_pick"], section: ".dram1.tg", const: true) fn table() -> std.ffi.Ptr<u32>;
+}
+
+/// `__attribute__((weak)) IRAM_ATTR`, reading the table: nothing here may be in flash.
+@export("tg_def_pick", weak: true, section: ".iram1.tg_def")
+pub fn def_pick(i: u32) -> u32 { provide { std.Unsafe, Data } { idf.load(Data.table().raw().to_u32().wrapping_add((i & 1).wrapping_mul(4))) } }
+@export("tg_win_pick", weak: true, section: ".iram1.tg_win")
+pub fn win_pick(i: u32) -> u32 { i }
+
+/// Blood's calls of a placed weak function reach whichever definition won.
+@export("tg_calls_pick")
+pub fn calls_pick(i: u32) -> u32 { def_pick(i) ^ win_pick(i) }
+
+/// A default that takes C's `va_list`.
+@export("tg_def_vsum", weak: true)
+pub fn def_vsum(n: u32, mut args: std.ffi.VaList) -> u32 {
+    let sum: u32 = 0
+    provide { std.Unsafe } { for _ in 0..n { sum = sum.wrapping_add(args.next_u32()) } }
+    sum
+}
+@export("tg_win_vsum", weak: true)
+pub fn win_vsum(n: u32, mut args: std.ffi.VaList) -> u32 { provide { std.Unsafe } { n + args.next_u32() } }
+
+/// `...` handed on to both, each of which gets a copy and starts at the first argument.
+@export("tg_sums", variadic: true)
+pub fn sums(n: u32, mut args: std.ffi.VaList) -> u32 { def_vsum(n, mut args) * 1000 + win_vsum(n, mut args) }
+
+/// `IRAM_ATTR` on a function C calls with `...`.
+@export("tg_iram_xor", variadic: true, section: ".iram1.tg_xor")
+pub fn iram_xor(mut args: std.ffi.VaList) -> u32 { provide { std.Unsafe } { args.next_u32() ^ args.next_u32() ^ args.next_u64().to_u32() } }
+
+pub fn root() {}

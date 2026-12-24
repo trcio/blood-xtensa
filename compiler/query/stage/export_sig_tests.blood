@@ -642,7 +642,7 @@ test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, 
                 "@export(\"f\") fn f(args: std.ffi.VaList) {}"
                 "@c_fn(\"f\") fn f(n: u32, mut args: std.ffi.VaList) {}"
                 "@export(\"f\", variadic: true) fn f(mut args: std.ffi.VaList) {}"
-                "@export(\"f\", variadic: true) fn f(format: std.ffi.Ptr<u8>, mut args: std.ffi.VaList) -> i32 { provide { C } { C.twice(args, 1, args); C.log(format, args) } }"
+                "@export(\"f\", variadic: true) fn f(format: std.ffi.Ptr<u8>, mut args: std.ffi.VaList) -> i32 needs { C } { C.twice(args, 1, args); C.log(format, args) }"
                 "@export(\"f\") fn f(args: std.ffi.VaList) {}\nextern service S { @c_symbol(\"f\") fn at() -> std.ffi.CFn<fn(std.ffi.VaList)> }"
             ]
             for src in good { assert export_check_with_ffi("$head$src", req)?.is_clean() }
@@ -665,14 +665,14 @@ test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, 
                 // The list outliving its call.
                 ("fn f(args: std.ffi.VaList) -> std.ffi.VaList { args }", "moved_read_param")
                 ("fn f(mut args: std.ffi.VaList) -> std.ffi.VaList { args }", "view_escapes")
-                ("fn f(args: std.ffi.VaList) -> Keep { Keep { args } }", "")
-                ("fn f(mut args: std.ffi.VaList) -> Keep { Keep { args } }", "")
-                ("fn f(mut args: std.ffi.VaList) -> Maybe { Maybe.Yes { args } }", "")
-                ("fn f(mut keep: Keep, args: std.ffi.VaList) { keep.args = args }", "")
+                ("fn f(args: std.ffi.VaList) -> Keep { Keep { args } }", "moved_read_param")
+                ("fn f(mut args: std.ffi.VaList) -> Keep { Keep { args } }", "mut_place_empty")
+                ("fn f(mut args: std.ffi.VaList) -> Maybe { Maybe.Yes { args } }", "mut_place_empty")
+                ("fn f(mut keep: Keep, args: std.ffi.VaList) { keep.args = args }", "moved_read_param")
                 ("fn f(args: std.ffi.VaList) -> std.ffi.VaList { args.clone() }", "not_copyable")
                 ("fn f(args: std.ffi.VaList) { let mine = std.ffi.VaList { ..args } }", "privacy_violation")
                 ("fn f() -> std.ffi.VaList { std.ffi.VaList { stack: 0, saved: 0, next: 0 } }", "privacy_violation")
-                ("fn f(args: std.ffi.VaList) -> u32 { args.next }", "privacy_violation")
+                ("fn f(args: std.ffi.VaList) -> u32 { args.next }", "sealed_field_read")
             ]
             for (src, why) in bad {
                 let session = export_check_with_ffi("$head$src", req)?

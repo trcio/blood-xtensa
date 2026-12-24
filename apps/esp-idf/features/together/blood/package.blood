@@ -1,0 +1,2 @@
+/// `section`, `const`, `weak` and `variadic` on one definition, checked from C by ../main/test_together.c.
+Package { name: "together", entry: "together.root", ffi: Ffi { symbols: ["*", "@asm"] } }

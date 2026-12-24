@@ -55,6 +55,8 @@ pub fn export_call_signature(plan: ExportSigPlan, c_name: str) -> CSignature {
         ExportParam.Handle { nullable } => CParam.Handle { nullable }
         ExportParam.StructPtr { writable, nullable, .. } => CParam.StructPtr { writable, nullable }
         ExportParam.StructVal { def, .. } => CParam.StructVal { def }
+        // A `va_list` goes by value, as C's does. `variadic` never gets here: it is refused with `weak`.
+        ExportParam.VaList { def, .. } => CParam.StructVal { def }
         ExportParam.Slice { writable } => CParam.Slice { writable }
         ExportParam.TargetInt { kind, signed } => CParam.TargetInt { kind, signed }
     } for p in plan.params]

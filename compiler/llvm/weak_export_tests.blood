@@ -91,6 +91,8 @@ test "every parameter and result an @export takes has its C call" {
         assert (export_call_signature(ExportSigPlan { params: [], ret: from }, "f").ret is CRet.Float) == float
     }
     assert export_call_signature(ExportSigPlan { params: [], ret: ExportRet.Void }, "f").ret is CRet.Void
+    // A `va_list` crosses by value, as the record it is.
+    assert export_call_signature(ExportSigPlan { params: [ExportParam.VaList { def: 7, variadic: false }], ret: ExportRet.Void }, "f").params[0] is CParam.StructVal { def: 7 }
     assert export_call_signature(ExportSigPlan { params: [], ret: ExportRet.Handle { nullable: true } }, "f").ret is CRet.Handle { nullable: true }
 }
 
