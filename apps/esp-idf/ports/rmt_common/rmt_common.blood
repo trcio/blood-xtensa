@@ -1,0 +1,320 @@
+// SPDX-FileCopyrightText: 2022-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_rmt/src/rmt_common.c, with parts of
+// components/hal/esp32/include/hal/rmt_ll.h.
+
+/// What the RMT driver's transmit and receive halves share: every function
+/// `components/esp_driver_rmt/src/rmt_common.c` exports on the ESP32. The one group of eight channels and the
+/// channels in it are `rmt_private.h`'s structs; `layout.c` holds gcc to the offsets below.
+namespace rmt_common;
+
+/// `rmt_group_t`, by byte offset.
+priv const GROUP_MUX: u32 = 4
+priv const GROUP_HAL: u32 = 12
+priv const GROUP_CLOCK: u32 = 16
+priv const GROUP_RESOLUTION: u32 = 20
+priv const GROUP_OCCUPIED: u32 = 24
+priv const GROUP_PRIORITY: u32 = 96
+priv const GROUP_BYTES: u32 = 100
+
+/// `rmt_channel_t`, whose methods follow the power lock's name.
+priv const ID: u32 = 0
+priv const GROUP: u32 = 16
+priv const RESOLUTION: u32 = 28
+priv const DIRECTION: u32 = 40
+priv const PM_LOCK: u32 = 52
+priv const PM_NAME: u32 = 56
+priv const DELETE: u32 = 56 + 16 * sdkconfig.PM_ENABLE
+priv const SET_CARRIER: u32 = DELETE + 4
+priv const ENABLE: u32 = DELETE + 8
+priv const DISABLE: u32 = DELETE + 12
+
+priv const CHANNELS: u32 = 8
+/// `RMT_GROUP_INTR_PRIORITY_UNINITIALIZED`.
+priv const NO_PRIORITY_YET: i32 = -1
+
+/// `RMT_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.RMT_ISR_IRAM_SAFE != 0 || sdkconfig.RMT_RECV_FUNC_IN_IRAM != 0 { 0x804 } else { 0x1000 }
+
+priv const INTR_FLAG_SHARED: u32 = 1 << 8
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+
+/// `rmt_clock_source_t`.
+priv const CLOCK_APB: u32 = 4
+priv const CLOCK_REF_TICK: u32 = 11
+/// `esp_pm_lock_type_t`.
+priv const PM_CPU_FREQ_MAX: u32 = 0
+priv const PM_APB_FREQ_MAX: u32 = 1
+
+/// Channel 0's two config registers; the next channel's are 8 bytes on.
+priv const CONF0: u32 = 0x3FF5_6020
+priv const CONF1: u32 = 0x3FF5_6024
+priv const CONF0_DIVIDER: u32 = 0xFF
+priv const CONF1_FROM_APB: u32 = 1 << 17
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+priv const CLOCK_RMT: u32 = 1 << 9
+
+/// `s_platform`: its lock, the group once there is one, and how many hold it.
+priv const PLATFORM_GROUP: u32 = 4
+priv const PLATFORM_HOLDERS: u32 = 8
+
+priv extern service Data { @c_static("blood_rmt_platform", init: [0; 3]) fn platform() -> std.ffi.MutPtr<u32>; }
+
+priv extern service Driver {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    /// `DPORT_READ_PERI_REG` with both cores running.
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn hal_init(hal: u32) = "rmt_hal_init";
+    fn hal_deinit(hal: u32) = "rmt_hal_deinit";
+    fn clock_enable(source: u32, on: bool) -> i32 = "esp_clk_tree_enable_src";
+    fn clock_hertz(source: u32, precision: u32, out: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn pm_create(kind: u32, arg: i32, name: u32, out: u32) -> i32 = "esp_pm_lock_create";
+    fn name(to: u32, format: std.ffi.CStr, ...group: u32, channel: u32) -> i32 = "sprintf";
+    fn conflict(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, now: u32, asked: u32) = "esp_log_write";
+    fn new_group(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, id: u32, at: u32, occupied: u32) = "esp_log_write";
+}
+
+/// A channel's methods: the transmit or the receive half's.
+priv extern service Method {
+    @indirect fn plain(method: u64, channel: u32) -> i32;
+    @indirect fn carrier(method: u64, channel: u32, config: u32) -> i32;
+}
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"rmt", func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn platform() -> u32 needs { Data } { Data.platform().raw().to_u32() }
+
+/// `rmt_ll_enable_bus_clock` inside `PERIPH_RCC_ATOMIC`, and on the way up `rmt_ll_reset_register`, which
+/// writes the whole reset register as C does.
+priv fn bus_clock(on: bool) needs { std.Unsafe, Driver } {
+    Driver.rcc_enter()
+    let now = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(CLOCK_ENABLE) } else { Driver.dport_read(CLOCK_ENABLE) }
+    idf.reg_write(CLOCK_ENABLE, now & ~CLOCK_RMT | (if on { CLOCK_RMT } else { 0 }))
+    if on {
+        idf.reg_write(CLOCK_RESET, CLOCK_RMT)
+        idf.reg_write(CLOCK_RESET, 0)
+    }
+    Driver.rcc_exit()
+}
+
+/// Makes the group and turns the peripheral on; 0 without memory for it.
+@overflow(wrap)
+priv fn new_group(id: u32) -> u32 needs { std.Unsafe, Data, Driver, idf.Libc } {
+    let group = idf.Libc.calloc(1, GROUP_BYTES, CAPS)
+    if group == 0 { return 0 }
+    set(platform(), PLATFORM_GROUP, group)
+    set(group, 0, id)
+    set(group, GROUP_MUX, idf.MUX_FREE)
+    set(group, GROUP_MUX + 4, 0)
+    // The bits above the channels there are stay taken.
+    set(group, GROUP_OCCUPIED, ~((1u32 << CHANNELS) - 1))
+    set(group, GROUP_CLOCK, 0)
+    idf.store_i32(group + GROUP_PRIORITY, NO_PRIORITY_YET)
+    bus_clock(true)
+    Driver.hal_init(group + GROUP_HAL)
+    group
+}
+
+/// The ESP32 has one group, so `id` is 0.
+@export("rmt_acquire_group_handle")
+@overflow(wrap)
+pub fn acquire_group_handle(id: u32) -> u32 {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        let made = false
+        Driver.lock(platform())
+        let group = get(platform(), PLATFORM_GROUP)
+        if group == 0 {
+            group = new_group(id)
+            made = group != 0
+        }
+        if group != 0 { set(platform(), PLATFORM_HOLDERS, get(platform(), PLATFORM_HOLDERS) + 1) }
+        Driver.unlock(platform())
+        if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 && made {
+            Driver.new_group(idf.DEBUG, c"rmt", c"D (%lu) %s: new group(%d) at %p, occupy=%lx\n", idf.Log.timestamp(), c"rmt", id, group, get(group, GROUP_OCCUPIED))
+        }
+        group
+    }
+}
+
+@export("rmt_release_group_handle")
+@overflow(wrap)
+pub fn release_group_handle(group: u32) {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        let id = get(group, 0)
+        Driver.lock(platform())
+        let holders = get(platform(), PLATFORM_HOLDERS) - 1
+        set(platform(), PLATFORM_HOLDERS, holders)
+        if holders == 0 {
+            set(platform(), PLATFORM_GROUP, 0)
+            Driver.hal_deinit(group + GROUP_HAL)
+            bus_clock(false)
+        }
+        Driver.unlock(platform())
+        if holders == 0 {
+            idf.Libc.free(group)
+            if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 { idf.Log.number(idf.DEBUG, c"rmt", c"D (%lu) %s: del group(%d)\n", idf.Log.timestamp(), c"rmt", id) }
+        }
+    }
+}
+
+/// `rmt_ll_set_group_clock_src`: on the ESP32 each channel picks its own clock.
+@overflow(wrap)
+priv fn pick_clock(channel: u32, source: u32) needs { std.Unsafe, idf.Libc } {
+    idf.hal_check(source == CLOCK_APB || source == CLOCK_REF_TICK, c"/IDF/components/hal/esp32/include/hal/rmt_ll.h", 155, c"rmt_ll_set_group_clock_src", c"false && \"unsupported RMT clock source\"")
+    if source == CLOCK_APB { idf.reg_set(CONF1 + 8 * channel, CONF1_FROM_APB) }
+    if source == CLOCK_REF_TICK { idf.reg_clear(CONF1 + 8 * channel, CONF1_FROM_APB) }
+}
+
+/// The `HAL_ASSERT` of `rmt_ll_tx_set_channel_clock_div` and of its receive twin.
+@inline
+priv fn check_divider(divider: u32, transmits: bool) needs { idf.Libc } {
+    let ok = divider >= 1 && divider <= 256
+    if transmits {
+        idf.hal_check(ok, c"/IDF/components/hal/esp32/include/hal/rmt_ll.h", 200, c"rmt_ll_tx_set_channel_clock_div", c"div >= 1 && div <= 256 && \"divider out of range\"")
+    } else {
+        idf.hal_check(ok, c"/IDF/components/hal/esp32/include/hal/rmt_ll.h", 371, c"rmt_ll_rx_set_channel_clock_div", c"div >= 1 && div <= 256 && \"divider out of range\"")
+    }
+}
+
+/// Makes the lock that keeps the clock from slowing while the channel runs.
+@overflow(wrap)
+priv fn create_pm_lock(channel: u32, group: u32, source: u32) -> i32 needs { std.Unsafe, Driver, idf.Log } {
+    let _ = Driver.name(channel + PM_NAME, c"rmt_%d_%d", get(group, 0), get(channel, ID))
+    let e = Driver.pm_create(if source == CLOCK_APB { PM_APB_FREQ_MAX } else { PM_CPU_FREQ_MAX }, 0, channel + PM_NAME, channel + PM_LOCK)
+    if e != idf.OK { refuse(e, c"rmt_select_periph_clock", 256, c"create pm lock failed") } else { idf.OK }
+}
+
+@export("rmt_select_periph_clock")
+@overflow(wrap)
+pub fn select_periph_clock(channel: u32, source: u32, wanted: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        let group = get(channel, GROUP)
+        // The driver takes one clock for the whole group.
+        idf.enter_from_task(group + GROUP_MUX)
+        let now = get(group, GROUP_CLOCK)
+        if now == 0 { set(group, GROUP_CLOCK, source) }
+        idf.exit_from_task(group + GROUP_MUX)
+        if now != 0 && now != source {
+            if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): group clock conflict, already is %d but attempt to %d\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): group clock conflict, already is %d but attempt to %d\n" }
+                Driver.conflict(idf.ERROR, c"rmt", format, idf.Log.timestamp(), c"rmt", c"rmt_select_periph_clock", 228, get(group, GROUP_CLOCK), source)
+            }
+            return idf.INVALID_ARG
+        }
+        if sdkconfig.PM_ENABLE != 0 {
+            let e = create_pm_lock(channel, group, source)
+            if e != idf.OK { return e }
+        }
+        let _ = Driver.clock_enable(source, true)
+        let id = get(channel, ID)
+        // This writes the group's resolution only when it succeeds, which C does through a local.
+        let e = Driver.clock_hertz(source, 0, group + GROUP_RESOLUTION)
+        if e != idf.OK { return refuse(e, c"rmt_select_periph_clock", 264, c"get clock source frequency failed") }
+        let hertz = get(group, GROUP_RESOLUTION)
+        pick_clock(id, source)
+        let divider = (hertz + wanted / 2) / wanted
+        check_divider(divider, get(channel, DIRECTION) == 0)
+        // 0 in the register means 256.
+        idf.reg_field(CONF0 + 8 * id, CONF0_DIVIDER, if divider >= 256 { 0 } else { divider })
+        let real = hertz / divider
+        set(channel, RESOLUTION, real)
+        if real != wanted {
+            idf.warn_number(c"rmt", c"W (%lu) %s: channel resolution loss, real=%lu\n", c"\u{1b}[0;33mW (%lu) %s: channel resolution loss, real=%lu\u{1b}[0m\n", real)
+        }
+        idf.OK
+    }
+}
+
+@export("rmt_get_channel_id")
+pub fn get_channel_id(channel: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if channel == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"rmt_get_channel_id", 293, c"invalid argument") }
+        idf.store(out, get(channel, ID))
+        idf.OK
+    }
+}
+
+@export("rmt_get_channel_resolution")
+pub fn get_channel_resolution(channel: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if channel == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"rmt_get_channel_resolution", 300, c"invalid argument") }
+        idf.store(out, get(channel, RESOLUTION))
+        idf.OK
+    }
+}
+
+@export("rmt_apply_carrier")
+pub fn apply_carrier(channel: u32, config: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Method } {
+        // A null config turns the carrier off.
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"rmt_apply_carrier", 308, c"invalid argument") }
+        Method.carrier(get(channel, SET_CARRIER).to_u64(), channel, config)
+    } }
+}
+
+@export("rmt_del_channel")
+pub fn del_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Method } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"rmt_del_channel", 314, c"invalid argument") }
+        Method.plain(get(channel, DELETE).to_u64(), channel)
+    } }
+}
+
+@export("rmt_enable")
+pub fn enable(channel: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Method } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"rmt_enable", 320, c"invalid argument") }
+        Method.plain(get(channel, ENABLE).to_u64(), channel)
+    } }
+}
+
+@export("rmt_disable")
+pub fn disable(channel: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Method } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"rmt_disable", 326, c"invalid argument") }
+        Method.plain(get(channel, DISABLE).to_u64(), channel)
+    } }
+}
+
+/// Whether `priority` conflicts with the one the group already has. All the channels share an interrupt, so
+/// the first to ask settles it until the group is released, 0 for "any" included, and a later 0 takes what
+/// there is.
+@export("rmt_set_intr_priority_to_group")
+@overflow(wrap)
+pub fn set_intr_priority_to_group(group: u32, priority: i32) -> bool {
+    provide { std.Unsafe, idf.Rtos } {
+        idf.enter_from_task(group + GROUP_MUX)
+        let now = idf.load_i32(group + GROUP_PRIORITY)
+        if now == NO_PRIORITY_YET { idf.store_i32(group + GROUP_PRIORITY, priority) }
+        idf.exit_from_task(group + GROUP_MUX)
+        now != NO_PRIORITY_YET && priority != 0 && priority != now
+    }
+}
+
+@export("rmt_get_isr_flags")
+@overflow(wrap)
+pub fn get_isr_flags(group: u32) -> u32 {
+    provide { std.Unsafe } {
+        let priority = get(group, GROUP_PRIORITY)
+        INTR_FLAG_SHARED | (if sdkconfig.RMT_ISR_IRAM_SAFE != 0 { INTR_FLAG_IRAM } else { 0 }) | (if priority != 0 { 1u32 << (priority & 31) } else { LOW_MEDIUM_PRIORITIES })
+    }
+}
+
+pub fn root() {}
