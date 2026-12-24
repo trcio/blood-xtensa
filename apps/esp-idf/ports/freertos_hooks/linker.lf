@@ -1,0 +1,5 @@
+# freertos_hooks.c marks this IRAM_ATTR: the tick goes on while the flash cache is off.
+[mapping:blood_freertos_hooks]
+archive: libesp_system.a
+entries:
+    freertos_hooks: esp_vApplicationTickHook (noflash)

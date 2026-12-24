@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/freertos_hooks.c.
+
+/// Functions run on every tick and whenever a core is idle: every function
+/// `components/esp_system/freertos_hooks.c` exports. Each core has eight places of either kind. The two
+/// that run the hooks take no lock: a place is one word, and FreeRTOS calls them on the core it belongs to.
+namespace freertos_hooks;
+
+priv const CORES: u32 = sdkconfig.FREERTOS_NUMBER_OF_CORES
+priv const PLACES: u32 = 8
+/// One core's places of one kind, in bytes.
+priv const ROW: u32 = 4 * PLACES
+
+priv extern service Os {
+    @c_static("blood_hooks_lock", init: [0xB33F_FFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_idle_hooks", init: [0; 16]) fn idle() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_tick_hooks", init: [0; 16]) fn tick() -> std.ffi.MutPtr<u32>;
+    fn wait_for_interrupt() = "esp_cpu_wait_for_intr";
+    fn pm_idle() = "esp_pm_impl_idle_hook";
+    fn pm_wait() = "esp_pm_impl_waiti";
+}
+
+priv extern service Callback {
+    @indirect fn tick(hook: u64);
+    @indirect fn idle(hook: u64) -> bool;
+}
+
+@inline
+priv fn lock() -> u32 needs { Os } { Os.lock().raw().to_u32() }
+@inline
+priv fn idle_hooks() -> u32 needs { Os } { Os.idle().raw().to_u32() }
+@inline
+priv fn tick_hooks() -> u32 needs { Os } { Os.tick().raw().to_u32() }
+
+/// In IRAM by `linker.lf`: the tick goes on while the flash cache is off.
+@export("esp_vApplicationTickHook")
+@overflow(wrap)
+pub fn run_tick() {
+    provide { std.Unsafe, Os, idf.Cpu } {
+        let at = tick_hooks() + ROW * idf.core_id()
+        let end = at + ROW
+        while at != end {
+            let hook = idf.load(at)
+            if hook != 0 { provide { Callback } { Callback.tick(hook.to_u64()) } }
+            at += 4
+        }
+    }
+}
+
+/// Runs the hooks, then lets the core sleep until the next interrupt, unless one of them objects.
+@export("esp_vApplicationIdleHook")
+@overflow(wrap)
+pub fn run_idle() {
+    provide { std.Unsafe, Os, idf.Cpu } {
+        let at = idle_hooks() + ROW * idf.core_id()
+        let end = at + ROW
+        let sleeps = true
+        while at != end {
+            let hook = idf.load(at)
+            if hook != 0 && !(provide { Callback } { Callback.idle(hook.to_u64()) }) { sleeps = false }
+            at += 4
+        }
+        if !sleeps { return }
+        if sdkconfig.PM_ENABLE != 0 {
+            Os.pm_idle()
+            Os.pm_wait()
+        } else { Os.wait_for_interrupt() }
+    }
+}
+
+/// Puts a hook in the first free place of `core`.
+@overflow(wrap)
+priv fn add(hooks: u32, hook: u32, core: u32) -> i32 needs { std.Unsafe, Os, idf.Rtos } {
+    if core >= CORES { return idf.INVALID_ARG }
+    let e = idf.NO_MEM
+    idf.enter_from_task(lock())
+    for i in 0..PLACES {
+        let at = hooks + ROW * core + 4 * i
+        if idf.load(at) == 0 {
+            idf.store(at, hook)
+            e = idf.OK
+            break
+        }
+    }
+    idf.exit_from_task(lock())
+    e
+}
+
+/// Takes a hook out of every place it has on `core`.
+@overflow(wrap)
+priv fn remove(hooks: u32, hook: u32, core: u32) needs { std.Unsafe, Os, idf.Rtos } {
+    if core >= CORES { return }
+    idf.enter_from_task(lock())
+    for i in 0..PLACES {
+        let at = hooks + ROW * core + 4 * i
+        if idf.load(at) == hook { idf.store(at, 0) }
+    }
+    idf.exit_from_task(lock())
+}
+
+/// The same on every core, under one lock.
+priv fn remove_all(hooks: u32, hook: u32) needs { std.Unsafe, Os, idf.Rtos } {
+    idf.enter_from_task(lock())
+    for core in 0..CORES { remove(hooks, hook, core) }
+    idf.exit_from_task(lock())
+}
+
+@export("esp_register_freertos_idle_hook_for_cpu")
+pub fn add_idle_on(hook: u32, core: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos } { add(idle_hooks(), hook, core) } }
+
+@export("esp_register_freertos_idle_hook")
+pub fn add_idle(hook: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos, idf.Cpu } { add(idle_hooks(), hook, idf.core_id()) } }
+
+@export("esp_register_freertos_tick_hook_for_cpu")
+pub fn add_tick_on(hook: u32, core: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos } { add(tick_hooks(), hook, core) } }
+
+@export("esp_register_freertos_tick_hook")
+pub fn add_tick(hook: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos, idf.Cpu } { add(tick_hooks(), hook, idf.core_id()) } }
+
+@export("esp_deregister_freertos_idle_hook_for_cpu")
+pub fn remove_idle_on(hook: u32, core: u32) { provide { std.Unsafe, Os, idf.Rtos } { remove(idle_hooks(), hook, core) } }
+
+@export("esp_deregister_freertos_idle_hook")
+pub fn remove_idle(hook: u32) { provide { std.Unsafe, Os, idf.Rtos } { remove_all(idle_hooks(), hook) } }
+
+@export("esp_deregister_freertos_tick_hook_for_cpu")
+pub fn remove_tick_on(hook: u32, core: u32) { provide { std.Unsafe, Os, idf.Rtos } { remove(tick_hooks(), hook, core) } }
+
+@export("esp_deregister_freertos_tick_hook")
+pub fn remove_tick(hook: u32) { provide { std.Unsafe, Os, idf.Rtos } { remove_all(tick_hooks(), hook) } }
+
+pub fn root() {}
