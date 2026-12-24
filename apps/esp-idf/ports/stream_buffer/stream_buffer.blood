@@ -1,0 +1,495 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023-2024 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/stream_buffer.c.
+
+/// FreeRTOS's stream and message buffers: every function
+/// `components/freertos/FreeRTOS-Kernel/stream_buffer.c` exports.
+///
+/// One writer and one reader share a ring of bytes with no lock around the copying: the writer alone moves
+/// the head, once its bytes are in place, and the reader alone the tail. The spinlock guards only the two
+/// words that name a waiting task. A message buffer is the same ring with each message's length, 4 bytes,
+/// in front of it. The kernel is built without `configUSE_SB_COMPLETED_CALLBACK`, so the two callbacks a
+/// creator may pass are dropped, as in C.
+namespace stream_buffer;
+
+/// `StreamBuffer_t`, by byte offset. The number is there for `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+priv const TAIL: u32 = 0
+priv const HEAD: u32 = 4
+priv const LENGTH: u32 = 8
+priv const TRIGGER: u32 = 12
+priv const RECEIVER: u32 = 16
+priv const SENDER: u32 = 20
+priv const STORAGE: u32 = 24
+priv const FLAGS: u32 = 28
+priv const NUMBER: u32 = 32
+priv const MUX: u32 = 32 + 4 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+priv const BYTES: u32 = MUX + 8
+
+priv const IS_MESSAGE_BUFFER: u8 = 1
+priv const IS_STATIC: u8 = 2
+
+/// `sbBYTES_TO_STORE_MESSAGE_LENGTH`.
+priv const PREFIX: u32 = 4
+
+pub extern service Tasks {
+    fn current() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn time_start(mut at: kernel.TimeOut) = "vTaskSetTimeOutState";
+    fn timed_out(mut at: kernel.TimeOut, mut ticks: u32) -> i32 = "xTaskCheckForTimeOut";
+    fn notify(task: u32, index: u32, value: u32, action: i32, previous: u32) -> i32 = "xTaskGenericNotify";
+    fn notify_isr(task: u32, index: u32, value: u32, action: i32, previous: u32, woken: u32) -> i32 = "xTaskGenericNotifyFromISR";
+    fn notify_clear(task: u32, index: u32) -> i32 = "xTaskGenericNotifyStateClear";
+    fn notify_wait(index: u32, on_entry: u32, on_exit: u32, value: u32, ticks: u32) -> i32 = "xTaskGenericNotifyWait";
+    /// This file's own, called by its C name: a direct call would compile the body a second time.
+    fn spaces(sb: u32) -> u32 = "xStreamBufferSpacesAvailable";
+    fn fill(at: u32, byte: i32, bytes: u32) -> u32 = "memset";
+}
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, kernel.Port } { kernel.check(ok, c"stream_buffer.blood", func, expr) }
+
+@inline @overflow(wrap)
+priv fn get(sb: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(sb + field) }
+@inline @overflow(wrap)
+priv fn set(sb: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(sb + field, value) }
+/// The head, the tail and the two waiting tasks, `volatile` in C: the other side changes them.
+@inline @overflow(wrap)
+priv fn shared(sb: u32, field: u32) -> u32 needs { std.Unsafe } { idf.reg_read(sb + field) }
+@inline @overflow(wrap)
+priv fn share(sb: u32, field: u32, value: u32) needs { std.Unsafe } { idf.reg_write(sb + field, value) }
+@inline @overflow(wrap)
+priv fn flags(sb: u32) -> u8 needs { std.Unsafe } { kernel.load_u8(sb + FLAGS) }
+@inline
+priv fn has(sb: u32, flag: u8) -> bool needs { std.Unsafe } { flags(sb) & flag != 0 }
+@inline @overflow(wrap)
+priv fn mux(sb: u32) -> u32 { sb + MUX }
+/// The bytes in front of each message: none in a stream.
+@inline
+priv fn prefix(sb: u32) -> u32 needs { std.Unsafe } { if has(sb, IS_MESSAGE_BUFFER) { PREFIX } else { 0 } }
+
+/// Index `at`, back at the start when it has run past the end.
+@inline @overflow(wrap)
+priv fn wrapped(sb: u32, at: u32) -> u32 needs { std.Unsafe } { if at >= get(sb, LENGTH) { at - get(sb, LENGTH) } else { at } }
+
+/// C's `prvInitialiseNewStreamBuffer`. The bytes are filled inside an assertion there, to catch storage
+/// that is not writable, so a build without assertions leaves them.
+@inline(never) @overflow(wrap)
+priv fn initialise(sb: u32, storage: u32, size: u32, trigger: u32, flags: u8) needs { std.Unsafe, Tasks } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 { let _ = Tasks.fill(storage, 0x55, size) }
+    share(sb, TAIL, 0)
+    share(sb, HEAD, 0)
+    share(sb, RECEIVER, 0)
+    share(sb, SENDER, 0)
+    if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(sb, NUMBER, 0) }
+    set(sb, STORAGE, storage)
+    set(sb, LENGTH, size)
+    set(sb, TRIGGER, trigger)
+    kernel.store_u8(sb + FLAGS, flags)
+}
+
+/// Bytes waiting to be read, prefixes and all: C's `prvBytesInBuffer`.
+@overflow(wrap)
+priv fn waiting(sb: u32) -> u32 needs { std.Unsafe } { wrapped(sb, get(sb, LENGTH) + shared(sb, HEAD) - shared(sb, TAIL)) }
+
+/// Copies `count` bytes in at `head`, in two pieces when they reach the end of the storage. The index
+/// after them; the caller moves the buffer's own head there when the whole message is in.
+@overflow(wrap)
+priv fn write_bytes(sb: u32, data: u32, count: u32, head: u32) -> u32 needs { std.Unsafe, idf.Libc, kernel.Port } {
+    check(count > 0, c"prvWriteBytesToBuffer", c"xCount > ( size_t ) 0")
+    let left = get(sb, LENGTH) - head
+    let first = if left < count { left } else { count }
+    check(head + first <= get(sb, LENGTH), c"prvWriteBytesToBuffer", c"( xHead + xFirstLength ) <= pxStreamBuffer->xLength")
+    let _ = idf.Libc.copy(get(sb, STORAGE) + head, data, first)
+    if count > first {
+        check(count - first <= get(sb, LENGTH), c"prvWriteBytesToBuffer", c"( xCount - xFirstLength ) <= pxStreamBuffer->xLength")
+        let _ = idf.Libc.copy(get(sb, STORAGE), data + first, count - first)
+    }
+    wrapped(sb, head + count)
+}
+
+/// [[write_bytes]], the other way.
+@overflow(wrap)
+priv fn read_bytes(sb: u32, data: u32, count: u32, tail: u32) -> u32 needs { std.Unsafe, idf.Libc, kernel.Port } {
+    check(count != 0, c"prvReadBytesFromBuffer", c"xCount != ( size_t ) 0")
+    let left = get(sb, LENGTH) - tail
+    let first = if left < count { left } else { count }
+    check(tail + first <= get(sb, LENGTH), c"prvReadBytesFromBuffer", c"( xTail + xFirstLength ) <= pxStreamBuffer->xLength")
+    let _ = idf.Libc.copy(data, get(sb, STORAGE) + tail, first)
+    if count > first { let _ = idf.Libc.copy(data + first, get(sb, STORAGE), count - first) }
+    wrapped(sb, tail + count)
+}
+
+/// A message's length, byte by byte, since it can lie across the end of the storage. C passes the address
+/// of a local through the two functions above.
+@overflow(wrap)
+priv fn write_prefix(sb: u32, length: u32, head: u32) -> u32 needs { std.Unsafe } {
+    let (at, rest) = (head, length)
+    for _ in 0..PREFIX {
+        kernel.store_u8(get(sb, STORAGE) + at, (rest & 255).to_u8())
+        rest = rest >> 8
+        at = wrapped(sb, at + 1)
+    }
+    at
+}
+@overflow(wrap)
+priv fn read_prefix(sb: u32, tail: u32) -> u32 needs { std.Unsafe } {
+    let (at, length) = (tail, 0u32)
+    for i in 0..PREFIX {
+        length |= kernel.load_u8(get(sb, STORAGE) + at).to_u32() << (8 * i)
+        at = wrapped(sb, at + 1)
+    }
+    length
+}
+
+/// Puts a message in if all of it fits, or as much of a stream as does. The bytes of `data` taken.
+@overflow(wrap)
+priv fn write_message(sb: u32, data: u32, length: u32, space: u32, required: u32) -> u32 needs { std.Unsafe, idf.Libc, kernel.Port } {
+    let head = shared(sb, HEAD)
+    let count = if space < length { space } else { length }
+    if has(sb, IS_MESSAGE_BUFFER) {
+        if space < required { return 0 }
+        head = write_prefix(sb, length, head)
+        count = length
+    }
+    if count != 0 { share(sb, HEAD, write_bytes(sb, data, count, head)) }
+    count
+}
+
+/// Takes one message out, or up to `room` bytes of a stream. A message longer than `room` stays, and the
+/// answer is 0.
+@overflow(wrap)
+priv fn read_message(sb: u32, data: u32, room: u32, available: u32) -> u32 needs { std.Unsafe, idf.Libc, kernel.Port } {
+    let tail = shared(sb, TAIL)
+    let (wanted, there) = (room, available)
+    if has(sb, IS_MESSAGE_BUFFER) {
+        let next = read_prefix(sb, tail)
+        tail = wrapped(sb, tail + PREFIX)
+        there -= PREFIX
+        wanted = if next > room { 0 } else { next }
+    }
+    let count = if wanted < there { wanted } else { there }
+    if count != 0 { share(sb, TAIL, read_bytes(sb, data, count, tail)) }
+    count
+}
+
+/// `sbSEND_COMPLETED` and `sbRECEIVE_COMPLETED`: wakes the task whose handle is at `side`, if there is one.
+@overflow(wrap)
+priv fn wake(sb: u32, side: u32) needs { std.Unsafe, idf.Rtos, kernel.Port, Tasks } {
+    kernel.enter_or_suspend(mux(sb))
+    let task = shared(sb, side)
+    if task != 0 {
+        let _ = Tasks.notify(task, 0, 0, 0, 0)
+        share(sb, side, 0)
+    }
+    let _ = kernel.exit_or_resume(mux(sb))
+}
+
+/// The same from an interrupt. C only masks interrupts on this core here, on two cores as well.
+@overflow(wrap)
+priv fn wake_isr(sb: u32, side: u32, woken: u32) -> i32 needs { std.Unsafe, kernel.Port, kernel.Level, Tasks } {
+    let level = kernel.Level.mask()
+    let task = shared(sb, side)
+    if task != 0 {
+        let _ = Tasks.notify_isr(task, 0, 0, 0, 0, woken)
+        share(sb, side, 0)
+    }
+    kernel.Port.restore_level(level)
+    if task != 0 { idf.TRUE } else { idf.FALSE }
+}
+
+/// Waits up to `ticks` for a notification, then takes this task's handle back out of `side`.
+@inline
+priv fn sleep(sb: u32, side: u32, ticks: u32) needs { std.Unsafe, idf.Rtos, kernel.Port, Tasks } {
+    let _ = Tasks.notify_wait(0, 0, 0, 0, ticks)
+    kernel.enter_smp(mux(sb))
+    share(sb, side, 0)
+    kernel.exit_smp(mux(sb))
+}
+
+@export("xStreamBufferGenericCreate")
+@overflow(wrap)
+pub fn create(size: u32, trigger: u32, is_message_buffer: i32, _on_send: u32, _on_receive: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        let messages = is_message_buffer == idf.TRUE
+        if messages { check(size > PREFIX, c"xStreamBufferGenericCreate", c"xBufferSizeBytes > sbBYTES_TO_STORE_MESSAGE_LENGTH") }
+        else { check(size > 0, c"xStreamBufferGenericCreate", c"xBufferSizeBytes > 0") }
+        check(trigger <= size, c"xStreamBufferGenericCreate", c"xTriggerLevelBytes <= xBufferSizeBytes")
+        // One byte more, because a ring whose head meets its tail counts as empty.
+        let bytes = size + 1 + BYTES
+        if size >= bytes { return 0 }
+        let sb = kernel.Port.malloc(bytes)
+        if sb == 0 { return 0 }
+        initialise(sb, sb + BYTES, size + 1, if trigger == 0 { 1 } else { trigger }, if messages { IS_MESSAGE_BUFFER } else { 0 })
+        kernel.mux_init(mux(sb))
+        sb
+    }
+}
+
+@export("xStreamBufferGenericCreateStatic")
+pub fn create_static(size: u32, trigger: u32, is_message_buffer: i32, storage: u32, sb: u32, _on_send: u32, _on_receive: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        check(storage != 0, c"xStreamBufferGenericCreateStatic", c"pucStreamBufferStorageArea")
+        check(sb != 0, c"xStreamBufferGenericCreateStatic", c"pxStaticStreamBuffer")
+        check(trigger <= size, c"xStreamBufferGenericCreateStatic", c"xTriggerLevelBytes <= xBufferSizeBytes")
+        check(size > PREFIX, c"xStreamBufferGenericCreateStatic", c"xBufferSizeBytes > sbBYTES_TO_STORE_MESSAGE_LENGTH")
+        if storage == 0 || sb == 0 { return 0 }
+        initialise(sb, storage, size, if trigger == 0 { 1 } else { trigger }, if is_message_buffer != idf.FALSE { IS_MESSAGE_BUFFER | IS_STATIC } else { IS_STATIC })
+        kernel.mux_init(mux(sb))
+        sb
+    }
+}
+
+@export("xStreamBufferGetStaticBuffers")
+pub fn static_buffers(sb: u32, storage: u32, control: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferGetStaticBuffers", c"pxStreamBuffer")
+        check(storage != 0, c"xStreamBufferGetStaticBuffers", c"ppucStreamBufferStorageArea")
+        check(control != 0, c"xStreamBufferGetStaticBuffers", c"ppxStaticStreamBuffer")
+        if !has(sb, IS_STATIC) { return idf.FALSE }
+        idf.store(storage, get(sb, STORAGE))
+        idf.store(control, sb)
+        idf.TRUE
+    }
+}
+
+@export("vStreamBufferDelete")
+pub fn delete(sb: u32) {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        check(sb != 0, c"vStreamBufferDelete", c"pxStreamBuffer")
+        if has(sb, IS_STATIC) { let _ = Tasks.fill(sb, 0, BYTES) } else { kernel.Port.free(sb) }
+    }
+}
+
+/// Empties the buffer, unless a task waits on it.
+@export("xStreamBufferReset")
+pub fn reset(sb: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        check(sb != 0, c"xStreamBufferReset", c"pxStreamBuffer")
+        let number = if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { get(sb, NUMBER) } else { 0 }
+        kernel.enter(mux(sb))
+        let idle = shared(sb, RECEIVER) == 0 && shared(sb, SENDER) == 0
+        if idle {
+            initialise(sb, get(sb, STORAGE), get(sb, LENGTH), get(sb, TRIGGER), flags(sb))
+            if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(sb, NUMBER, number) }
+        }
+        kernel.exit(mux(sb))
+        if idle { idf.TRUE } else { idf.FALSE }
+    }
+}
+
+@export("xStreamBufferSetTriggerLevel")
+pub fn set_trigger_level(sb: u32, trigger: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferSetTriggerLevel", c"pxStreamBuffer")
+        let level = if trigger == 0 { 1 } else { trigger }
+        if level >= get(sb, LENGTH) { return idf.FALSE }
+        set(sb, TRIGGER, level)
+        idf.TRUE
+    }
+}
+
+/// Bytes that could be written now. The other side may move the tail while this reads it twice, so it
+/// reads until it has held still.
+@export("xStreamBufferSpacesAvailable")
+@overflow(wrap)
+pub fn spaces(sb: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferSpacesAvailable", c"pxStreamBuffer")
+        loop {
+            let tail = shared(sb, TAIL)
+            let space = get(sb, LENGTH) + shared(sb, TAIL) - shared(sb, HEAD)
+            if tail == shared(sb, TAIL) { return wrapped(sb, space - 1) }
+        }
+    }
+}
+
+@export("xStreamBufferBytesAvailable")
+pub fn bytes_available(sb: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferBytesAvailable", c"pxStreamBuffer")
+        waiting(sb)
+    }
+}
+
+/// Sends `length` bytes, waiting up to `ticks` for room for all of them, or for as many as could ever fit
+/// a stream. The bytes that went in.
+@export("xStreamBufferSend")
+@overflow(wrap)
+pub fn send(sb: u32, data: u32, length: u32, ticks: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        check(data != 0, c"xStreamBufferSend", c"pvTxData")
+        check(sb != 0, c"xStreamBufferSend", c"pxStreamBuffer")
+        let (required, left, space) = (length, ticks, 0u32)
+        let most = get(sb, LENGTH) - 1
+        if has(sb, IS_MESSAGE_BUFFER) {
+            required += PREFIX
+            check(required > length, c"xStreamBufferSend", c"xRequiredSpace > xDataLengthBytes")
+            // A message that can never fit is not worth waiting for.
+            if required > most { left = 0 }
+        } else if required > most { required = most }
+        if left != 0 {
+            let since = kernel.TimeOut { overflows: 0, entered: 0 }
+            Tasks.time_start(mut since)
+            loop {
+                kernel.enter(mux(sb))
+                space = Tasks.spaces(sb)
+                if space >= required {
+                    kernel.exit(mux(sb))
+                    break
+                }
+                let _ = Tasks.notify_clear(0, 0)
+                check(shared(sb, SENDER) == 0, c"xStreamBufferSend", c"pxStreamBuffer->xTaskWaitingToSend == NULL")
+                share(sb, SENDER, Tasks.current())
+                kernel.exit(mux(sb))
+                sleep(sb, SENDER, left)
+                if Tasks.timed_out(mut since, mut left) != idf.FALSE { break }
+            }
+        }
+        if space == 0 { space = Tasks.spaces(sb) }
+        let sent = write_message(sb, data, length, space, required)
+        if sent > 0 && waiting(sb) >= get(sb, TRIGGER) { wake(sb, RECEIVER) }
+        sent
+    }
+}
+
+@export("xStreamBufferSendFromISR")
+@overflow(wrap)
+pub fn send_isr(sb: u32, data: u32, length: u32, woken: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(data != 0, c"xStreamBufferSendFromISR", c"pvTxData")
+        check(sb != 0, c"xStreamBufferSendFromISR", c"pxStreamBuffer")
+        let required = length + prefix(sb)
+        let sent = write_message(sb, data, length, Tasks.spaces(sb), required)
+        if sent > 0 && waiting(sb) >= get(sb, TRIGGER) { let _ = wake_isr(sb, RECEIVER, woken) }
+        sent
+    }
+}
+
+/// Receives one message, or up to `room` bytes, waiting up to `ticks` for the first.
+@export("xStreamBufferReceive")
+pub fn receive(sb: u32, data: u32, room: u32, ticks: u32) -> u32 {
+    provide { std.Unsafe, idf.Rtos, idf.Libc, kernel.Port, Tasks } {
+        check(data != 0, c"xStreamBufferReceive", c"pvRxData")
+        check(sb != 0, c"xStreamBufferReceive", c"pxStreamBuffer")
+        let least = prefix(sb)
+        let available: u32 = 0
+        if ticks != 0 {
+            // Counted under the lock, so that nothing arrives between the count and the handle.
+            kernel.enter(mux(sb))
+            available = waiting(sb)
+            if available <= least {
+                let _ = Tasks.notify_clear(0, 0)
+                check(shared(sb, RECEIVER) == 0, c"xStreamBufferReceive", c"pxStreamBuffer->xTaskWaitingToReceive == NULL")
+                share(sb, RECEIVER, Tasks.current())
+            }
+            kernel.exit(mux(sb))
+            if available <= least {
+                sleep(sb, RECEIVER, ticks)
+                available = waiting(sb)
+            }
+        } else {
+            available = waiting(sb)
+        }
+        if available <= least { return 0 }
+        let received = read_message(sb, data, room, available)
+        if received != 0 { wake(sb, SENDER) }
+        received
+    }
+}
+
+@export("xStreamBufferNextMessageLengthBytes")
+pub fn next_message_length(sb: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferNextMessageLengthBytes", c"pxStreamBuffer")
+        if !has(sb, IS_MESSAGE_BUFFER) { return 0 }
+        let available = waiting(sb)
+        if available > PREFIX { return read_prefix(sb, shared(sb, TAIL)) }
+        // A length is never written without its message.
+        check(available == 0, c"xStreamBufferNextMessageLengthBytes", c"xBytesAvailable == 0")
+        0
+    }
+}
+
+@export("xStreamBufferReceiveFromISR")
+pub fn receive_isr(sb: u32, data: u32, room: u32, woken: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(data != 0, c"xStreamBufferReceiveFromISR", c"pvRxData")
+        check(sb != 0, c"xStreamBufferReceiveFromISR", c"pxStreamBuffer")
+        let available = waiting(sb)
+        if available <= prefix(sb) { return 0 }
+        let received = read_message(sb, data, room, available)
+        if received != 0 { let _ = wake_isr(sb, SENDER, woken) }
+        received
+    }
+}
+
+@export("xStreamBufferIsEmpty")
+pub fn is_empty(sb: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port } {
+        check(sb != 0, c"xStreamBufferIsEmpty", c"pxStreamBuffer")
+        let tail = shared(sb, TAIL)
+        if shared(sb, HEAD) == tail { idf.TRUE } else { idf.FALSE }
+    }
+}
+
+@export("xStreamBufferIsFull")
+pub fn is_full(sb: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, Tasks } {
+        check(sb != 0, c"xStreamBufferIsFull", c"pxStreamBuffer")
+        if Tasks.spaces(sb) <= prefix(sb) { idf.TRUE } else { idf.FALSE }
+    }
+}
+
+@export("xStreamBufferSendCompletedFromISR")
+pub fn send_completed_isr(sb: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(sb != 0, c"xStreamBufferSendCompletedFromISR", c"pxStreamBuffer")
+        wake_isr(sb, RECEIVER, woken)
+    }
+}
+
+@export("xStreamBufferReceiveCompletedFromISR")
+pub fn receive_completed_isr(sb: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, kernel.Port, kernel.Level, Tasks } {
+        check(sb != 0, c"xStreamBufferReceiveCompletedFromISR", c"pxStreamBuffer")
+        wake_isr(sb, SENDER, woken)
+    }
+}
+
+// For a debugger. C has these three only with `CONFIG_FREERTOS_USE_TRACE_FACILITY`.
+
+@export("uxStreamBufferGetStreamBufferNumber")
+pub fn number(sb: u32) -> u32 { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { get(sb, NUMBER) } else { 0 } } }
+@export("vStreamBufferSetStreamBufferNumber")
+pub fn set_number(sb: u32, number: u32) { provide { std.Unsafe } { if sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0 { set(sb, NUMBER, number) } } }
+@export("ucStreamBufferGetStreamBufferType")
+pub fn kind(sb: u32) -> u8 { provide { std.Unsafe } { flags(sb) & IS_MESSAGE_BUFFER } }
+
+pub fn root() {}

@@ -1,0 +1,2 @@
+/// `components/freertos/FreeRTOS-Kernel/stream_buffer.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "stream_buffer", entry: "stream_buffer.root", ffi: Ffi { symbols: ["*", "@asm"] } }
