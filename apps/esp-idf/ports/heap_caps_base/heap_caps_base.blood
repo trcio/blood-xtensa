@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/heap_caps_base.c.
+
+/// Allocation by capability: every function `components/heap/heap_caps_base.c` exports, with its
+/// behaviour, on the ESP32. `malloc`, `free` and the `heap_caps_*` functions end up here, and this file
+/// picks the heap.
+///
+/// Part of the ESP32's RAM, D/IRAM, answers at two addresses, one for data and one for instructions, and
+/// the second counts down while the first counts up. An allocation that must run code is taken from it
+/// by the first and handed out by the second, with its first address in the word in front.
+namespace heap_caps_base;
+
+/// `heap_t`: one registered heap. Three words of capabilities, from the first choice to the last.
+priv const CAPS: u32 = 0
+priv const START: u32 = 12
+priv const END: u32 = 16
+priv const HEAP: u32 = 28
+priv const NEXT: u32 = 32
+priv const CHOICES: u32 = 3
+
+priv const LARGEST: u32 = 0x40_0000
+/// What every block is aligned to anyway.
+priv const ALIGNED: u32 = 4
+
+priv const CAP_EXEC: u32 = 1
+priv const CAP_32BIT: u32 = 2
+priv const CAP_8BIT: u32 = 4
+priv const CAP_DMA: u32 = 8
+
+/// With `CONFIG_HEAP_TASK_TRACKING` each block starts with the task that asked for it, a word the caller
+/// doesn't see.
+priv const OWNER: u32 = 4 * sdkconfig.HEAP_TASK_TRACKING
+
+priv extern service Heap {
+    fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc";
+    fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_offs";
+    fn realloc(heap: u32, p: u32, size: u32) -> u32 = "multi_heap_realloc";
+    fn free(heap: u32, p: u32) = "multi_heap_free";
+    fn allocated_size(heap: u32, p: u32) -> u32 = "multi_heap_get_allocated_size";
+    fn adjust_to_hardware(mut alignment: u32, mut size: u32, mut caps: u32) = "esp_heap_adjust_alignment_to_hw";
+    fn current_task() -> u32 = "xTaskGetCurrentTaskHandle";
+}
+
+/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
+/// body, under a name `linker.lf` doesn't place.
+priv extern service Own {
+    fn aligned_alloc(alignment: u32, size: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc_base";
+    fn malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc_base";
+    fn free(p: u32) = "heap_caps_free";
+}
+
+priv extern service Data { @c_symbol("registered_heaps") fn heaps() -> std.ffi.Ptr<u32>; }
+
+/// The two hooks of `CONFIG_HEAP_USE_HOOKS`, which C declares weak: their addresses, 0 for one the
+/// program doesn't define.
+priv extern service Hooks {
+    @asm(".weak esp_heap_trace_alloc_hook ; movi %0, esp_heap_trace_alloc_hook") fn allocated() -> u32;
+    @asm(".weak esp_heap_trace_free_hook ; movi %0, esp_heap_trace_free_hook") fn freed() -> u32;
+}
+priv extern service Callback {
+    @indirect fn allocated(hook: u64, p: u32, size: u32, caps: u32);
+    @indirect fn freed(hook: u64, p: u32);
+}
+
+@inline(always)
+priv fn tell_allocated(p: u32, size: u32, caps: u32) needs { Hooks, Callback } {
+    if sdkconfig.HEAP_USE_HOOKS != 0 {
+        let hook = Hooks.allocated()
+        if hook != 0 { Callback.allocated(hook.to_u64(), p, size, caps) }
+    }
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"heap_caps_base.c", line, func, expr) }
+
+/// `esp_ptr_in_diram_dram`, `esp_ptr_in_diram_iram`, `esp_ptr_in_rtc_dram_fast` and
+/// `esp_ptr_in_rtc_iram_fast`.
+@inline(always)
+priv fn in_diram(p: u32) -> bool { p >= 0x3FFE_0000 && p < 0x4000_0000 }
+@inline(always)
+priv fn in_diram_code(p: u32) -> bool { p >= 0x400A_0000 && p < 0x400C_0000 }
+@inline(always)
+priv fn in_rtc(p: u32) -> bool { p >= 0x3FF8_0000 && p < 0x3FF8_2000 }
+@inline(always)
+priv fn in_rtc_code(p: u32) -> bool { p >= 0x400C_0000 && p < 0x400C_2000 }
+
+@inline(always)
+priv fn first_heap() -> u32 needs { idf.Words, Data } { idf.word(Data.heaps().raw().to_u32()) }
+
+/// `get_all_caps`, for a heap that has been started.
+@inline(always)
+priv fn all_caps(heap: u32) -> u32 needs { idf.Words } { idf.word_at(heap, CAPS) | idf.word_at(heap, CAPS + 4) | idf.word_at(heap, CAPS + 8) }
+
+/// The heap whose memory `p` is in, or 0: `find_containing_heap`.
+@inline(always)
+priv fn containing(p: u32) -> u32 needs { idf.Words, Data } {
+    let heap = first_heap()
+    while heap != 0 {
+        if idf.word_at(heap, HEAP) != 0 && p >= idf.word_at(heap, START) && p < idf.word_at(heap, END) { return heap }
+        heap = idf.word_at(heap, NEXT)
+    }
+    0
+}
+
+/// Turns `bytes` of D/IRAM at the data address `at` into one word less at an instruction address, which
+/// has `at` in the word in front: C's `dram_alloc_to_iram_addr`.
+@inline(always) @overflow(wrap)
+priv fn to_code(at: u32, bytes: u32) -> u32 needs { idf.Words, idf.Libc } {
+    let last = at + bytes - 4
+    check(in_diram(at) || in_rtc(at), 41, c"dram_alloc_to_iram_addr", c"esp_ptr_in_diram_dram((void *)dstart) || esp_ptr_in_rtc_dram_fast((void *)dstart)")
+    check(in_diram(last) || in_rtc(last), 42, c"dram_alloc_to_iram_addr", c"esp_ptr_in_diram_dram((void *)dend) || esp_ptr_in_rtc_dram_fast((void *)dend)")
+    check(at & 3 == 0, 43, c"dram_alloc_to_iram_addr", c"(dstart & 3) == 0")
+    check(last & 3 == 0, 44, c"dram_alloc_to_iram_addr", c"(dend & 3) == 0")
+    // `esp_ptr_diram_dram_to_iram`: the last word as data is the first as instructions.
+    let code = 0x400A_0000 + (0x4000_0000 - last) - 4
+    idf.set_word(code, at)
+    code + 4
+}
+
+/// Writes down who asked for the block, and answers the part the caller gets.
+@inline(always) @overflow(wrap)
+priv fn owned(block: u32) -> u32 needs { idf.Words, Heap } {
+    if OWNER != 0 { idf.set_word(block, Heap.current_task()) }
+    block + OWNER
+}
+
+@export("heap_caps_free")
+@overflow(wrap)
+pub fn free(p: u32) {
+    provide { std.Unsafe, idf.Words, Heap, Data, Hooks, idf.Libc } { provide { Callback } {
+        if p == 0 { return }
+        let at = if in_diram_code(p) || in_rtc_code(p) { idf.word(p - 4) } else { p }
+        let block = at - OWNER
+        let heap = containing(block)
+        check(heap != 0, 75, c"heap_caps_free", c"heap != NULL && \"free() target pointer is outside heap areas\"")
+        Heap.free(idf.word_at(heap, HEAP), block)
+        if sdkconfig.HEAP_USE_HOOKS != 0 {
+            let hook = Hooks.freed()
+            if hook != 0 { Callback.freed(hook.to_u64(), at) }
+        }
+    } }
+}
+
+/// The allocator itself: `size` bytes with every capability of `caps`, from the heap that has one of
+/// them in the best place. It answers 0 with no word to `heap_caps_alloc_failed`, which its callers tell.
+@export("heap_caps_aligned_alloc_base")
+@overflow(wrap)
+pub fn aligned_alloc(wanted_alignment: u32, wanted_size: u32, wanted_caps: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Data, Hooks, idf.Libc } { provide { Callback } {
+        let (alignment, size, caps) = (wanted_alignment, wanted_size, wanted_caps)
+        Heap.adjust_to_hardware(mut alignment, mut size, mut caps)
+        // The limit keeps every sum below from overflowing.
+        if size == 0 || size > LARGEST - OWNER { return 0 }
+        if caps & CAP_EXEC != 0 {
+            // One region has all of these, by its two addresses, but no address has them all.
+            if caps & (CAP_8BIT | CAP_DMA) != 0 { return 0 }
+            caps |= CAP_32BIT
+        }
+        if caps & CAP_32BIT != 0 { size = (size + 3) & ~3 }
+        for choice in 0..CHOICES {
+            let entry = first_heap()
+            while entry != 0 {
+                let heap = idf.word_at(entry, HEAP)
+                if heap != 0 && idf.word(entry + CAPS + 4 * choice) & caps != 0 && all_caps(entry) & caps == caps {
+                    let start = idf.word_at(entry, START)
+                    let as_code = caps & CAP_EXEC != 0 && (in_diram(start) || in_rtc(start))
+                    let bytes = size + OWNER + (if as_code { 4 } else { 0 })
+                    let block = if alignment <= ALIGNED { Heap.malloc(heap, bytes) } else { Heap.aligned_alloc_offs(heap, bytes, alignment, OWNER) }
+                    if block != 0 {
+                        let at = owned(block)
+                        let p = if as_code { to_code(at, size + 4) } else { at }
+                        tell_allocated(p, size, caps)
+                        return p
+                    }
+                }
+                entry = idf.word_at(entry, NEXT)
+            }
+        }
+        0
+    } }
+}
+
+@export("heap_caps_malloc_base")
+pub fn malloc(size: u32, caps: u32) -> u32 { provide { Own } { Own.aligned_alloc(ALIGNED, size, caps) } }
+
+@export("heap_caps_realloc_base")
+@overflow(wrap)
+pub fn realloc(p: u32, wanted_size: u32, wanted_caps: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Own, Data, Hooks, idf.Libc } { provide { Callback } {
+        let (alignment, size, caps) = (ALIGNED, wanted_size, wanted_caps)
+        Heap.adjust_to_hardware(mut alignment, mut size, mut caps)
+        if p == 0 { return Own.aligned_alloc(alignment, size, caps) }
+        if size == 0 {
+            Own.free(p)
+            return 0
+        }
+        if size > LARGEST - OWNER { return 0 }
+        // A block handed out by its instruction address belongs to a heap by its data one, and resizing it
+        // in place would have to move its first word.
+        let as_code = in_diram_code(p)
+        let block = (if as_code { idf.word(p - 4) } else { p }) - OWNER
+        let entry = if as_code { containing(block) } else { containing(p) }
+        check(entry != 0, if as_code { 218 } else { 227 }, c"heap_caps_realloc_base", c"heap != NULL && \"realloc() pointer is outside heap areas\"")
+        let heap = idf.word_at(entry, HEAP)
+        if !as_code && alignment <= ALIGNED && all_caps(entry) & caps == caps {
+            let resized = Heap.realloc(heap, block, size + OWNER)
+            if resized != 0 {
+                let at = owned(resized)
+                tell_allocated(at, size, caps)
+                return at
+            }
+        }
+        // Another heap, then.
+        let moved = Own.aligned_alloc(alignment, size, caps)
+        if moved == 0 { return 0 }
+        let before = Heap.allocated_size(heap, block)
+        check(before > 0, 268, c"heap_caps_realloc_base", c"old_size > 0")
+        let _ = idf.Libc.copy(moved, p, if size < before { size } else { before })
+        Own.free(p)
+        moved
+    } }
+}
+
+@export("heap_caps_calloc_base")
+pub fn calloc(n: u32, size: u32, caps: u32) -> u32 {
+    provide { Own, idf.Libc } {
+        let bytes = n.to_u64() * size.to_u64()
+        if bytes >> 32 != 0 { return 0 }
+        let p = Own.malloc(bytes.to_u32(), caps)
+        if p != 0 { let _ = idf.Libc.fill(p, 0, bytes.to_u32()) }
+        p
+    }
+}
+
+pub fn root() {}

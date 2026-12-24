@@ -1,0 +1,2 @@
+/// `components/heap/heap_caps_base.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "heap_caps_base", entry: "heap_caps_base.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
