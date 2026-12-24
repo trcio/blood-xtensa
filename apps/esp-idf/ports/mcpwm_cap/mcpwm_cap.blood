@@ -1,0 +1,410 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_cap.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's capture: every function `components/esp_driver_mcpwm/src/mcpwm_cap.c` exports on the
+/// ESP32, and its interrupt handler. A group has one capture timer, a 32-bit counter on the APB clock, and
+/// three channels that note its count at the edges of a pin. `mcpwm.blood` has what the driver's files share.
+///
+/// With `CONFIG_MCPWM_ISR_IRAM_SAFE` the handler runs while the flash cache is off.
+namespace mcpwm_cap;
+
+/// `mcpwm_cap_timer_t`, by byte offset.
+priv const TIMER_GROUP: u32 = 0
+priv const TIMER_MUX: u32 = 4
+priv const TIMER_RESOLUTION: u32 = 12
+priv const TIMER_STATE: u32 = 16
+priv const TIMER_PM_LOCK: u32 = 20
+priv const TIMER_CHANNELS: u32 = 24
+priv const TIMER_BYTES: u32 = 36
+priv const CHANNELS: u32 = 3
+
+/// `mcpwm_cap_channel_t`.
+priv const CHANNEL_ID: u32 = 0
+priv const CHANNEL_TIMER: u32 = 4
+priv const CHANNEL_PAD: u32 = 12
+priv const CHANNEL_STATE: u32 = 16
+priv const CHANNEL_INTR: u32 = 20
+priv const CHANNEL_CALLBACK: u32 = 24
+priv const CHANNEL_USER: u32 = 28
+priv const CHANNEL_BYTES: u32 = 32
+
+/// `cap_timer_cfg`. A sync from a timer is its number plus 1, one from a pin its number plus 4.
+priv const RUN: u32 = 1 << 0
+priv const SYNC_ON: u32 = 1 << 1
+priv const SYNC_SELECT_SHIFT: u32 = 2
+priv const SYNC_FROM_TIMER: u32 = 1
+priv const SYNC_FROM_PAD: u32 = 4
+
+/// `cap_chn_cfg`, one for each channel.
+priv const CAPTURE_ON: u32 = 1 << 0
+priv const ON_FALLING: u32 = 1 << 1
+priv const ON_RISING: u32 = 1 << 2
+priv const PRESCALE_SHIFT: u32 = 3
+priv const INVERTED: u32 = 1 << 11
+priv const CAPTURE_NOW: u32 = 1 << 12
+priv const PRESCALE_MAX: u32 = 256
+
+priv const CLOCK_APB: u32 = 4
+/// `ESP_PM_APB_FREQ_MAX`.
+priv const LOCK_APB_MAX: u32 = 1
+
+/// `mcpwm_capture_timer_config_t`; bit 0 of `flags` is `allow_pd`.
+@repr(C) @derive(Copy)
+pub struct TimerConfig { group: u32, clock: u32, resolution: u32, flags: u32 }
+/// `mcpwm_capture_channel_config_t`, and its flags but the pulls, which are the shared module's.
+@repr(C) @derive(Copy)
+pub struct ChannelConfig { pad: u32, priority: u32, prescale: u32, flags: u32 }
+priv const RISING: u32 = 1
+priv const FALLING: u32 = 2
+priv const INVERT: u32 = 16
+priv const LOOP_BACK: u32 = 32
+/// `mcpwm_capture_timer_sync_phase_config_t`.
+@repr(C) @derive(Copy)
+pub struct SyncPhase { source: u32, count: u32, direction: u32 }
+
+priv extern service C {
+    fn apb_hz() -> u32 = "esp_clk_apb_freq";
+    fn power_lock(kind: u32, arg: i32, name: std.ffi.CStr, lock: u32) -> i32 = "esp_pm_lock_create";
+    @c_symbol("mcpwm_capture_default_isr") fn handler() -> std.ffi.CFn<u64>;
+}
+
+@overflow(wrap)
+priv fn destroy_timer(timer: u32) -> i32 needs { std.Unsafe, mcpwm.Group, mcpwm.Power, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+    if mcpwm.get(timer, TIMER_PM_LOCK) != 0 {
+        let e = mcpwm.Power.delete(mcpwm.get(timer, TIMER_PM_LOCK))
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_cap_timer_destroy", 76, c"delete pm_lock failed") }
+    }
+    if mcpwm.get(timer, TIMER_GROUP) != 0 { mcpwm.leave_group(mcpwm.get(timer, TIMER_GROUP), mcpwm.GROUP_CAP_TIMER, 0) }
+    idf.Libc.free(timer)
+    idf.OK
+}
+
+/// Finds a new capture timer its group, which has room for one, and its clock, which has one speed.
+@inline @overflow(wrap)
+priv fn set_up_timer(timer: u32, c: TimerConfig) -> i32 needs { std.Unsafe, C, mcpwm.Group, mcpwm.Say, idf.Rtos, idf.Log } {
+    let group = mcpwm.Group.acquire(c.group)
+    if group == 0 {
+        let e = mcpwm.refuse_number(idf.NO_MEM, c"mcpwm_cap_timer_register_to_group", 40, c"%sE (%lu) %s: %s(%d): no mem for group (%d)%s\n", c.group)
+        return mcpwm.refuse(e, c"mcpwm_new_capture_timer", 104, c"register timer failed")
+    }
+    if mcpwm.claim(group + mcpwm.GROUP_MUX, group + mcpwm.GROUP_CAP_TIMER, 1, timer) != 0 {
+        mcpwm.Group.release(group)
+        let e = mcpwm.refuse_number(idf.NOT_FOUND, c"mcpwm_cap_timer_register_to_group", 56, c"%sE (%lu) %s: %s(%d): no free cap timer in group (%d)%s\n", c.group)
+        return mcpwm.refuse(e, c"mcpwm_new_capture_timer", 104, c"register timer failed")
+    }
+    mcpwm.set(timer, TIMER_GROUP, group)
+    if c.clock != 0 && c.clock != CLOCK_APB { return mcpwm.refuse_number(idf.INVALID_ARG, c"mcpwm_new_capture_timer", 138, c"%sE (%lu) %s: %s(%d): invalid clock source:%d%s\n", c.clock) }
+    let hz = C.apb_hz()
+    mcpwm.set(timer, TIMER_RESOLUTION, hz)
+    if c.resolution != 0 { mcpwm.warn_number(c"%sW (%lu) %s: cap_timer resolution is not adjustable in current target, still %luHz%s\n", hz) }
+    if sdkconfig.PM_ENABLE != 0 {
+        let e = C.power_lock(LOCK_APB_MAX, 0, c"mcpwm_cap_timer", timer + TIMER_PM_LOCK)
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_new_capture_timer", 134, c"create ESP_PM_APB_FREQ_MAX lock failed") }
+    }
+    mcpwm.make_mux(timer + TIMER_MUX)
+    mcpwm.set(timer, TIMER_STATE, mcpwm.INIT)
+    idf.OK
+}
+
+@export("mcpwm_new_capture_timer")
+pub fn new_capture_timer(config: Option<std.ffi.Ptr<TimerConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Power, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        mcpwm.show_debug()
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_capture_timer", 93, c"invalid argument") }
+        if out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_capture_timer", 93, c"invalid argument") }
+        let c = given.read()
+        let grouped = mcpwm.check_group(c.group, c"mcpwm_new_capture_timer", 94)
+        if grouped != idf.OK { return grouped }
+        // The ESP32 cannot save these registers through light sleep.
+        if c.flags & 1 != 0 { return mcpwm.refuse(idf.NOT_SUPPORTED, c"mcpwm_new_capture_timer", 98, c"register back up is not supported") }
+        let timer = mcpwm.make(TIMER_BYTES)
+        if timer == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_capture_timer", 102, c"no mem for capture timer") }
+        let e = set_up_timer(timer, c)
+        if e != idf.OK {
+            let _ = destroy_timer(timer)
+            return e
+        }
+        idf.store(out, timer)
+        mcpwm.debug(c"D (%lu) %s: new capture timer at %p, in group (%d), resolution %lu\n", timer, c.group, mcpwm.get(timer, TIMER_RESOLUTION), 0, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_capture_timer")
+@overflow(wrap)
+pub fn del_capture_timer(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Power, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_capture_timer", 165, c"invalid argument") }
+        if mcpwm.get(timer, TIMER_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_del_capture_timer", 166, c"timer not in init state") }
+        for i in 0..CHANNELS { if mcpwm.get(timer, TIMER_CHANNELS + 4 * i) != 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_del_capture_timer", 168, c"cap channel still in working") } }
+        mcpwm.debug(c"D (%lu) %s: del capture timer in group %d\n", mcpwm.get(mcpwm.get(timer, TIMER_GROUP), mcpwm.GROUP_ID), 0, 0, 0, 0, 0)
+        let e = destroy_timer(timer)
+        if e != idf.OK { mcpwm.refuse(e, c"mcpwm_del_capture_timer", 174, c"destroy capture timer failed") } else { idf.OK }
+    }
+}
+
+@export("mcpwm_capture_timer_enable")
+pub fn timer_enable(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Power, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_enable", 180, c"invalid argument") }
+        if mcpwm.get(timer, TIMER_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_timer_enable", 181, c"timer not in init state") }
+        if mcpwm.get(timer, TIMER_PM_LOCK) != 0 {
+            let e = mcpwm.Power.acquire(mcpwm.get(timer, TIMER_PM_LOCK))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_timer_enable", 183, c"acquire pm_lock failed") }
+        }
+        mcpwm.set(timer, TIMER_STATE, mcpwm.ENABLED)
+        idf.OK
+    }
+}
+
+@export("mcpwm_capture_timer_disable")
+pub fn timer_disable(timer: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Power, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_disable", 191, c"invalid argument") }
+        if mcpwm.get(timer, TIMER_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_timer_disable", 192, c"timer not in enable state") }
+        if mcpwm.get(timer, TIMER_PM_LOCK) != 0 {
+            let e = mcpwm.Power.release(mcpwm.get(timer, TIMER_PM_LOCK))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_timer_disable", 194, c"release pm_lock failed") }
+        }
+        mcpwm.set(timer, TIMER_STATE, mcpwm.INIT)
+        idf.OK
+    }
+}
+
+/// `mcpwm_capture_timer_start` and `_stop`, whose checks are at `line` and the next.
+@inline @overflow(wrap)
+priv fn run(timer: u32, on: bool, func: std.ffi.CStr, line: i32) -> i32 needs { std.Unsafe, idf.Rtos, mcpwm.Say, idf.Log } {
+    if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, func, line, c"invalid argument") }
+    if mcpwm.get(timer, TIMER_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, func, line + 1, c"timer not enabled yet") }
+    idf.enter(timer + TIMER_MUX)
+    mcpwm.reg_switch(mcpwm.registers(mcpwm.get(timer, TIMER_GROUP)) + mcpwm.CAPTURE_TIMER, RUN, on)
+    idf.exit(timer + TIMER_MUX)
+    idf.OK
+}
+@export("mcpwm_capture_timer_start")
+pub fn timer_start(timer: u32) -> i32 { provide { std.Unsafe, idf.Rtos, mcpwm.Say, idf.Log } { run(timer, true, c"mcpwm_capture_timer_start", 202) } }
+@export("mcpwm_capture_timer_stop")
+pub fn timer_stop(timer: u32) -> i32 { provide { std.Unsafe, idf.Rtos, mcpwm.Say, idf.Log } { run(timer, false, c"mcpwm_capture_timer_stop", 215) } }
+
+@export("mcpwm_capture_timer_get_resolution")
+pub fn timer_get_resolution(timer: u32, out: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if timer == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_get_resolution", 228, c"invalid argument") }
+        idf.store(out, mcpwm.get(timer, TIMER_RESOLUTION))
+        idf.OK
+    }
+}
+
+@inline(always)
+priv fn group_of(channel: u32) -> u32 needs { std.Unsafe } { mcpwm.get(mcpwm.get(channel, CHANNEL_TIMER), TIMER_GROUP) }
+/// The channel's word in one of the three tables of the capture registers.
+@inline(always) @overflow(wrap)
+priv fn channel_reg(channel: u32, table: u32) -> u32 needs { std.Unsafe } { mcpwm.registers(group_of(channel)) + table + 4 * mcpwm.get(channel, CHANNEL_ID) }
+@inline(always)
+priv fn captured(channel: u32) -> u32 needs { std.Unsafe } { mcpwm.event(mcpwm.EVENT_CAPTURE, mcpwm.get(channel, CHANNEL_ID)) }
+
+@overflow(wrap)
+priv fn destroy_channel(channel: u32) -> i32 needs { std.Unsafe, mcpwm.Intr, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+    if mcpwm.get(channel, CHANNEL_INTR) != 0 {
+        let e = mcpwm.Intr.free(mcpwm.get(channel, CHANNEL_INTR))
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_channel_destroy", 265, c"delete interrupt service failed") }
+    }
+    let timer = mcpwm.get(channel, CHANNEL_TIMER)
+    if timer != 0 { mcpwm.unclaim(timer + TIMER_MUX, timer + TIMER_CHANNELS, mcpwm.get(channel, CHANNEL_ID)) }
+    idf.Libc.free(channel)
+    idf.OK
+}
+
+@inline @overflow(wrap)
+priv fn set_up_channel(channel: u32, timer: u32, c: ChannelConfig) -> i32 needs { std.Unsafe, mcpwm.Group, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Log } {
+    let group = mcpwm.get(timer, TIMER_GROUP)
+    let id = mcpwm.claim(timer + TIMER_MUX, timer + TIMER_CHANNELS, CHANNELS, channel)
+    if id == CHANNELS {
+        let e = mcpwm.refuse_number(idf.NOT_FOUND, c"mcpwm_capture_channel_register_to_timer", 245, c"%sE (%lu) %s: %s(%d): no free channel in the timer (%d)%s\n", mcpwm.get(group, mcpwm.GROUP_ID))
+        return mcpwm.refuse(e, c"mcpwm_new_capture_channel", 289, c"register channel failed")
+    }
+    mcpwm.set(channel, CHANNEL_ID, id)
+    mcpwm.set(channel, CHANNEL_TIMER, timer)
+    let agreed = mcpwm.Group.check_priority(group, c.priority)
+    if agreed != idf.OK { return mcpwm.refuse(agreed, c"mcpwm_new_capture_channel", 296, c"set group interrupt priority failed") }
+    let at = channel_reg(channel, mcpwm.CAPTURE_CHANNELS)
+    mcpwm.reg_switch(at, ON_FALLING, c.flags & FALLING != 0)
+    mcpwm.reg_switch(at, ON_RISING, c.flags & RISING != 0)
+    mcpwm.reg_switch(at, INVERTED, c.flags & INVERT != 0)
+    mcpwm.reg_put(at, 0xFF, PRESCALE_SHIFT, c.prescale - 1)
+    // A negative pad leaves the channel to software captures.
+    if c.pad >> 31 == 0 { mcpwm.connect_input(c.pad, mcpwm.signal(group, mcpwm.SIGNAL_CAPTURE, id), c.flags, c.flags & LOOP_BACK != 0) }
+    mcpwm.set(channel, CHANNEL_PAD, c.pad)
+    mcpwm.set(channel, CHANNEL_STATE, mcpwm.INIT)
+    idf.OK
+}
+
+@export("mcpwm_new_capture_channel")
+pub fn new_capture_channel(timer: u32, config: Option<std.ffi.Ptr<ChannelConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_capture_channel", 278, c"invalid argument") }
+        if timer == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_capture_channel", 278, c"invalid argument") }
+        let c = given.read()
+        if c.prescale == 0 || c.prescale > PRESCALE_MAX { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_capture_channel", 279, c"invalid prescale") }
+        let ranked = mcpwm.check_priority(c.priority, c"mcpwm_new_capture_channel", 281)
+        if ranked != idf.OK { return ranked }
+        // C takes this one from `calloc`, whatever the handler's needs.
+        let channel = idf.Libc.calloc(1, CHANNEL_BYTES, idf.CAP_DEFAULT)
+        if channel == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_capture_channel", 287, c"no mem for capture channel") }
+        let e = set_up_channel(channel, timer, c)
+        if e != idf.OK {
+            let _ = destroy_channel(channel)
+            return e
+        }
+        idf.store(out, channel)
+        mcpwm.debug(c"D (%lu) %s: new capture channel (%d,%d) at %p\n", mcpwm.get(mcpwm.get(timer, TIMER_GROUP), mcpwm.GROUP_ID), mcpwm.get(channel, CHANNEL_ID), channel, 0, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_capture_channel")
+pub fn del_capture_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Signals, mcpwm.Intr, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        if channel == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_capture_channel", 340, c"invalid argument") }
+        if mcpwm.get(channel, CHANNEL_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_del_capture_channel", 341, c"channel not in init state") }
+        let group = group_of(channel)
+        let id = mcpwm.get(channel, CHANNEL_ID)
+        mcpwm.debug(c"D (%lu) %s: del capture channel (%d,%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), id, 0, 0, 0, 0)
+        mcpwm.drop_events(group, captured(channel))
+        mcpwm.Pads.connect_in(mcpwm.PAD_ZERO, mcpwm.signal(group, mcpwm.SIGNAL_CAPTURE, id), false)
+        let e = destroy_channel(channel)
+        if e != idf.OK { mcpwm.refuse(e, c"mcpwm_del_capture_channel", 359, c"destroy capture channel failed") } else { idf.OK }
+    }
+}
+
+@export("mcpwm_capture_channel_enable")
+pub fn channel_enable(channel: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Intr, mcpwm.Say, idf.Log } {
+        if channel == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_enable", 365, c"invalid argument") }
+        if mcpwm.get(channel, CHANNEL_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_channel_enable", 366, c"channel not in init state") }
+        if mcpwm.get(channel, CHANNEL_INTR) != 0 {
+            let e = mcpwm.Intr.enable(mcpwm.get(channel, CHANNEL_INTR))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_channel_enable", 371, c"enable interrupt service failed") }
+        }
+        idf.reg_set(channel_reg(channel, mcpwm.CAPTURE_CHANNELS), CAPTURE_ON)
+        mcpwm.set(channel, CHANNEL_STATE, mcpwm.ENABLED)
+        idf.OK
+    }
+}
+
+@export("mcpwm_capture_channel_disable")
+pub fn channel_disable(channel: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Intr, mcpwm.Say, idf.Log } {
+        if channel == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_disable", 382, c"invalid argument") }
+        if mcpwm.get(channel, CHANNEL_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_channel_disable", 383, c"channel not in enable state") }
+        idf.reg_clear(channel_reg(channel, mcpwm.CAPTURE_CHANNELS), CAPTURE_ON)
+        if mcpwm.get(channel, CHANNEL_INTR) != 0 {
+            let e = mcpwm.Intr.disable(mcpwm.get(channel, CHANNEL_INTR))
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_channel_disable", 391, c"disable interrupt service failed") }
+        }
+        mcpwm.set(channel, CHANNEL_STATE, mcpwm.INIT)
+        idf.OK
+    }
+}
+
+@export("mcpwm_capture_channel_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(channel: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, idf.Rtos, mcpwm.Say, idf.Log } {
+        if channel == 0 || callbacks == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_register_event_callbacks", 400, c"invalid argument") }
+        let on_capture = idf.load(callbacks)
+        if !mcpwm.callable(on_capture) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_register_event_callbacks", 408, c"on_cap callback not in IRAM") }
+        if !mcpwm.reachable(user) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_register_event_callbacks", 411, c"user context not in internal RAM") }
+        let group = group_of(channel)
+        if mcpwm.get(channel, CHANNEL_INTR) == 0 {
+            if mcpwm.get(channel, CHANNEL_STATE) != mcpwm.INIT { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_channel_register_event_callbacks", 417, c"channel not in init state") }
+            let e = mcpwm.install(group, mcpwm.INTR_DISABLED, captured(channel), C.handler(), channel, channel + CHANNEL_INTR)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_capture_channel_register_event_callbacks", 420, c"install interrupt service for cap channel failed") }
+        }
+        idf.enter(group + mcpwm.GROUP_MUX)
+        mcpwm.switch_events(group, captured(channel), on_capture != 0)
+        idf.exit(group + mcpwm.GROUP_MUX)
+        mcpwm.set(channel, CHANNEL_CALLBACK, on_capture)
+        mcpwm.set(channel, CHANNEL_USER, user)
+        idf.OK
+    }
+}
+
+/// Notes the count now, as an edge would, interrupt and all.
+@export("mcpwm_capture_channel_trigger_soft_catch")
+pub fn trigger_soft_catch(channel: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if channel == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_channel_trigger_soft_catch", 437, c"invalid argument") }
+        if mcpwm.get(channel, CHANNEL_STATE) != mcpwm.ENABLED { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_capture_channel_trigger_soft_catch", 438, c"channel not enabled yet") }
+        // The bit clears itself.
+        idf.reg_set(channel_reg(channel, mcpwm.CAPTURE_CHANNELS), CAPTURE_NOW)
+        idf.OK
+    }
+}
+
+/// Takes a sync source as the capture timer's: one of its own group, or a software one.
+@overflow(wrap)
+priv fn follow(timer: u32, source: u32) -> i32 needs { std.Unsafe, mcpwm.Say, idf.Log } {
+    let group = mcpwm.get(timer, TIMER_GROUP)
+    let kind = mcpwm.get(source, mcpwm.BASE_TYPE)
+    if kind == mcpwm.SYNC_SOFT {
+        mcpwm.set(source, mcpwm.SOFT_SYNC_FROM, mcpwm.FROM_CAPTURE)
+        mcpwm.set(source, mcpwm.SOFT_SYNC_OWNER, timer)
+        mcpwm.set(source, mcpwm.BASE_GROUP, group)
+        return idf.OK
+    }
+    if group != mcpwm.get(source, mcpwm.BASE_GROUP) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_set_phase_on_sync", if kind == mcpwm.SYNC_GPIO { 459 } else { 467 }, c"capture timer and sync source are not in the same group") }
+    let group_id = mcpwm.get(group, mcpwm.GROUP_ID)
+    let config = mcpwm.registers(group) + mcpwm.CAPTURE_TIMER
+    if kind == mcpwm.SYNC_GPIO {
+        let from = mcpwm.get(source, mcpwm.SYNC_ID)
+        mcpwm.reg_put(config, 7, SYNC_SELECT_SHIFT, from + SYNC_FROM_PAD)
+        mcpwm.debug(c"D (%lu) %s: enable sync to GPIO (%d,%d) for cap timer (%d)\n", group_id, from, group_id, 0, 0, 0)
+    } else {
+        let from = mcpwm.get(mcpwm.get(source, mcpwm.TIMER_SYNC_TIMER), mcpwm.TIMER_ID)
+        mcpwm.reg_put(config, 7, SYNC_SELECT_SHIFT, from + SYNC_FROM_TIMER)
+        mcpwm.debug(c"D (%lu) %s: enable sync to pwm timer (%d,%d) for cap timer (%d)\n", group_id, from, group_id, 0, 0, 0)
+    }
+    idf.OK
+}
+
+@export("mcpwm_capture_timer_set_phase_on_sync")
+@overflow(wrap)
+pub fn set_phase_on_sync(timer: u32, config: std.ffi.Ptr<SyncPhase>) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if timer == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_set_phase_on_sync", 449, c"invalid argument") }
+        let c = config.read()
+        if c.direction != mcpwm.UP { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_capture_timer_set_phase_on_sync", 451, c"invalid sync direction") }
+        let group = mcpwm.get(timer, TIMER_GROUP)
+        let at = mcpwm.registers(group) + mcpwm.CAPTURE_TIMER
+        if c.source == 0 {
+            idf.reg_clear(at, SYNC_ON)
+            mcpwm.debug(c"D (%lu) %s: disable sync for cap timer (%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), 0, 0, 0, 0, 0)
+            return idf.OK
+        }
+        let e = follow(timer, c.source)
+        if e != idf.OK { return e }
+        idf.reg_set(at, SYNC_ON)
+        idf.reg_write(mcpwm.registers(group) + mcpwm.CAPTURE_PHASE, c.count)
+        idf.OK
+    }
+}
+
+@export("mcpwm_capture_default_isr")
+@overflow(wrap)
+pub fn default_isr(channel: u32) {
+    provide { std.Unsafe, mcpwm.Intr } { provide { mcpwm.Callback } {
+        let group = group_of(channel)
+        let bit = captured(channel)
+        let due = mcpwm.take_events(group, bit)
+        let edges = idf.reg_read(mcpwm.registers(group) + mcpwm.CAPTURE_EDGES)
+        let data = mcpwm.Event { value: idf.reg_read(channel_reg(channel, mcpwm.CAPTURE_VALUES)), detail: edges >> (mcpwm.get(channel, CHANNEL_ID) & 31) & 1 }
+        if mcpwm.call_back(due, bit, mcpwm.get(channel, CHANNEL_CALLBACK), channel, mut data, mcpwm.get(channel, CHANNEL_USER)) { mcpwm.Intr.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}
