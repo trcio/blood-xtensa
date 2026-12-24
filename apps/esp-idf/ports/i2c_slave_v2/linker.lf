@@ -1,0 +1,5 @@
+# The handler i2c_slave_v2.c marks IRAM_ATTR.
+[mapping:blood_i2c_slave_v2]
+archive: libesp_driver_i2c.a
+entries:
+    i2c_slave_v2: i2c_slave_isr_handler (noflash)

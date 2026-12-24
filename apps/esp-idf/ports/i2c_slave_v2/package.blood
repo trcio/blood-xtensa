@@ -1,0 +1,2 @@
+/// `components/esp_driver_i2c/i2c_slave_v2.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "i2c_slave_v2", entry: "i2c_slave_v2.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
