@@ -220,17 +220,51 @@ pub fn log_error(tag: std.ffi.CStr, text: std.ffi.CStr) needs { Log } {
     }
 }
 
+/// `ESP_LOGE`, `ESP_LOGW` or `ESP_LOGI`, by `level`, with the text of a message that has no arguments of its own.
+@cold
+pub fn log_text(level: u32, tag: std.ffi.CStr, text: std.ffi.CStr) needs { Log } {
+    if level > sdkconfig.LOG_MAXIMUM_LEVEL { return }
+    let format = if sdkconfig.LOG_COLORS != 0 {
+        if level == ERROR { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else if level == WARN { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" }
+    } else {
+        if level == ERROR { c"E (%lu) %s: %s\n" } else if level == WARN { c"W (%lu) %s: %s\n" } else { c"I (%lu) %s: %s\n" }
+    }
+    Log.text(level, tag, format, Log.timestamp(), tag, text)
+}
+
+/// `ESP_LOGW` for a message that ends in a number: `format` and `colored` are the whole line, without and
+/// with `CONFIG_LOG_COLORS`.
+@cold
+pub fn warn_number(tag: std.ffi.CStr, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= WARN { Log.number(WARN, tag, if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, n) }
+}
+
 /// `ESP_EARLY_LOGE`, which prints through the ROM: for code that runs before the log is ready, or without
 /// a scheduler. The message follows the timestamp and the tag.
 pub extern service Early {
     fn text(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, text: std.ffi.CStr) = "esp_rom_printf";
     fn number(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, n: u32) = "esp_rom_printf";
+    fn check(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) = "esp_rom_printf";
+    fn check_number(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, n: u32) = "esp_rom_printf";
+    /// `ESP_DRAM_LOGE`: the whole line and the tag, both in RAM.
+    fn in_ram(format: u32, ...tag: u32) = "esp_rom_printf";
     @c_symbol("esp_log_default_level") fn level() -> std.ffi.Ptr<u32>;
 }
 
 @inline
-priv fn early_on() -> bool needs { std.Unsafe, Early } {
-    sdkconfig.LOG_MAXIMUM_LEVEL >= ERROR && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= ERROR
+priv fn early_on_at(level: u32) -> bool needs { std.Unsafe, Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= level && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= level
+}
+@inline
+priv fn early_on() -> bool needs { std.Unsafe, Early } { early_on_at(ERROR) }
+/// `ESP_EARLY_LOGW` and `ESP_EARLY_LOGV`.
+@inline
+pub fn early_warn(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
+    if early_on_at(WARN) { Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
+}
+@inline
+pub fn early_verbose(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
+    if early_on_at(VERBOSE) { Early.text(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: %s\u{1b}[0m\n" } else { c"V (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
 }
 /// In line, so that Blood sees each string is one and leaves out the check, and the panic, for a null.
 @inline
@@ -248,6 +282,31 @@ pub fn early_error_number(tag: std.ffi.CStr, format: std.ffi.CStr, colored: std.
 pub fn check_error(code: i32, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
     if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && code != OK {
         if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.abort() } else { Libc.error_check_failed(code, file, line, func, expr) }
+    }
+}
+
+/// What `ESP_RETURN_ON_FALSE_ISR` does when its condition is false, short of returning, and the same for a
+/// message that ends in a number.
+@cold
+pub fn refused_isr(tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && early_on() {
+        Early.check(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, Log.timestamp(), tag, func, line, text)
+    }
+}
+@cold
+pub fn refused_number_isr(tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { std.Unsafe, Log, Early } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && early_on() { Early.check_number(if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, func, line, n) }
+}
+/// `ESP_DRAM_LOGE`, for code that runs with the flash cache off. A `c".."` string is in flash, so `line` and
+/// `tag` are the addresses of `const` statics the port's `linker.lf` keeps in RAM.
+@inline
+pub fn ram_error(line: u32, tag: u32) needs { std.Unsafe, Early } { if early_on() { Early.in_ram(line, tag) } }
+
+/// `HAL_ASSERT(expr)`, in each form `CONFIG_HAL_DEFAULT_ASSERTION_LEVEL` gives it.
+@inline(always)
+pub fn hal_check(ok: bool, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
+    if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL != 0 && !ok {
+        if sdkconfig.HAL_DEFAULT_ASSERTION_LEVEL == 1 { Libc.abort() } else { Libc.assert_failed(file, line, func, expr) }
     }
 }
 

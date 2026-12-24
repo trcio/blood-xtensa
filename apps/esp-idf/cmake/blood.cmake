@@ -69,7 +69,8 @@ function(blood_replace)
     set(options COMPILER_OPTIMIZATION_CHECKS_SILENT COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE
                 COMPILER_OPTIMIZATION_ASSERTIONS_SILENT LOG_MAXIMUM_LEVEL LOG_COLORS
                 ESP_SYSTEM_SINGLE_CORE_MODE ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP LOG_DEFAULT_LEVEL
-                LOG_DYNAMIC_LEVEL_CONTROL FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE ${arg_CONFIG})
+                LOG_DYNAMIC_LEVEL_CONTROL FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE
+                HAL_DEFAULT_ASSERTION_LEVEL ${arg_CONFIG})
     # A port may ask for one the shared module has already.
     list(REMOVE_DUPLICATES options)
     foreach(option ${options})
@@ -78,6 +79,9 @@ function(blood_replace)
             set(value 1)
         elseif(NOT value)
             set(value 0)
+        elseif(value MATCHES "^-")
+            # The constants are u32: -1 is its two's complement, as C passes it.
+            math(EXPR value "${value} & 0xFFFFFFFF")
         endif()
         string(APPEND text "pub const ${option}: u32 = ${value}\n")
     endforeach()

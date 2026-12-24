@@ -11,6 +11,7 @@ pub const ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP: u32 = 0
 pub const LOG_DEFAULT_LEVEL: u32 = 3
 pub const LOG_DYNAMIC_LEVEL_CONTROL: u32 = 1
 pub const FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE: u32 = 0
+pub const HAL_DEFAULT_ASSERTION_LEVEL: u32 = 2
 
 // What kernel.blood asks for besides.
 pub const FREERTOS_UNICORE: u32 = 0
