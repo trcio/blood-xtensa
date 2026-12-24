@@ -1,0 +1,6 @@
+/// `components/heap/multi_heap_poisoning.c` of ESP-IDF 5.4.2, in Blood.
+///
+/// The package's name is short on purpose: a function's section is named after its symbol, whose readable
+/// part, this name included, stops at 64 characters. With the C file's own name for the package,
+/// `poison_allocated_region` lost its last letter, and `linker.lf` didn't find it.
+Package { name: "poisoning", entry: "poisoning.root", ffi: Ffi { symbols: ["*", "@asm"] } }

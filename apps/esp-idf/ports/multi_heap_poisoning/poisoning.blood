@@ -1,0 +1,295 @@
+// SPDX-FileCopyrightText: 2015-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/heap/multi_heap_poisoning.c.
+
+/// Heap poisoning: every function `components/heap/multi_heap_poisoning.c` exports, with its behaviour.
+/// These are the public heap functions when `CONFIG_HEAP_POISONING_LIGHT` or `_COMPREHENSIVE` is on, and
+/// they wrap `multi_heap.c`'s `_impl` ones.
+///
+/// Each allocation gets a known word in front of it, with its length, and one behind, and both are
+/// looked at when it is freed or resized. The comprehensive kind also fills memory, new and freed, with
+/// a byte of its own for each, and looks for writes to freed memory before handing it out again.
+///
+/// The memory may be instruction RAM, so whole words of it go through [[idf.word_at]] and its kin. Bytes
+/// are touched only behind a length that isn't whole words, which nothing in instruction RAM may have.
+namespace poisoning;
+
+/// The word in front of an allocation, its length, and the word behind it.
+priv const HEAD_LENGTH: u32 = 4
+priv const HEAD: u32 = 8
+priv const OVERHEAD: u32 = 12
+priv const HEAD_CANARY: u32 = 0xABBA_1234u32
+priv const TAIL_CANARY: u32 = 0xBAAD_5678u32
+
+priv const NEW: u32 = 0xCECE_CECEu32
+priv const FREED: u32 = 0xFEFE_FEFEu32
+
+/// `multi_heap_info_t`.
+priv const INFO_FREE: u32 = 0
+priv const INFO_ALLOCATED: u32 = 4
+priv const INFO_LARGEST: u32 = 8
+priv const INFO_MINIMUM: u32 = 12
+priv const INFO_ALLOCATED_BLOCKS: u32 = 16
+
+priv const COMPREHENSIVE: bool = sdkconfig.HEAP_POISONING_COMPREHENSIVE != 0
+
+/// `multi_heap.c`, which has the heap without the poison.
+priv extern service Heap {
+    fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc_impl";
+    fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_impl_offs";
+    fn realloc(heap: u32, p: u32, size: u32) -> u32 = "multi_heap_realloc_impl";
+    fn free(heap: u32, p: u32) = "multi_heap_free_impl";
+    fn register(start: u32, size: u32) -> u32 = "multi_heap_register_impl";
+    fn allocated_size(heap: u32, p: u32) -> u32 = "multi_heap_get_allocated_size_impl";
+    fn block_address(block: u32) -> u32 = "multi_heap_get_block_address_impl";
+    fn info(heap: u32, info: u32) = "multi_heap_get_info_impl";
+    fn free_size(heap: u32) -> u32 = "multi_heap_free_size_impl";
+    fn minimum_free_size(heap: u32) -> u32 = "multi_heap_minimum_free_size_impl";
+    fn lock(heap: u32) = "multi_heap_internal_lock";
+    fn unlock(heap: u32) = "multi_heap_internal_unlock";
+}
+
+/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
+/// body, under a name `linker.lf` doesn't place.
+priv extern service Own {
+    fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc";
+    fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_offs";
+    fn free(heap: u32, p: u32) = "multi_heap_free";
+    fn fill(start: u32, size: u32, is_free: bool) = "multi_heap_internal_poison_fill_region";
+}
+
+/// The ROM's `printf`: the only one safe inside a critical section.
+priv extern service Rom { fn corrupt(format: std.ffi.CStr, ...at: u32, expected: u32, found: u32) -> i32 = "esp_rom_printf"; }
+
+@inline(always)
+priv fn byte(at: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(at.to_u64()).read_unchecked().to_u32() }
+@inline(always)
+priv fn set_byte(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at.to_u64()).write_unchecked((value & 255).to_u8()) }
+
+/// Puts the words around `size` bytes at `head`, and answers where those bytes start.
+@inline(never) @overflow(wrap)
+priv fn poison_allocated_region(head: u32, size: u32) -> u32 needs { std.Unsafe, idf.Words } {
+    let data = head + HEAD
+    let tail = data + size
+    idf.set_word_at(head, HEAD_LENGTH, size)
+    idf.set_word(head, HEAD_CANARY)
+    if tail & 3 == 0 { idf.set_word(tail, TAIL_CANARY) } else {
+        for i in 0..4u32 { set_byte(tail + i, TAIL_CANARY >> 8 * i) }
+    }
+    data
+}
+
+/// The poison's address in front of `data`, or 0 if either word around it has changed.
+@inline(never) @overflow(wrap)
+priv fn verify_allocated_region(data: u32, print_errors: bool) -> u32 needs { std.Unsafe, idf.Words, Rom } {
+    let head = data - HEAD
+    let tail = data + idf.word_at(head, HEAD_LENGTH)
+    let front = idf.word(head)
+    if front != HEAD_CANARY {
+        if print_errors { let _ = Rom.corrupt(c"CORRUPT HEAP: Bad head at %p. Expected 0x%08x got 0x%08x\n", head, HEAD_CANARY, front) }
+        return 0
+    }
+    let behind = if tail & 3 == 0 { idf.word(tail) } else { byte(tail) | byte(tail + 1) << 8 | byte(tail + 2) << 16 | byte(tail + 3) << 24 }
+    if behind != TAIL_CANARY {
+        if print_errors { let _ = Rom.corrupt(c"CORRUPT HEAP: Bad tail at %p. Expected 0x%08x got 0x%08x\n", tail, TAIL_CANARY, behind) }
+        return 0
+    }
+    head
+}
+
+/// Whether `size` bytes still hold what freeing them put there, which `swap` replaces with what new
+/// memory holds.
+@inline(never) @overflow(wrap)
+priv fn verify_fill_pattern(data: u32, size: u32, print_errors: bool, swap: bool) -> bool needs { std.Unsafe, idf.Words, Rom } {
+    let (valid, at, left, renew) = (true, data, size, swap)
+    if data & 3 == 0 {
+        while left >= 4 {
+            let found = idf.word(at)
+            if found != FREED {
+                if print_errors { let _ = Rom.corrupt(c"CORRUPT HEAP: Invalid data at %p. Expected 0x%08x got 0x%08x\n", at, FREED, found) }
+                valid = false
+                // An assert follows: the rest stays as it is, for whoever looks at the dump.
+                if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 { renew = false }
+            }
+            if renew { idf.set_word(at, NEW) }
+            at += 4
+            left -= 4
+        }
+    }
+    for i in 0..left {
+        if byte(at + i) != FREED & 255 {
+            // C names the first of these bytes whichever one is wrong.
+            if print_errors { let _ = Rom.corrupt(c"CORRUPT HEAP: Invalid data at %p. Expected 0x%02x got 0x%02x\n", at, FREED & 255, byte(at)) }
+            valid = false
+            if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 { renew = false }
+        }
+        if renew { set_byte(at + i, NEW) }
+    }
+    valid
+}
+
+/// The hook TLSF calls with the header of a block it has just merged into the one before.
+@export("block_absorb_post_hook")
+pub fn absorbed(start: u32, size: u32, is_free: bool) { provide { Own } { Own.fill(start, size, is_free) } }
+
+@inline(always)
+priv fn intact(head: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(head != 0, c"multi_heap_poisoning.c", line, func, c"head != NULL") }
+
+/// What `size` bytes more of poison leave of the largest size there is.
+@inline(always)
+priv fn too_big(size: u32) -> bool { size > 0xFFFF_FFFFu32 - OVERHEAD }
+
+@inline(always)
+priv fn less_overhead(bytes: u32) -> u32 { if bytes > OVERHEAD { bytes - OVERHEAD } else { 0 } }
+
+/// Poisons a new block, if there is one. The caller holds the lock.
+@inline(always)
+priv fn hand_out(head: u32, size: u32, line: i32, func: std.ffi.CStr) -> u32 needs { std.Unsafe, idf.Words, Rom, idf.Libc } {
+    if head == 0 { return 0 }
+    let data = poison_allocated_region(head, size)
+    if COMPREHENSIVE {
+        let untouched = verify_fill_pattern(data, size, true, true)
+        idf.check(untouched, c"multi_heap_poisoning.c", line, func, c"ret")
+    }
+    data
+}
+
+@export("multi_heap_aligned_alloc")
+pub fn aligned_alloc(heap: u32, size: u32, alignment: u32) -> u32 { provide { Own } { Own.aligned_alloc_offs(heap, size, alignment, 0) } }
+
+@export("multi_heap_aligned_alloc_offs")
+@overflow(wrap)
+pub fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Rom, idf.Libc } {
+        if size == 0 || too_big(size) { return 0 }
+        Heap.lock(heap)
+        let data = hand_out(Heap.aligned_alloc_offs(heap, size + OVERHEAD, alignment, offset + HEAD), size, 231, c"multi_heap_aligned_alloc_offs")
+        Heap.unlock(heap)
+        data
+    }
+}
+
+@export("multi_heap_malloc")
+@overflow(wrap)
+pub fn malloc(heap: u32, size: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Rom, idf.Libc } {
+        if size == 0 || too_big(size) { return 0 }
+        Heap.lock(heap)
+        let data = hand_out(Heap.malloc(heap, size + OVERHEAD), size, 261, c"multi_heap_malloc")
+        Heap.unlock(heap)
+        data
+    }
+}
+
+@export("multi_heap_free")
+@overflow(wrap)
+pub fn free(heap: u32, p: u32) {
+    provide { std.Unsafe, idf.Words, Heap, Rom, idf.Libc } {
+        if p == 0 { return }
+        Heap.lock(heap)
+        let head = verify_allocated_region(p, true)
+        intact(head, 279, c"multi_heap_free")
+        // The poison goes with the rest.
+        if COMPREHENSIVE { let _ = idf.Libc.fill(head, FREED & 255, idf.word_at(head, HEAD_LENGTH) + OVERHEAD) }
+        Heap.free(heap, head)
+        Heap.unlock(heap)
+    }
+}
+
+@export("multi_heap_aligned_free")
+pub fn aligned_free(heap: u32, p: u32) { provide { Own } { Own.free(heap, p) } }
+
+@export("multi_heap_realloc")
+@overflow(wrap)
+pub fn realloc(heap: u32, p: u32, size: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Own, Rom, idf.Libc } {
+        if too_big(size) { return 0 }
+        if p == 0 { return Own.malloc(heap, size) }
+        if size == 0 {
+            Own.free(heap, p)
+            return 0
+        }
+        let head = verify_allocated_region(p, true)
+        intact(head, 315, c"multi_heap_realloc")
+        Heap.lock(heap)
+        let data: u32 = 0
+        if !COMPREHENSIVE {
+            let resized = Heap.realloc(heap, head, size + OVERHEAD)
+            if resized != 0 { data = poison_allocated_region(resized, size) }
+        } else {
+            // Filling memory right while a block grows, shrinks or slides over itself is fiddly, so C
+            // always moves here.
+            let before = idf.word_at(head, HEAD_LENGTH)
+            let moved = Heap.malloc(heap, size + OVERHEAD)
+            if moved != 0 {
+                data = poison_allocated_region(moved, size)
+                let _ = idf.Libc.copy(data, p, if size < before { size } else { before })
+                Own.free(heap, p)
+            }
+        }
+        Heap.unlock(heap)
+        data
+    }
+}
+
+@export("multi_heap_get_block_address")
+@overflow(wrap)
+pub fn block_address(block: u32) -> u32 { provide { Heap } { Heap.block_address(block) + HEAD } }
+
+@export("multi_heap_register")
+pub fn register(start: u32, size: u32) -> u32 {
+    provide { Heap, idf.Libc } {
+        if COMPREHENSIVE && start != 0 { let _ = idf.Libc.fill(start, FREED & 255, size) }
+        Heap.register(start, size)
+    }
+}
+
+@export("multi_heap_get_allocated_size")
+pub fn allocated_size(heap: u32, p: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, Heap, Rom, idf.Libc } {
+        let head = verify_allocated_region(p, true)
+        intact(head, 382, c"multi_heap_get_allocated_size")
+        less_overhead(Heap.allocated_size(heap, head))
+    }
+}
+
+@export("multi_heap_get_info")
+@overflow(wrap)
+pub fn get_info(heap: u32, info: u32) {
+    provide { idf.Words, Heap } {
+        Heap.info(heap, info)
+        idf.set_word_at(info, INFO_ALLOCATED, idf.word_at(info, INFO_ALLOCATED) - idf.word_at(info, INFO_ALLOCATED_BLOCKS) * OVERHEAD)
+        // What is free, less what the poison of one block that big would take.
+        idf.set_word_at(info, INFO_LARGEST, less_overhead(idf.word_at(info, INFO_LARGEST)))
+        idf.set_word_at(info, INFO_FREE, less_overhead(idf.word_at(info, INFO_FREE)))
+        idf.set_word_at(info, INFO_MINIMUM, less_overhead(idf.word_at(info, INFO_MINIMUM)))
+    }
+}
+
+@export("multi_heap_free_size")
+pub fn free_size(heap: u32) -> u32 { provide { Heap } { less_overhead(Heap.free_size(heap)) } }
+@export("multi_heap_minimum_free_size")
+pub fn minimum_free_size(heap: u32) -> u32 { provide { Heap } { less_overhead(Heap.minimum_free_size(heap)) } }
+
+/// Whether a block's `size` bytes at `start` are what they should be, for `multi_heap_check`.
+@export("multi_heap_internal_check_block_poisoning")
+@overflow(wrap)
+pub fn check_block(start: u32, size: u32, is_free: bool, print_errors: bool) -> bool {
+    provide { std.Unsafe, idf.Words, Rom } {
+        // The light kind leaves nothing in free memory to look for.
+        if is_free { return !COMPREHENSIVE || verify_fill_pattern(start, size, print_errors, false) }
+        let head = verify_allocated_region(start + HEAD, print_errors)
+        if head == 0 { return false }
+        let length = idf.word_at(head, HEAD_LENGTH)
+        if length <= size - OVERHEAD { return true }
+        if print_errors { let _ = Rom.corrupt(c"CORRUPT HEAP: Size at %p expected <=0x%08x got 0x%08x\n", head + HEAD_LENGTH, size - OVERHEAD, length) }
+        false
+    }
+}
+
+@export("multi_heap_internal_poison_fill_region")
+pub fn fill(start: u32, size: u32, is_free: bool) { provide { idf.Libc } { let _ = idf.Libc.fill(start, if is_free { FREED & 255 } else { NEW & 255 }, size) } }
+
+pub fn root() {}
