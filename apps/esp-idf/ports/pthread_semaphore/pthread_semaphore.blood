@@ -1,0 +1,116 @@
+// SPDX-FileCopyrightText: 2023-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/pthread/pthread_semaphore.c.
+
+/// POSIX semaphores: every function `components/pthread/pthread_semaphore.c` exports.
+///
+/// A `sem_t` is one word, the handle of a FreeRTOS counting semaphore. `layout.c` holds C's compiler to
+/// that and to `struct timespec`.
+namespace pthread_semaphore;
+
+/// `SEM_VALUE_MAX`.
+priv const MOST: u32 = 0x7FFF
+priv const SECOND_NS: i32 = 1000000000
+priv const MILLISECOND_NS: i32 = 1000000
+/// `portTICK_PERIOD_MS`.
+priv const TICK_MS: u32 = 1000 / sdkconfig.FREERTOS_HZ
+priv const CLOCK_REALTIME: u32 = 1
+
+/// `struct timespec`.
+@repr(C) @derive(Copy)
+pub struct Timespec { sec: i64, nsec: i32 }
+
+priv extern service Time { fn now(clock: u32, mut at: Timespec) -> i32 = "clock_gettime"; }
+
+@export("sem_destroy")
+pub fn destroy(semaphore: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 { return idf.fails(idf.EINVAL) }
+        idf.Semaphore.delete(idf.load(semaphore))
+        0
+    }
+}
+
+@export("sem_init")
+pub fn init(semaphore: u32, _shared: i32, value: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 || value > MOST { return idf.fails(idf.EINVAL) }
+        let handle = idf.Semaphore.create_counting(MOST, value)
+        if handle == 0 { return idf.fails(idf.ENOSPC) }
+        idf.store(semaphore, handle)
+        0
+    }
+}
+
+@export("sem_post")
+pub fn post(semaphore: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 { return idf.fails(idf.EINVAL) }
+        if idf.give(idf.load(semaphore)) == idf.FALSE { return idf.fails(idf.EAGAIN) }
+        0
+    }
+}
+
+/// Ticks from now until `until`, at least one more than that long; none once it has passed.
+@overflow(wrap)
+priv fn ticks_until(sec: i64, nsec: i32) -> u32 needs { Time } {
+    let now = Timespec { sec: 0, nsec: 0 }
+    let _ = Time.now(CLOCK_REALTIME, mut now)
+    if sec < now.sec || sec == now.sec && nsec < now.nsec { return 0 }
+    let (left, left_ns) = (sec - now.sec, nsec - now.nsec)
+    if left_ns < 0 {
+        left -= 1
+        left_ns += SECOND_NS
+    }
+    // C keeps the milliseconds in a 32-bit `long`.
+    idf.ticks_for((left * 1000).to_i32() + (left_ns + MILLISECOND_NS - 1) / MILLISECOND_NS, TICK_MS)
+}
+
+@export("sem_timedwait")
+@overflow(wrap)
+pub fn timed_wait(semaphore: u32, until: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore, Time } {
+        if semaphore == 0 || until == 0 { return idf.fails(idf.EINVAL) }
+        let nsec = idf.load_i32(until + 8)
+        if nsec >= SECOND_NS || nsec < 0 { return idf.fails(idf.EINVAL) }
+        let ticks = ticks_until(idf.load_i64(until), nsec)
+        if idf.Semaphore.take(idf.load(semaphore), ticks) == idf.FALSE { return idf.fails(idf.ETIMEDOUT) }
+        0
+    }
+}
+
+@export("sem_trywait")
+pub fn try_wait(semaphore: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 { return idf.fails(idf.EINVAL) }
+        if idf.Semaphore.take(idf.load(semaphore), 0) == idf.FALSE { return idf.fails(idf.EAGAIN) }
+        0
+    }
+}
+
+@export("sem_wait")
+pub fn wait(semaphore: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 { return idf.fails(idf.EINVAL) }
+        // Only a wait that runs out of time can fail, and this one never does.
+        let _ = idf.Semaphore.take(idf.load(semaphore), idf.FOREVER)
+        0
+    }
+}
+
+@export("sem_getvalue")
+pub fn value(semaphore: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Errno, idf.Semaphore } {
+        if semaphore == 0 || out == 0 { return idf.fails(idf.EINVAL) }
+        idf.store(out, idf.Semaphore.count(idf.load(semaphore)))
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object.
+@export("pthread_include_pthread_semaphore_impl")
+pub fn include() {}
+
+pub fn root() {}
