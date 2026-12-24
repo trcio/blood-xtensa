@@ -1,0 +1,2 @@
+/// `components/esp_event/default_event_loop.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "default_event_loop", entry: "default_event_loop.root", ffi: Ffi { symbols: ["*", "@asm"] } }

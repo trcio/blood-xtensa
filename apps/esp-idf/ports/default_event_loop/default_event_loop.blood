@@ -1,0 +1,92 @@
+// SPDX-FileCopyrightText: 2018-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_event/default_event_loop.c.
+
+/// The default event loop, `sys_evt`: every function `components/esp_event/default_event_loop.c` exports.
+/// Each hands its arguments to `esp_event.c`'s function for any loop, with the default one in front, and
+/// answers `ESP_ERR_INVALID_STATE` while there is none.
+///
+/// `esp_event_isr_post` runs in interrupts, with the flash cache off too: `esp_event`'s own `linker.lf`
+/// puts it in IRAM by its name.
+namespace default_event_loop;
+
+/// `esp_event_loop_args_t` for `sys_evt`.
+@repr(C) @derive(Copy)
+pub struct Arguments { queue: u32, name: u32, priority: u32, stack: u32, core: u32 }
+
+/// `ESP_TASKD_EVENT_STACK` and `ESP_TASKD_EVENT_PRIO`.
+priv const STACK: u32 = sdkconfig.ESP_SYSTEM_EVENT_TASK_STACK_SIZE + (if sdkconfig.NEWLIB_NANO_FORMAT != 0 { 0 } else { 512 }) + (if sdkconfig.LWIP_TCPIP_CORE_LOCKING != 0 { 2048 } else { 0 })
+priv const PRIORITY: u32 = 20
+
+priv extern service Loop {
+    @c_static("blood_default_event_loop", init: [0]) fn state() -> std.ffi.MutPtr<u32>;
+    /// The string "sys_evt".
+    @c_static("blood_default_event_loop_name", init: [0x5F73_7973, 0x0074_7665], const: true) fn name() -> std.ffi.Ptr<u32>;
+    fn register(loop_at: u32, base: u32, id: i32, handler: u32, arg: u32) -> i32 = "esp_event_handler_register_with";
+    fn register_instance(loop_at: u32, base: u32, id: i32, handler: u32, arg: u32, instance: u32) -> i32 = "esp_event_handler_instance_register_with";
+    fn unregister(loop_at: u32, base: u32, id: i32, handler: u32) -> i32 = "esp_event_handler_unregister_with";
+    fn unregister_instance(loop_at: u32, base: u32, id: i32, instance: u32) -> i32 = "esp_event_handler_instance_unregister_with";
+    fn post(loop_at: u32, base: u32, id: i32, data: u32, bytes: u32, ticks: u32) -> i32 = "esp_event_post_to";
+    fn post_isr(loop_at: u32, base: u32, id: i32, data: u32, bytes: u32, woken: u32) -> i32 = "esp_event_isr_post_to";
+    fn create(args: Arguments, out: u32) -> i32 = "esp_event_loop_create";
+    fn delete(loop_at: u32) -> i32 = "esp_event_loop_delete";
+}
+
+@inline
+priv fn place() -> u32 needs { Loop } { Loop.state().raw().to_u32() }
+/// The default loop, or 0.
+@inline
+priv fn current() -> u32 needs { std.Unsafe, Loop } { idf.load(place()) }
+
+@export("esp_event_handler_register")
+pub fn register(base: u32, id: i32, handler: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.register(current(), base, id, handler, arg) } }
+}
+
+@export("esp_event_handler_instance_register")
+pub fn register_instance(base: u32, id: i32, handler: u32, arg: u32, instance: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.register_instance(current(), base, id, handler, arg, instance) } }
+}
+
+@export("esp_event_handler_unregister")
+pub fn unregister(base: u32, id: i32, handler: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.unregister(current(), base, id, handler) } }
+}
+
+@export("esp_event_handler_instance_unregister")
+pub fn unregister_instance(base: u32, id: i32, instance: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.unregister_instance(current(), base, id, instance) } }
+}
+
+@export("esp_event_post")
+pub fn post(base: u32, id: i32, data: u32, bytes: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.post(current(), base, id, data, bytes, ticks) } }
+}
+
+/// Left out without `CONFIG_ESP_EVENT_POST_FROM_ISR`, as in C.
+@export("esp_event_isr_post")
+pub fn post_isr(base: u32, id: i32, data: u32, bytes: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, Loop } { if current() == 0 { idf.INVALID_STATE } else { Loop.post_isr(current(), base, id, data, bytes, woken) } }
+}
+
+@export("esp_event_loop_create_default")
+pub fn create() -> i32 {
+    provide { std.Unsafe, Loop } {
+        if current() != 0 { return idf.INVALID_STATE }
+        Loop.create(Arguments { queue: sdkconfig.ESP_SYSTEM_EVENT_QUEUE_SIZE, name: Loop.name().raw().to_u32(), priority: PRIORITY, stack: STACK, core: 0 }, place())
+    }
+}
+
+@export("esp_event_loop_delete_default")
+pub fn delete() -> i32 {
+    provide { std.Unsafe, Loop } {
+        if current() == 0 { return idf.INVALID_STATE }
+        let e = Loop.delete(current())
+        if e == idf.OK { idf.store(place(), 0) }
+        e
+    }
+}
+
+pub fn root() {}
