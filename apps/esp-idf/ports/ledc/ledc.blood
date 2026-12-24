@@ -1,0 +1,1279 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_ledc/src/ledc.c, with parts of
+// components/hal/esp32/include/hal/ledc_ll.h.
+
+/// The LED PWM driver: every function `components/esp_driver_ledc/src/ledc.c` exports on the ESP32, and its
+/// fade interrupt handler. The chip has two groups of eight channels and four timers, the high-speed one
+/// (0) and the low-speed one (1), which takes a new setting only when its update bit is written.
+///
+/// What `ledc_ll.h` inlines into the C is written out here, a bitfield assignment as one read and one write
+/// of its register. What `ledc_hal_iram.c` holds stays a call. The handler runs with the flash cache off:
+/// `linker.lf` puts it in IRAM with [[duty_config]], which it shares with the rest.
+namespace ledc;
+
+priv const HIGH_SPEED: u32 = 0
+priv const LOW_SPEED: u32 = 1
+priv const MODES: u32 = 2
+priv const TIMERS: u32 = 4
+priv const CHANNELS: u32 = 8
+
+/// One channel's registers, of eight in each of the two groups.
+priv const BASE: u32 = 0x3FF5_9000
+priv const CHANNEL_BYTES: u32 = 0x14
+priv const CHANNEL_GROUP_BYTES: u32 = 0xA0
+priv const CONF0: u32 = 0x00
+priv const HPOINT: u32 = 0x04
+priv const CONF0_TIMER: u32 = 3
+priv const CONF0_OUTPUT: u32 = 1 << 2
+priv const CONF0_IDLE_LEVEL_SHIFT: u32 = 3
+priv const CONF0_IDLE_LEVEL: u32 = 1 << 3
+priv const HPOINT_MAX: u32 = 0xF_FFFF
+
+/// One timer's config register, of four in each group.
+priv const TIMER_CONF: u32 = BASE + 0x140
+priv const TIMER_BYTES: u32 = 0x08
+priv const TIMER_GROUP_BYTES: u32 = 0x20
+priv const TIMER_RESOLUTION: u32 = 31
+priv const TIMER_DIVIDER_SHIFT: u32 = 5
+priv const TIMER_DIVIDER: u32 = 0x3_FFFF << 5
+priv const TIMER_PAUSE: u32 = 1 << 23
+priv const TIMER_RESET: u32 = 1 << 24
+priv const TIMER_FROM_APB: u32 = 1 << 25
+priv const TIMER_UPDATE: u32 = 1 << 26
+
+priv const INTR_ENABLE: u32 = BASE + 0x188
+/// The fade-end bit of the high-speed channel 0; the low-speed ones follow the eight of these.
+priv const INTR_FADE_END_SHIFT: u32 = 8
+priv const GLOBAL_CONF: u32 = BASE + 0x190
+priv const GLOBAL_FROM_APB: u32 = 1
+
+/// `DPORT_PERIP_CLK_EN_REG`, `DPORT_PERIP_RST_EN_REG` and this peripheral's bit in both.
+priv const BUS_CLOCK: u32 = 0x3FF0_00C0
+priv const BUS_RESET: u32 = 0x3FF0_00C4
+priv const BUS_LEDC: u32 = 1 << 11
+
+/// `soc_module_clk_t`: `ledc_clk_cfg_t`, `ledc_slow_clk_sel_t` and `ledc_clk_src_t` share its values.
+priv const CLOCK_AUTO: u32 = 0
+priv const CLOCK_APB: u32 = 4
+priv const CLOCK_RC_FAST: u32 = 8
+priv const CLOCK_REF_TICK: u32 = 11
+priv const CLOCK_UNSET: u32 = 0xFFFF_FFFF
+
+priv const FRACTION_BITS: u64 = 8
+priv const FRACTION_MAX: u32 = 255
+priv const DIVIDER_MAX: u32 = 0x3_FFFF
+priv const RESOLUTION_MAX: u32 = 20
+/// The most steps, cycles for each step and duty for each step one hardware fade can take.
+priv const STEPS_MAX: u32 = 1023
+priv const CYCLES_MAX: u32 = 1023
+priv const SCALE_MAX: u32 = 1023
+
+priv const DECREASE: u32 = 0
+priv const INCREASE: u32 = 1
+priv const WAIT_DONE: u32 = 1
+priv const FADE_MODES: u32 = 2
+priv const NO_CHANGE: i32 = -1
+
+/// `ledc_sleep_mode_t`.
+priv const SLEEP_NO_OUTPUT: u32 = 0
+priv const SLEEP_ALLOW_POWER_DOWN: u32 = 1
+priv const SLEEP_KEEP_OUTPUT: u32 = 2
+priv const SLEEP_UNSET: u32 = 3
+
+priv const FAIL: i32 = -1
+priv const INTR_SOURCE: u32 = 43
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+priv const BINARY_SEMAPHORE: u8 = 3
+priv const PIN_FUNC_GPIO: u32 = 2
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const SLEEP_USE_RC_FAST: u32 = 1
+
+/// `ledc_obj_t`, one for each group in use. It starts with the `ledc_hal_context_t` IDF's own HAL functions
+/// take, so its address is theirs.
+priv const GLOBAL_CLOCK: u32 = 8
+priv const STOPPED: u32 = 12
+priv const HAS_GLOBAL_CLOCK: u32 = 16
+priv const OWN_CLOCK: u32 = 20
+priv const SLEEP_MODE: u32 = 36
+priv const KEEP_ALIVE: u32 = 40
+priv const POWER_REFS: u32 = 48
+priv const CLOCK_POWERED: u32 = 52
+priv const OBJ_BYTES: u32 = 56
+
+/// `ledc_fade_t`, one for each channel that has faded.
+priv const FADE_MODE: u32 = 0
+priv const FADE_DIRECTION: u32 = 4
+priv const FADE_TARGET: u32 = 8
+priv const FADE_CYCLES: u32 = 12
+priv const FADE_SCALE: u32 = 16
+priv const FADE_WAIT: u32 = 20
+priv const FADE_DONE: u32 = 24
+priv const FADE_MUTEX: u32 = 28
+priv const FADE_CALLBACK: u32 = 32
+priv const FADE_ARG: u32 = 36
+priv const FADE_STATE: u32 = 40
+priv const FADE_BYTES: u32 = 44
+
+/// `ledc_fade_fsm_t`.
+priv const IDLE: u32 = 0
+priv const HW_FADE: u32 = 1
+priv const ISR_CAL: u32 = 2
+priv const KILLED_PENDING: u32 = 3
+
+/// The driver's statics, by byte offset: the two groups' objects, their creation locks, the interrupt's
+/// handle, the measured frequency of the RC oscillator (0 until measured) and the sixteen fades.
+priv const OBJECTS: u32 = 0
+priv const LOCKS: u32 = 8
+priv const HANDLE: u32 = 16
+priv const RC_FAST_HZ: u32 = 20
+priv const FADES: u32 = 24
+
+priv extern service Data {
+    @c_static("blood_ledc", init: [0; 22]) fn statics() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_ledc_mux", init: [0xB33FFFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("ledc_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+    @c_symbol("ledc_fade_isr") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_log_default_level") fn default_level() -> std.ffi.Ptr<u32>;
+}
+
+/// `hal/ledc_hal.c` and, in IRAM, `hal/ledc_hal_iram.c`.
+priv extern service Hal {
+    fn init(hal: u32, mode: u32) = "ledc_hal_init";
+    fn clock_config(hal: u32, timer: u32, mut clock: u32) = "ledc_hal_get_clk_cfg";
+    fn channel_update(hal: u32, channel: u32) = "ledc_hal_ls_channel_update";
+    fn duty_start(hal: u32, channel: u32, on: bool) = "ledc_hal_set_duty_start";
+    fn set_duty(hal: u32, channel: u32, duty: u32) = "ledc_hal_set_duty_int_part";
+    fn set_hpoint(hal: u32, channel: u32, hpoint: u32) = "ledc_hal_set_hpoint";
+    fn duty(hal: u32, channel: u32, mut duty: u32) = "ledc_hal_get_duty";
+    fn set_fade(hal: u32, channel: u32, range: u32, direction: u32, cycles: u32, scale: u32, steps: u32) = "ledc_hal_set_fade_param";
+    fn fade_ends(hal: u32, mut channels: u32) = "ledc_hal_get_fade_end_intr_status";
+    fn clear_fade_end(hal: u32, channel: u32) = "ledc_hal_clear_fade_end_intr_status";
+}
+
+/// The exports this file calls itself, by their C names.
+priv extern service Own {
+    fn timer_set(mode: u32, timer: u32, divider: u32, resolution: u32, clock: u32) -> i32 = "ledc_timer_set";
+    fn timer_resume(mode: u32, timer: u32) -> i32 = "ledc_timer_resume";
+    fn timer_rst(mode: u32, timer: u32) -> i32 = "ledc_timer_rst";
+    fn bind(mode: u32, channel: u32, timer: u32) -> i32 = "ledc_bind_channel_timer";
+    fn set_duty_with_hpoint(mode: u32, channel: u32, duty: u32, hpoint: u32) -> i32 = "ledc_set_duty_with_hpoint";
+    fn update_duty(mode: u32, channel: u32) -> i32 = "ledc_update_duty";
+    fn freq(mode: u32, timer: u32) -> u32 = "ledc_get_freq";
+    fn connect_pin(pad: u32, inverted: bool, mode: u32, channel: u32) -> i32 = "_ledc_set_pin";
+    fn isr_register(handler: u32, arg: u32, flags: u32, handle: u32) -> i32 = "ledc_isr_register";
+}
+
+priv extern service System {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn rc_fast_enable() -> bool = "periph_rtc_dig_clk8m_enable";
+    fn rc_fast_hz() -> u32 = "periph_rtc_dig_clk8m_get_freq";
+    fn clock_hz(clock: u32, precision: u32, mut hz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn clock_enable(clock: u32, on: bool) -> i32 = "esp_clk_tree_enable_src";
+    fn sleep_config(mode: u32, on: bool) -> i32 = "esp_sleep_sub_mode_config";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn switch_after_isr() = "_frxt_setup_switch";
+}
+
+priv extern service Pads {
+    fn func_sel(pad: u32, func: u32) -> i32 = "gpio_func_sel";
+    fn sleep_sel_dis(pad: u32) -> i32 = "gpio_sleep_sel_dis";
+    fn reserve(pads: u64) -> u64 = "esp_gpio_reserve";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+}
+
+priv extern service Done {
+    fn create(most: u32, first: u32, kind: u8, caps: u32) -> u32 = "xSemaphoreCreateGenericWithCaps";
+    fn delete(semaphore: u32) = "vSemaphoreDeleteWithCaps";
+    fn give_from_isr(semaphore: u32, mut woken: i32) -> i32 = "xQueueGiveFromISR";
+}
+
+priv extern service Out {
+    fn early(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 = "esp_rom_printf";
+    fn conflict(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, old: u32, new: u32) = "esp_log_write";
+    fn two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32) = "esp_log_write";
+    fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32) = "esp_log_write";
+    fn source(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, clock: u32, speed: std.ffi.CStr, divider: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, n: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn text(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: std.ffi.CStr, end: std.ffi.CStr) = "esp_log_write";
+    fn channel(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, channel: u32, pad: u32, duty: u32, timer: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn fade(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, from: u32, target: u32, steps: u32, cycles: u32, scale: u32, direction: u32, end: std.ffi.CStr) = "esp_log_write";
+}
+
+/// `ledc_cb_param_t`: a fade has ended, the one event there is.
+@repr(C) @derive(Copy)
+pub struct Event { event: u32, mode: u32, channel: u32, duty: u32 }
+
+priv extern service Callback { @indirect fn fade_end(callback: u64, mut event: Event, user: u32) -> bool; }
+
+priv const TAG: std.ffi.CStr = c"ledc"
+priv const DEBUGS: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+/// `LOG_RESET_COLOR`, which ends every line, a debug one too.
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+
+/// `ESP_RETURN_ON_FALSE(false, code, "ledc", "%s", text)`, as an expression.
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+/// `ESP_RETURN_ON_FALSE_ISR`, which prints through the ROM.
+@cold
+priv fn refuse_early(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, Data, Out, idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+        && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.load(Data.default_level().raw().to_u32()) } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= idf.ERROR {
+        let _ = Out.early(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), TAG, func, line, text)
+    }
+    code
+}
+
+/// `ESP_LOGW("ledc", "%s", text)`.
+@cold
+priv fn warn(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+        idf.Log.text(idf.WARN, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), TAG, text)
+    }
+}
+
+/// `assert(ok)`, on the lines `ledc.c` has it.
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"ledc.c", line, func, expr) }
+
+@inline(always) @overflow(wrap)
+priv fn statics(field: u32) -> u32 needs { Data } { Data.statics().raw().to_u32() + field }
+@inline(always)
+priv fn mux() -> u32 needs { Data } { Data.mux().raw().to_u32() }
+/// The group's object, or 0 before its first use.
+@inline(always) @overflow(wrap)
+priv fn object(mode: u32) -> u32 needs { std.Unsafe, Data } { idf.load(statics(OBJECTS) + 4 * mode) }
+/// Where a channel's fade is kept, and the fade, or 0 before the first.
+@inline(always) @overflow(wrap)
+priv fn fade_at(mode: u32, channel: u32) -> u32 needs { Data } { statics(FADES) + 4 * (CHANNELS * mode + channel) }
+@inline(always)
+priv fn fade_of(mode: u32, channel: u32) -> u32 needs { std.Unsafe, Data } { idf.load(fade_at(mode, channel)) }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+/// One of a group's bytes for each timer or channel: C's arrays of `bool` and `uint8_t`.
+@inline(always) @overflow(wrap)
+priv fn get_byte(at: u32, field: u32, index: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field + index) }
+@inline(always) @overflow(wrap)
+priv fn set_byte(at: u32, field: u32, index: u32, value: u32) needs { std.Unsafe } { idf.store_u8(at + field + index, value) }
+
+@inline(always) @overflow(wrap)
+priv fn channel_reg(mode: u32, channel: u32, register: u32) -> u32 { BASE + CHANNEL_GROUP_BYTES * mode + CHANNEL_BYTES * channel + register }
+@inline(always) @overflow(wrap)
+priv fn timer_reg(mode: u32, timer: u32) -> u32 { TIMER_CONF + TIMER_GROUP_BYTES * mode + TIMER_BYTES * timer }
+
+/// The two checks most functions open with, on two lines of the C that follow each other.
+@overflow(wrap)
+priv fn check_channel(func: std.ffi.CStr, line: i32, mode: u32, channel: u32) -> i32 needs { idf.Log } {
+    if mode >= MODES { return refuse(idf.INVALID_ARG, func, line, c"speed_mode argument is invalid") }
+    if channel >= CHANNELS { return refuse(idf.INVALID_ARG, func, line + 1, c"channel argument is invalid") }
+    idf.OK
+}
+@overflow(wrap)
+priv fn check_timer(func: std.ffi.CStr, line: i32, mode: u32, timer: u32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, Data, idf.Log } {
+    if mode >= MODES { return refuse(idf.INVALID_ARG, func, line, c"speed_mode argument is invalid") }
+    if timer >= TIMERS { return refuse(idf.INVALID_ARG, func, line + 1, text) }
+    check_ready(func, line + 2, mode)
+}
+@inline(never)
+priv fn check_ready(func: std.ffi.CStr, line: i32, mode: u32) -> i32 needs { std.Unsafe, Data, idf.Log } {
+    if object(mode) == 0 { refuse(idf.INVALID_STATE, func, line, c"LEDC is not initialized") } else { idf.OK }
+}
+/// `target_duty <= ledc_get_max_duty(..)`. C reads the channel through the group's object before it checks
+/// that there is one; the registers' own addresses need none.
+@inline(never)
+priv fn check_duty(func: std.ffi.CStr, line: i32, mode: u32, channel: u32, duty: u32) -> i32 needs { std.Unsafe, idf.Log } {
+    if duty > max_duty(mode, channel) { refuse(idf.INVALID_ARG, func, line, c"target_duty argument is invalid") } else { idf.OK }
+}
+
+@inline
+priv fn update_timer(mode: u32, timer: u32) needs { std.Unsafe } { if mode == LOW_SPEED { idf.reg_set(timer_reg(mode, timer), TIMER_UPDATE) } }
+@inline(always)
+priv fn update_channel(mode: u32, channel: u32) needs { std.Unsafe, Data, Hal } { if mode == LOW_SPEED { Hal.channel_update(object(mode), channel) } }
+
+/// Measures the RC oscillator, known only to be about 8 MHz.
+priv fn calibrate() -> bool needs { std.Unsafe, Data, System, Out, idf.Log } {
+    if System.rc_fast_enable() {
+        idf.store(statics(RC_FAST_HZ), System.rc_fast_hz())
+        if DEBUGS { Out.number(idf.DEBUG, TAG, c"D (%lu) %s: Calibrate RC_FAST_CLK : %lu Hz%s\n", idf.Log.timestamp(), TAG, idf.load(statics(RC_FAST_HZ)), END) }
+        return true
+    }
+    idf.log_error(TAG, c"Calibrate RC_FAST_CLK failed")
+    false
+}
+
+/// Turns a channel's fade-end interrupt on or off, inside the driver's critical section.
+@inline(never) @overflow(wrap)
+priv fn fade_intr(mode: u32, channel: u32, on: bool) needs { std.Unsafe } {
+    let bit = 1u32 << (INTR_FADE_END_SHIFT + CHANNELS * mode + channel & 31)
+    if on { idf.reg_set(INTR_ENABLE, bit) } else { idf.reg_clear(INTR_ENABLE, bit) }
+}
+
+/// Waits for the channel's running fade to end, and gives the channel back. A channel that has never faded
+/// has nothing to wait for.
+@inline(never) @overflow(wrap)
+priv fn hw_acquire(mode: u32, channel: u32) needs { std.Unsafe, Data, idf.Rtos, idf.Semaphore } {
+    let fade = fade_of(mode, channel)
+    if fade == 0 { return }
+    let _ = idf.Semaphore.take(get(fade, FADE_DONE), idf.FOREVER)
+    idf.enter(mux())
+    fade_intr(mode, channel, false)
+    idf.exit(mux())
+}
+@inline(never)
+priv fn hw_release(mode: u32, channel: u32) needs { std.Unsafe, Data, idf.Semaphore } {
+    let fade = fade_of(mode, channel)
+    if fade != 0 { let _ = idf.give(get(fade, FADE_DONE)) }
+}
+priv fn op_lock(mode: u32, channel: u32) needs { std.Unsafe, Data, idf.Semaphore } {
+    let fade = fade_of(mode, channel)
+    if fade != 0 { let _ = idf.Semaphore.take(get(fade, FADE_MUTEX), idf.FOREVER) }
+}
+priv fn op_unlock(mode: u32, channel: u32) needs { std.Unsafe, Data, idf.Semaphore } {
+    let fade = fade_of(mode, channel)
+    if fade != 0 { let _ = idf.give(get(fade, FADE_MUTEX)) }
+}
+
+@inline
+priv fn timer_of(mode: u32, channel: u32) -> u32 needs { std.Unsafe } { idf.reg_read(channel_reg(mode, channel, CONF0)) & CONF0_TIMER }
+@inline
+priv fn duty_of(mode: u32, channel: u32) -> u32 needs { std.Unsafe, Data, Hal } {
+    let duty: u32 = 0
+    Hal.duty(object(mode), channel, mut duty)
+    duty
+}
+@inline(never) @overflow(wrap)
+priv fn max_duty(mode: u32, channel: u32) -> u32 needs { std.Unsafe } { 1u32 << (idf.reg_read(timer_reg(mode, timer_of(mode, channel))) & TIMER_RESOLUTION) }
+
+@export("ledc_timer_set")
+@overflow(wrap)
+pub fn timer_set(mode: u32, timer: u32, divider: u32, resolution: u32, clock: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_timer_set", 253, mode, timer, c"timer_select argument is invalid")
+        if e != idf.OK { return e }
+        let at = timer_reg(mode, timer)
+        idf.enter(mux())
+        idf.reg_field(at, TIMER_DIVIDER, divider << TIMER_DIVIDER_SHIFT)
+        idf.reg_field(at, TIMER_FROM_APB, if clock == CLOCK_APB { TIMER_FROM_APB } else { 0 })
+        set(object(mode), OWN_CLOCK + 4 * timer, clock)
+        idf.reg_field(at, TIMER_RESOLUTION, resolution)
+        update_timer(mode, timer)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+/// Loads a channel's next fade, and its hpoint and duty unless they are [[NO_CHANGE]]. A fade of one step
+/// of 0 is how a plain duty is set. The interrupt handler calls it, so it is in IRAM.
+@inline(never) @overflow(wrap)
+priv fn duty_config(mode: u32, channel: u32, hpoint: i32, duty: i32, direction: u32, steps: u32, cycles: u32, scale: u32) needs { std.Unsafe, Data, Hal } {
+    let hal = object(mode)
+    if hpoint >= 0 { Hal.set_hpoint(hal, channel, hpoint.to_u32()) }
+    if duty >= 0 { Hal.set_duty(hal, channel, duty.to_u32()) }
+    Hal.set_fade(hal, channel, 0, direction, cycles, scale, steps)
+}
+/// [[duty_config]] for a duty and no fade, in the driver's critical section.
+@inline @overflow(wrap)
+priv fn plain_duty(mode: u32, channel: u32, hpoint: i32, duty: u32) needs { std.Unsafe, Data, Hal } { duty_config(mode, channel, hpoint, duty.to_i32(), INCREASE, 1, 1, 0) }
+
+/// Keeps the global clock's source powered through light sleep, or lets it go: whether it can't be kept.
+/// Only the RC oscillator can.
+priv fn power_clock(mode: u32, on: bool) -> bool needs { std.Unsafe, Data, System } {
+    if get(object(mode), GLOBAL_CLOCK) != CLOCK_RC_FAST { return on }
+    let _ = System.sleep_config(SLEEP_USE_RC_FAST, on)
+    set_byte(object(mode), CLOCK_POWERED, 0, if on { 1 } else { 0 })
+    false
+}
+
+/// Keeps a timer's clock through light sleep, inside the driver's critical section: whether it can't be
+/// kept. A timer not configured yet is left to `ledc_timer_config`.
+///
+/// As in C, a timer whose clock is kept already answers that it can't be: `OWN_CLOCK` is set for every
+/// configured timer, the global clock's too. The caller only warns.
+@overflow(wrap)
+priv fn power_timer(mode: u32, timer: u32) -> bool needs { std.Unsafe, Data, System } {
+    let at = object(mode)
+    set_byte(at, POWER_REFS, timer, get_byte(at, POWER_REFS, timer) + 1)
+    let failed = if get_byte(at, HAS_GLOBAL_CLOCK, timer) != 0 && get(at, GLOBAL_CLOCK) != CLOCK_UNSET && get_byte(at, CLOCK_POWERED, 0) == 0 { power_clock(mode, true) } else { get(at, OWN_CLOCK + 4 * timer) != CLOCK_UNSET }
+    if failed { set_byte(at, POWER_REFS, timer, get_byte(at, POWER_REFS, timer) - 1) }
+    failed
+}
+
+@export("ledc_bind_channel_timer")
+@overflow(wrap)
+pub fn bind_channel_timer(mode: u32, channel: u32, timer: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, System, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_bind_channel_timer", 337, mode, timer, c"timer_select argument is invalid")
+        if e != idf.OK { return e }
+        let old = timer_of(mode, channel)
+        let failed = false
+        idf.enter(mux())
+        idf.reg_field(channel_reg(mode, channel, CONF0), CONF0_TIMER, timer)
+        update_channel(mode, channel)
+        let at = object(mode)
+        if get_byte(at, KEEP_ALIVE, channel) != 0 && old != timer {
+            let refs = get_byte(at, POWER_REFS, old)
+            if refs > 0 { set_byte(at, POWER_REFS, old, refs - 1) }
+            failed = power_timer(mode, timer)
+        }
+        idf.exit(mux())
+        if failed { warn(c"the binded timer can't keep alive in sleep") }
+        idf.OK
+    }
+}
+
+@export("ledc_timer_rst")
+pub fn timer_rst(mode: u32, timer: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_timer_rst", 365, mode, timer, c"timer_select argument is invalid")
+        if e != idf.OK { return e }
+        idf.enter(mux())
+        idf.reg_set(timer_reg(mode, timer), TIMER_RESET)
+        idf.reg_clear(timer_reg(mode, timer), TIMER_RESET)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+@export("ledc_timer_pause")
+pub fn timer_pause(mode: u32, timer: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_timer_pause", 376, mode, timer, c"timer_select argument is invalid")
+        if e != idf.OK { return e }
+        idf.enter(mux())
+        set_byte(object(mode), STOPPED, timer, 1)
+        idf.reg_set(timer_reg(mode, timer), TIMER_PAUSE)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+@export("ledc_timer_resume")
+pub fn timer_resume(mode: u32, timer: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_timer_resume", 388, mode, timer, c"timer_select argument is invalid")
+        if e != idf.OK { return e }
+        idf.enter(mux())
+        set_byte(object(mode), STOPPED, timer, 0)
+        idf.reg_clear(timer_reg(mode, timer), TIMER_PAUSE)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+@export("ledc_isr_register")
+pub fn isr_register(handler: u32, arg: u32, flags: u32, handle: u32) -> i32 {
+    provide { Data, System, idf.Rtos, idf.Log } {
+        if handler == 0 { return refuse(idf.INVALID_ARG, c"ledc_isr_register", 401, c"fn argument is invalid") }
+        idf.enter(mux())
+        let e = System.intr_alloc(INTR_SOURCE, flags, handler, arg, handle)
+        idf.exit(mux())
+        e
+    }
+}
+
+/// `DPORT_SET_PERI_REG_MASK` or `DPORT_CLEAR_PERI_REG_MASK`: with both cores running, a DPORT register is
+/// read through IDF's workaround for the chip's bug.
+@inline
+priv fn bus_bit(at: u32, on: bool) needs { std.Unsafe, System } {
+    let bits = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(at) } else { System.dport_read(at) }
+    idf.reg_write(at, if on { bits | BUS_LEDC } else { bits & ~BUS_LEDC })
+}
+
+/// Makes the group's object and clocks the peripheral, unless another task was first. False when there is
+/// no memory: `object(mode)` is then still 0.
+@overflow(wrap)
+priv fn create(mode: u32) -> bool needs { std.Unsafe, Data, Hal, System, idf.Libc } {
+    System.lock(statics(LOCKS) + 4 * mode)
+    if object(mode) == 0 {
+        let at = idf.Libc.calloc(1, OBJ_BYTES, CAP_INTERNAL_8BIT)
+        if at != 0 {
+            System.rcc_enter()
+            bus_bit(BUS_CLOCK, true)
+            bus_bit(BUS_RESET, false)
+            System.rcc_exit()
+            Hal.init(at, mode)
+            set(at, GLOBAL_CLOCK, CLOCK_UNSET)
+            for i in 0..TIMERS { set(at, OWN_CLOCK + 4 * i, CLOCK_UNSET) }
+            set(at, SLEEP_MODE, SLEEP_UNSET)
+            idf.store(statics(OBJECTS) + 4 * mode, at)
+        }
+    }
+    System.unlock(statics(LOCKS) + 4 * mode)
+    object(mode) != 0
+}
+
+/// The timer's divider, with 8 bits of fraction, that turns `source` Hz into `hz` periods of `precision`
+/// ticks, rounded.
+@overflow(wrap)
+priv fn divisor(source: u32, hz: u32, precision: u32) -> u32 {
+    let ticks = hz * precision
+    (((source.to_u64() << FRACTION_BITS) + (ticks / 2).to_u64()) / ticks.to_u64()).to_u32()
+}
+/// The divider when the hardware can count it, or 0.
+@inline
+priv fn usable(divider: u32) -> u32 { if divider > FRACTION_MAX && divider <= DIVIDER_MAX { divider } else { 0 } }
+@inline(never)
+priv fn clock_divisor(clock: u32, hz: u32, precision: u32) -> u32 needs { System } {
+    let source: u32 = 0
+    let _ = System.clock_hz(clock, 0, mut source)
+    usable(divisor(source, hz, precision))
+}
+
+/// `ledc_auto_clk_divisor`: the first clock that gives this frequency. The timer's own clocks come first, the
+/// APB clock among them for a high-speed timer; then, for a low-speed one, the global clock's two. The
+/// answer is the timer's clock, the global one and the divider, 0 when no clock will do.
+priv fn choose_clock(mode: u32, hz: u32, precision: u32) -> (u32, u32, u32) needs { std.Unsafe, Data, System, Out, idf.Log } {
+    let ticks = clock_divisor(CLOCK_REF_TICK, hz, precision)
+    if ticks != 0 { return (CLOCK_REF_TICK, CLOCK_UNSET, ticks) }
+    let apb = clock_divisor(CLOCK_APB, hz, precision)
+    if mode != LOW_SPEED { return (CLOCK_APB, CLOCK_UNSET, apb) }
+    if apb != 0 { return (CLOCK_APB, CLOCK_APB, apb) }
+    if idf.load(statics(RC_FAST_HZ)) == 0 && !calibrate() {
+        if DEBUGS { Out.text(idf.DEBUG, TAG, c"D (%lu) %s: %s%s\n", idf.Log.timestamp(), TAG, c"Unable to retrieve RC_FAST clock frequency, skipping it", END) }
+        return (CLOCK_APB, CLOCK_UNSET, 0)
+    }
+    (CLOCK_APB, CLOCK_RC_FAST, clock_divisor(CLOCK_RC_FAST, hz, precision))
+}
+
+@cold
+priv fn unreachable_frequency(hz: u32, resolution: u32) -> i32 needs { Out, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.three(idf.ERROR, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: requested frequency %d and duty resolution %d can not be achieved, try reducing freq_hz or duty_resolution. div_param=%lu\u{1b}[0m\n" } else { c"E (%lu) %s: requested frequency %d and duty resolution %d can not be achieved, try reducing freq_hz or duty_resolution. div_param=%lu\n" },
+            idf.Log.timestamp(), TAG, hz, resolution, 0)
+    }
+    FAIL
+}
+@cold
+priv fn clock_conflict(old: u32, new: u32) -> i32 needs { Out, idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.conflict(idf.ERROR, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): timer clock conflict, already is %d but attempt to %d\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): timer clock conflict, already is %d but attempt to %d\n" },
+            idf.Log.timestamp(), TAG, c"ledc_set_timer_div", 691, old, new)
+    }
+    FAIL
+}
+
+/// Whether a timer other than `timer` runs from the global clock.
+@inline
+priv fn clock_shared(at: u32, timer: u32) -> bool needs { std.Unsafe } {
+    for i in 0..TIMERS { if i != timer && get_byte(at, HAS_GLOBAL_CLOCK, i) != 0 { return true } }
+    false
+}
+
+/// `ledc_set_timer_div`: finds the divider for a frequency, sets the global clock a low-speed timer needs, and
+/// starts the timer on both.
+@overflow(wrap)
+priv fn set_frequency(mode: u32, timer: u32, clock: u32, hz: u32, resolution: u32) -> i32 needs { std.Unsafe, Data, Own, System, Out, idf.Rtos, idf.Libc, idf.Log } {
+    let precision = 1u32 << (resolution & 31)
+    // REF_TICK is a timer's own clock, and so is APB for a high-speed timer.
+    let (own, global, divider) = if clock == CLOCK_AUTO {
+        choose_clock(mode, hz, precision)
+    } else if clock == CLOCK_RC_FAST {
+        if mode != LOW_SPEED { return refuse(idf.INVALID_ARG, c"ledc_set_timer_div", 612, c"RC_FAST clock can only be used in low speed mode") }
+        let measured = idf.load(statics(RC_FAST_HZ)) != 0 || calibrate()
+        (CLOCK_APB, CLOCK_RC_FAST, if measured { usable(divisor(idf.load(statics(RC_FAST_HZ)), hz, precision)) } else { 0 })
+    } else if clock == CLOCK_REF_TICK || mode == HIGH_SPEED && clock == CLOCK_APB {
+        (clock, CLOCK_UNSET, clock_divisor(clock, hz, precision))
+    } else {
+        (CLOCK_APB, clock, clock_divisor(clock, hz, precision))
+    }
+    if divider == 0 { return unreachable_frequency(hz, resolution) }
+    if DEBUGS { Out.source(idf.DEBUG, TAG, c"D (%lu) %s: Using clock source %d (in %s mode), divisor: 0x%lx%s\n", idf.Log.timestamp(), TAG, own, if mode == LOW_SPEED { c"slow" } else { c"fast" }, divider, END) }
+
+    let failed = false
+    let at = object(mode)
+    if mode == LOW_SPEED {
+        // A low-speed timer on its own clock still needs the global one to be APB.
+        if own != CLOCK_APB { global = CLOCK_APB }
+        check(global != CLOCK_UNSET, 684, c"ledc_set_timer_div", c"glb_clk != LEDC_SLOW_CLK_UNINIT")
+        idf.enter(mux())
+        let old = get(at, GLOBAL_CLOCK)
+        if old != CLOCK_UNSET && old != global && clock_shared(at, timer) {
+            idf.exit(mux())
+            return clock_conflict(old, global)
+        }
+        set_byte(at, HAS_GLOBAL_CLOCK, timer, 1)
+        if old != global {
+            set(at, GLOBAL_CLOCK, global)
+            let _ = System.clock_enable(global, true)
+            idf.reg_field(GLOBAL_CONF, GLOBAL_FROM_APB, if global == CLOCK_APB { GLOBAL_FROM_APB } else { 0 })
+        }
+        if get_byte(at, POWER_REFS, timer) > 0 && get_byte(at, CLOCK_POWERED, 0) == 0 {
+            failed = power_clock(mode, true)
+            if failed { set_byte(at, POWER_REFS, timer, 0) }
+        }
+        idf.exit(mux())
+        if DEBUGS { Out.number(idf.DEBUG, TAG, c"D (%lu) %s: In slow speed mode, global clk set: %d%s\n", idf.Log.timestamp(), TAG, global, END) }
+    }
+    let _ = Own.timer_set(mode, timer, divider, resolution, own)
+
+    idf.enter(mux())
+    if get_byte(at, POWER_REFS, timer) > 0 && get_byte(at, CLOCK_POWERED, 0) == 0 {
+        // Only a high-speed timer still gets here: none of its clocks can be kept.
+        check(mode != LOW_SPEED, 723, c"ledc_set_timer_div", c"speed_mode != LEDC_LOW_SPEED_MODE")
+        failed = true
+        set_byte(at, POWER_REFS, timer, 0)
+    }
+    idf.exit(mux())
+    if failed { warn(c"the timer can't keep alive in sleep") }
+    idf.OK
+}
+
+/// Forgets a paused timer. The global clock is let go in sleep whatever the group's other timers need, as in
+/// C: the check there reads the flag it has just cleared.
+@overflow(wrap)
+priv fn delete_timer(mode: u32, timer: u32) -> i32 needs { std.Unsafe, Data, System, idf.Rtos, idf.Log } {
+    if check_ready(c"ledc_timer_del", 741, mode) != idf.OK { return idf.INVALID_STATE }
+    let at = object(mode)
+    idf.enter(mux())
+    let configured = get_byte(at, HAS_GLOBAL_CLOCK, timer) != 0 || get(at, OWN_CLOCK + 4 * timer) != CLOCK_UNSET
+    let deleted = configured && get_byte(at, STOPPED, timer) != 0
+    if deleted {
+        set_byte(at, HAS_GLOBAL_CLOCK, timer, 0)
+        if get_byte(at, CLOCK_POWERED, 0) != 0 { let _ = power_clock(mode, false) }
+    }
+    idf.exit(mux())
+    if !deleted { return refuse(idf.INVALID_STATE, c"ledc_timer_del", 772, c"timer hasn't been configured, or it is still running, please stop it with ledc_timer_pause first") }
+    idf.OK
+}
+
+/// `ledc_timer_config_t`; `deconfigure` is a byte.
+@repr(C) @derive(Copy)
+pub struct TimerConfig { mode: u32, resolution: u32, timer: u32, hz: u32, clock: u32, deconfigure: u32 }
+
+@export("ledc_timer_config")
+pub fn timer_config(config: Option<std.ffi.Ptr<TimerConfig>>) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, System, Out, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"ledc_timer_config", 778, c"timer_conf argument is invalid") }
+        let c = given.read()
+        if c.mode >= MODES { return refuse(idf.INVALID_ARG, c"ledc_timer_config", 783, c"speed_mode argument is invalid") }
+        if c.timer >= TIMERS { return refuse(idf.INVALID_ARG, c"ledc_timer_config", 784, c"timer_num argument is invalid") }
+        if c.deconfigure & 0xFF != 0 { return delete_timer(c.mode, c.timer) }
+        if c.clock == CLOCK_RC_FAST && c.mode != LOW_SPEED { return refuse(idf.INVALID_ARG, c"ledc_timer_config", 788, c"Only low speed channel support RC_FAST_CLK argument is invalid") }
+        if c.hz == 0 || c.resolution == 0 || c.resolution > RESOLUTION_MAX {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                Out.two(idf.ERROR, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: freq_hz=%lu duty_resolution=%lu\u{1b}[0m\n" } else { c"E (%lu) %s: freq_hz=%lu duty_resolution=%lu\n" }, idf.Log.timestamp(), TAG, c.hz, c.resolution)
+            }
+            return idf.INVALID_ARG
+        }
+        if !create(c.mode) { return idf.NO_MEM }
+        let e = set_frequency(c.mode, c.timer, c.clock, c.hz, c.resolution)
+        if e == idf.OK {
+            let _ = Own.timer_resume(c.mode, c.timer)
+            let _ = Own.timer_rst(c.mode, c.timer)
+        }
+        e
+    }
+}
+
+@export("_ledc_set_pin")
+@overflow(wrap)
+pub fn connect_pin(pad: u32, inverted: bool, mode: u32, channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, idf.Log } {
+        let _ = Pads.func_sel(pad, PIN_FUNC_GPIO)
+        let bit = 1u64 << (pad.to_u64() & 63)
+        if Pads.reserve(bit) & bit != 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+            idf.Log.number(idf.WARN, TAG, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: GPIO %d is not usable, maybe conflict with others\u{1b}[0m\n" } else { c"W (%lu) %s: GPIO %d is not usable, maybe conflict with others\n" }, idf.Log.timestamp(), TAG, pad)
+        }
+        Pads.connect_out(pad, idf.load_u8(Data.signals().raw().to_u32() + mode) + channel, inverted, false)
+        idf.OK
+    }
+}
+
+@inline
+priv fn valid_output(pad: u32) -> bool { pad < 40 && VALID_OUTPUT >> pad.to_u64() & 1 != 0 }
+
+@export("ledc_set_pin")
+pub fn set_pin(pad: u32, mode: u32, channel: u32) -> i32 {
+    provide { Own, idf.Log } {
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"ledc_set_pin", 823, c"channel argument is invalid") }
+        if mode >= MODES { return refuse(idf.INVALID_ARG, c"ledc_set_pin", 824, c"speed_mode argument is invalid") }
+        if !valid_output(pad) { return refuse(idf.INVALID_ARG, c"ledc_set_pin", 825, c"gpio_num argument is invalid") }
+        Own.connect_pin(pad, false, mode, channel)
+    }
+}
+
+/// `ledc_channel_config_t`; bit 0 of `flags` is `output_invert`.
+@repr(C) @derive(Copy)
+pub struct ChannelConfig { pad: u32, mode: u32, channel: u32, intr: u32, timer: u32, duty: u32, hpoint: u32, sleep: u32, flags: u32 }
+
+/// `ledc_channel_config`'s checks, in its order.
+priv fn check_config(c: ChannelConfig) -> i32 needs { idf.Log } {
+    if c.channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 840, c"ledc_channel argument is invalid") }
+    if c.mode >= MODES { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 841, c"speed_mode argument is invalid") }
+    if !valid_output(c.pad) { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 842, c"gpio_num argument is invalid") }
+    if c.timer >= TIMERS { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 843, c"timer_select argument is invalid") }
+    if c.intr >= 2 { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 844, c"intr_type argument is invalid") }
+    if c.sleep >= SLEEP_UNSET { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 845, c"sleep_mode argument is invalid") }
+    // The ESP32 cannot save these registers through light sleep.
+    if c.sleep == SLEEP_ALLOW_POWER_DOWN { return refuse(idf.NOT_SUPPORTED, c"ledc_channel_config", 847, c"register back up is not supported") }
+    idf.OK
+}
+
+@export("ledc_channel_config")
+pub fn channel_config(config: Option<std.ffi.Ptr<ChannelConfig>>) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, System, Pads, Out, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"ledc_channel_config", 831, c"ledc_conf argument is invalid") }
+        let c = given.read()
+        let e = check_config(c)
+        if e != idf.OK { return e }
+        if !create(c.mode) { return idf.NO_MEM }
+        let _ = Own.set_duty_with_hpoint(c.mode, c.channel, c.duty, c.hpoint)
+        let _ = Own.update_duty(c.mode, c.channel)
+        let _ = Own.bind(c.mode, c.channel, c.timer)
+        idf.enter(mux())
+        fade_intr(c.mode, c.channel, c.intr == 1)
+        idf.exit(mux())
+        if DEBUGS { Out.channel(idf.DEBUG, TAG, c"D (%lu) %s: LEDC_PWM CHANNEL %lu|GPIO %02u|Duty %04lu|Time %lu%s\n", idf.Log.timestamp(), TAG, c.channel, c.pad, c.duty, c.timer, END) }
+        let _ = Own.connect_pin(c.pad, c.flags & 1 != 0, c.mode, c.channel)
+
+        let at = object(c.mode)
+        idf.enter(mux())
+        if c.sleep == SLEEP_KEEP_OUTPUT {
+            set_byte(at, KEEP_ALIVE, c.channel, 1)
+            set(at, SLEEP_MODE, SLEEP_KEEP_OUTPUT)
+        } else if get(at, SLEEP_MODE) == SLEEP_UNSET {
+            set(at, SLEEP_MODE, SLEEP_NO_OUTPUT)
+        }
+        idf.exit(mux())
+        if c.sleep == SLEEP_KEEP_OUTPUT {
+            idf.enter(mux())
+            let failed = power_timer(c.mode, c.timer)
+            idf.exit(mux())
+            if failed { warn(c"the binded timer can't keep alive in sleep") }
+            let _ = Pads.sleep_sel_dis(c.pad)
+        }
+        idf.OK
+    }
+}
+
+/// Starts a channel's output with the duty and fade it was given, or leaves its pin at a level.
+@inline(always)
+priv fn switch_output(mode: u32, channel: u32, on: bool) needs { std.Unsafe, Data, Hal } {
+    idf.reg_field(channel_reg(mode, channel, CONF0), CONF0_OUTPUT, if on { CONF0_OUTPUT } else { 0 })
+    Hal.duty_start(object(mode), channel, on)
+    update_channel(mode, channel)
+}
+
+/// IDF's `linker.lf` places it by this name, in IRAM under `CONFIG_LEDC_CTRL_FUNC_IN_IRAM`.
+@inline(never)
+priv fn _ledc_update_duty(mode: u32, channel: u32) needs { std.Unsafe, Data, Hal } { switch_output(mode, channel, true) }
+
+@export("ledc_update_duty")
+pub fn update_duty(mode: u32, channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Out, idf.Rtos, idf.Log } {
+        if mode >= MODES { return refuse_early(idf.INVALID_ARG, c"ledc_update_duty", 986, c"speed_mode argument is invalid") }
+        if channel >= CHANNELS { return refuse_early(idf.INVALID_ARG, c"ledc_update_duty", 987, c"channel argument is invalid") }
+        if object(mode) == 0 { return refuse_early(idf.INVALID_STATE, c"ledc_update_duty", 988, c"LEDC is not initialized") }
+        idf.enter(mux())
+        _ledc_update_duty(mode, channel)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+@export("ledc_stop")
+@overflow(wrap)
+pub fn stop(mode: u32, channel: u32, idle_level: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Out, idf.Rtos, idf.Log } {
+        if mode >= MODES { return refuse_early(idf.INVALID_ARG, c"ledc_stop", 997, c"speed_mode argument is invalid") }
+        if channel >= CHANNELS { return refuse_early(idf.INVALID_ARG, c"ledc_stop", 998, c"channel argument is invalid") }
+        if object(mode) == 0 { return refuse_early(idf.INVALID_STATE, c"ledc_stop", 999, c"LEDC is not initialized") }
+        idf.enter(mux())
+        idf.reg_field(channel_reg(mode, channel, CONF0), CONF0_IDLE_LEVEL, idle_level << CONF0_IDLE_LEVEL_SHIFT)
+        switch_output(mode, channel, false)
+        idf.exit(mux())
+        idf.OK
+    }
+}
+
+@export("ledc_set_fade")
+@overflow(wrap)
+pub fn set_fade(mode: u32, channel: u32, duty: u32, direction: u32, steps: u32, cycles: u32, scale: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Semaphore, idf.Log } {
+        let e = check_channel(c"ledc_set_fade", 1012, mode, channel)
+        if e != idf.OK { return e }
+        if direction >= 2 { return refuse(idf.INVALID_ARG, c"ledc_set_fade", 1014, c"fade_direction argument is invalid") }
+        if steps > STEPS_MAX { return refuse(idf.INVALID_ARG, c"ledc_set_fade", 1015, c"step_num argument is invalid") }
+        if cycles > CYCLES_MAX { return refuse(idf.INVALID_ARG, c"ledc_set_fade", 1016, c"duty_cycle_num argument is invalid") }
+        if scale > SCALE_MAX { return refuse(idf.INVALID_ARG, c"ledc_set_fade", 1017, c"duty_scale argument is invalid") }
+        if check_ready(c"ledc_set_fade", 1018, mode) != idf.OK { return idf.INVALID_STATE }
+        hw_acquire(mode, channel)
+        idf.enter(mux())
+        duty_config(mode, channel, NO_CHANGE, duty.to_i32(), direction, steps, cycles, scale)
+        idf.exit(mux())
+        hw_release(mode, channel)
+        idf.OK
+    }
+}
+
+/// Sets a plain duty once no fade runs, and an hpoint unless it is [[NO_CHANGE]].
+@inline(never)
+priv fn set_plain_duty(mode: u32, channel: u32, hpoint: i32, duty: u32) needs { std.Unsafe, Data, Hal, idf.Rtos, idf.Semaphore } {
+    hw_acquire(mode, channel)
+    idf.enter(mux())
+    plain_duty(mode, channel, hpoint, duty)
+    idf.exit(mux())
+    hw_release(mode, channel)
+}
+
+@export("ledc_set_duty_with_hpoint")
+pub fn set_duty_with_hpoint(mode: u32, channel: u32, duty: u32, hpoint: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Semaphore, idf.Log } {
+        let e = check_channel(c"ledc_set_duty_with_hpoint", 1037, mode, channel)
+        if e != idf.OK { return e }
+        if hpoint > HPOINT_MAX { return refuse(idf.INVALID_ARG, c"ledc_set_duty_with_hpoint", 1039, c"hpoint argument is invalid") }
+        if check_ready(c"ledc_set_duty_with_hpoint", 1040, mode) != idf.OK { return idf.INVALID_STATE }
+        set_plain_duty(mode, channel, hpoint.to_i32(), duty)
+        idf.OK
+    }
+}
+
+@export("ledc_set_duty")
+pub fn set_duty(mode: u32, channel: u32, duty: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Semaphore, idf.Log } {
+        let e = check_channel(c"ledc_set_duty", 1060, mode, channel)
+        if e != idf.OK { return e }
+        if check_ready(c"ledc_set_duty", 1062, mode) != idf.OK { return idf.INVALID_STATE }
+        set_plain_duty(mode, channel, NO_CHANGE, duty)
+        idf.OK
+    }
+}
+
+@export("ledc_get_duty")
+@overflow(wrap)
+pub fn get_duty(mode: u32, channel: u32) -> u32 {
+    provide { std.Unsafe, Data, Hal, idf.Log } {
+        let e = check_channel(c"ledc_get_duty", 1082, mode, channel)
+        if e != idf.OK { return e.to_u32() }
+        if check_ready(c"ledc_get_duty", 1084, mode) != idf.OK { return idf.INVALID_STATE.to_u32() }
+        duty_of(mode, channel)
+    }
+}
+
+@export("ledc_get_hpoint")
+@overflow(wrap)
+pub fn get_hpoint(mode: u32, channel: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        // `LEDC_ERR_VAL`, where the others answer with an error code.
+        if check_channel(c"ledc_get_hpoint", 1092, mode, channel) != idf.OK { return -1 }
+        if check_ready(c"ledc_get_hpoint", 1094, mode) != idf.OK { return idf.INVALID_STATE }
+        (idf.reg_read(channel_reg(mode, channel, HPOINT)) & HPOINT_MAX).to_i32()
+    }
+}
+
+/// A configured timer's clock, by the hardware's own settings.
+@inline
+priv fn clock_of(mode: u32, timer: u32) -> u32 needs { std.Unsafe, Data, Hal } {
+    let clock = CLOCK_AUTO
+    Hal.clock_config(object(mode), timer, mut clock)
+    clock
+}
+
+@export("ledc_set_freq")
+pub fn set_freq(mode: u32, timer: u32, hz: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, System, Out, idf.Rtos, idf.Libc, idf.Log } {
+        let e = check_timer(c"ledc_set_freq", 1102, mode, timer, c"timer_num argument is invalid")
+        if e != idf.OK { return e }
+        let clock = clock_of(mode, timer)
+        set_frequency(mode, timer, clock, hz, idf.reg_read(timer_reg(mode, timer)) & TIMER_RESOLUTION)
+    }
+}
+
+@export("ledc_get_freq")
+@overflow(wrap)
+pub fn get_freq(mode: u32, timer: u32) -> u32 {
+    provide { std.Unsafe, Data, Hal, System, idf.Rtos, idf.Log } {
+        let e = check_timer(c"ledc_get_freq", 1114, mode, timer, c"timer_num argument is invalid")
+        if e != idf.OK { return e.to_u32() }
+        idf.enter(mux())
+        let divider = (idf.reg_read(timer_reg(mode, timer)) & TIMER_DIVIDER) >> TIMER_DIVIDER_SHIFT
+        let resolution = idf.reg_read(timer_reg(mode, timer)) & TIMER_RESOLUTION
+        let source: u32 = 0
+        let _ = System.clock_hz(clock_of(mode, timer), 0, mut source)
+        idf.exit(mux())
+        if divider == 0 {
+            warn(c"LEDC timer not configured, call ledc_timer_config to set timer frequency")
+            return 0
+        }
+        let ticks = divider.to_u64() << resolution.to_u64()
+        (((source.to_u64() << FRACTION_BITS) + ticks / 2) / ticks).to_u32()
+    }
+}
+
+/// The position of the highest bit set.
+@inline @overflow(wrap)
+priv fn log2(n: u32) -> u32 needs { idf.Bits, idf.Libc } {
+    check(n > 0, 1137, c"ilog2", c"i > 0")
+    31 - idf.leading_zeros(n | 1)
+}
+/// The resolution for a clock divided down to `ticks` a period, if the divider that then remains is one the
+/// hardware can count.
+@overflow(wrap)
+priv fn resolution_for(ticks: u32, source: u32, hz: u32) -> u32 needs { idf.Bits, idf.Libc } {
+    let most = log2(ticks)
+    let resolution = if most < RESOLUTION_MAX { most } else { RESOLUTION_MAX }
+    if usable(divisor(source, hz, 1u32 << resolution)) != 0 { resolution } else { 0 }
+}
+
+@export("ledc_find_suitable_duty_resolution")
+@overflow(wrap)
+pub fn find_suitable_duty_resolution(source: u32, hz: u32) -> u32 {
+    provide { idf.Bits, idf.Libc } {
+        let rounded = resolution_for((source + hz / 2) / hz, source, hz)
+        if rounded != 0 { rounded } else { resolution_for(source / hz, source, hz) }
+    }
+}
+
+/// What the handler does with a channel whose fade has stopped: starts the rest of it, when it was too long
+/// for one hardware fade, or ends it, when the duty is there or a task has stopped it. Whether it ended.
+@inline(always) @overflow(wrap)
+priv fn next_fade(fade: u32, mode: u32, channel: u32, duty: u32) -> bool needs { std.Unsafe, Data, Hal, idf.Rtos, idf.Libc } {
+    let target = get(fade, FADE_TARGET)
+    let scale = get(fade, FADE_SCALE)
+    let direction = get(fade, FADE_DIRECTION)
+    let there = duty == target || scale == 0
+    let (next, steps, cycles) = (target, 1u32, 1u32)
+    let left = if direction == DECREASE { duty - target } else { target - duty }
+    if !there {
+        if left.to_i32() > scale.to_i32() {
+            next = duty
+            steps = left / scale
+            if steps > STEPS_MAX { steps = STEPS_MAX }
+            cycles = get(fade, FADE_CYCLES)
+        } else {
+            scale = 0
+        }
+    }
+    idf.enter(mux())
+    let state = get(fade, FADE_STATE)
+    check(state != IDLE && state != HW_FADE, 1250, c"ledc_fade_isr", c"state != LEDC_FSM_IDLE && state != LEDC_FSM_HW_FADE")
+    let ended = there || state == KILLED_PENDING
+    if ended {
+        set(fade, FADE_STATE, IDLE)
+    } else if state == ISR_CAL {
+        duty_config(mode, channel, NO_CHANGE, next.to_i32(), direction, steps, cycles, scale)
+        set(fade, FADE_STATE, HW_FADE)
+        Hal.duty_start(object(mode), channel, true)
+        update_channel(mode, channel)
+    }
+    idf.exit(mux())
+    ended
+}
+
+/// Serves one channel's fade-end interrupt: whether a task switch is due.
+@inline(always) @overflow(wrap)
+priv fn serve(mode: u32, channel: u32) -> bool needs { std.Unsafe, Data, Hal, Done, Callback, idf.Rtos, idf.Libc } {
+    Hal.clear_fade_end(object(mode), channel)
+    let fade = fade_of(mode, channel)
+    if fade == 0 { return false }
+    idf.enter(mux())
+    let state = get(fade, FADE_STATE)
+    check(state != ISR_CAL && state != KILLED_PENDING, 1199, c"ledc_fade_isr", c"state != LEDC_FSM_ISR_CAL && state != LEDC_FSM_KILLED_PENDING")
+    if state == HW_FADE { set(fade, FADE_STATE, ISR_CAL) }
+    idf.exit(mux())
+    // A task stopped the fade as it ended.
+    if state == IDLE { return false }
+    let duty = duty_of(mode, channel)
+    if !next_fade(fade, mode, channel, duty) { return false }
+    let woken: i32 = idf.FALSE
+    let _ = Done.give_from_isr(get(fade, FADE_DONE), mut woken)
+    let callback = get(fade, FADE_CALLBACK)
+    let event = Event { event: 0, mode, channel, duty }
+    let yields = callback != 0 && Callback.fade_end(callback.to_u64(), mut event, get(fade, FADE_ARG))
+    yields || woken == idf.TRUE
+}
+
+/// The interrupt handler of every channel's fade end. It runs with the flash cache off.
+@export("ledc_fade_isr")
+@overflow(wrap)
+pub fn fade_isr(_arg: u32) {
+    provide { std.Unsafe, Data, Hal, Done, System, idf.Bits, idf.Rtos, idf.Libc } { provide { Callback } {
+        let yields = false
+        for mode in 0..MODES {
+            if object(mode) == 0 { continue }
+            let left: u32 = 0
+            Hal.fade_ends(object(mode), mut left)
+            while left != 0 {
+                let channel = 31 - idf.leading_zeros(left & (0 - left))
+                left = left & (left - 1)
+                if serve(mode, channel) { yields = true }
+            }
+        }
+        if yields { System.switch_after_isr() }
+    } }
+}
+
+/// Frees a channel's fade, and what it has of its two semaphores.
+priv fn delete_fade(mode: u32, channel: u32) needs { std.Unsafe, Data, Done, idf.Semaphore, idf.Libc } {
+    let fade = fade_of(mode, channel)
+    if fade == 0 { return }
+    if get(fade, FADE_MUTEX) != 0 { idf.Semaphore.delete(get(fade, FADE_MUTEX)) }
+    if get(fade, FADE_DONE) != 0 { Done.delete(get(fade, FADE_DONE)) }
+    idf.Libc.free(fade)
+    idf.store(fade_at(mode, channel), 0)
+}
+
+/// `ledc_fade_channel_init_check`: makes the channel's fade on its first use, in internal RAM for the handler,
+/// and logs for its caller at `line` when it can't.
+priv fn prepare_fade(func: std.ffi.CStr, line: i32, mode: u32, channel: u32) -> i32 needs { std.Unsafe, Data, Done, idf.Semaphore, idf.Libc, idf.Log } {
+    let ready = false
+    if idf.load(statics(HANDLE)) == 0 {
+        idf.log_error(TAG, c"Fade service not installed, call ledc_fade_func_install")
+    } else {
+        if fade_of(mode, channel) == 0 {
+            let made = idf.Libc.calloc(1, FADE_BYTES, CAP_INTERNAL_8BIT)
+            idf.store(fade_at(mode, channel), made)
+            if made != 0 {
+                set(made, FADE_DONE, Done.create(0, 0, BINARY_SEMAPHORE, CAP_INTERNAL_8BIT))
+                set(made, FADE_MUTEX, idf.Semaphore.create_mutex(idf.MUTEX))
+                let _ = idf.give(get(made, FADE_DONE))
+                set(made, FADE_STATE, IDLE)
+            }
+        }
+        let fade = fade_of(mode, channel)
+        ready = fade != 0 && get(fade, FADE_MUTEX) != 0 && get(fade, FADE_DONE) != 0
+        if !ready { delete_fade(mode, channel) }
+    }
+    if ready { idf.OK } else { refuse(FAIL, func, line, c"LEDC fade channel init error, not enough memory or service not installed") }
+}
+
+/// Loads a fade to `target`, or the target itself when `scale` is 0 or it is less than one step away.
+@overflow(wrap)
+priv fn load_fade(mode: u32, channel: u32, target: u32, scale: u32, cycles: u32) needs { std.Unsafe, Data, Hal, Out, idf.Rtos, idf.Log } {
+    idf.enter(mux())
+    let duty = duty_of(mode, channel)
+    // A fade down by 1 from the very top would overflow the hardware's counter.
+    if duty == max_duty(mode, channel) { duty -= 1 }
+    let fade = fade_of(mode, channel)
+    set(fade, FADE_MODE, mode)
+    set(fade, FADE_TARGET, target)
+    set(fade, FADE_CYCLES, cycles)
+    set(fade, FADE_SCALE, scale)
+    let steps: u32 = 0
+    let direction = DECREASE
+    if scale > 0 {
+        if duty <= target { direction = INCREASE }
+        set(fade, FADE_DIRECTION, direction)
+        steps = (if direction == DECREASE { duty - target } else { target - duty }) / scale
+        if steps > STEPS_MAX { steps = STEPS_MAX }
+    }
+    idf.exit(mux())
+    idf.enter(mux())
+    if steps > 0 { duty_config(mode, channel, NO_CHANGE, duty.to_i32(), direction, steps, cycles, scale) } else { plain_duty(mode, channel, NO_CHANGE, target) }
+    idf.exit(mux())
+    if DEBUGS {
+        if steps > 0 { Out.fade(idf.DEBUG, TAG, c"D (%lu) %s: cur duty: %lu; target: %lu, step: %d, cycle: %d; scale: %d; dir: %d%s\n", idf.Log.timestamp(), TAG, duty, target, steps, cycles, scale, direction, END) } else { Out.number(idf.DEBUG, TAG, c"D (%lu) %s: Set to target duty: %lu%s\n", idf.Log.timestamp(), TAG, target, END) }
+    }
+}
+
+/// Loads a fade to `target` that takes about `ms` milliseconds: one duty every few periods, or several duties
+/// every period.
+@overflow(wrap)
+priv fn load_timed_fade(mode: u32, channel: u32, target: u32, ms: u32) needs { std.Unsafe, Data, Hal, Own, Out, idf.Rtos, idf.Log } {
+    let timer = timer_of(mode, channel)
+    let duty = duty_of(mode, channel)
+    let hz = Own.freq(mode, timer)
+    let distance = if target > duty { target - duty } else { duty - target }
+    let periods = ms * hz / 1000
+    let (scale, cycles) = (0u32, 0u32)
+    if distance != 0 {
+        if periods == 0 {
+            warn(c"LEDC FADE TOO FAST")
+        } else if periods > distance {
+            scale = 1
+            cycles = periods / distance
+            if cycles > CYCLES_MAX {
+                warn(c"LEDC FADE TOO SLOW")
+                cycles = CYCLES_MAX
+            }
+        } else {
+            cycles = 1
+            scale = distance / periods
+            if scale > SCALE_MAX {
+                warn(c"LEDC FADE TOO FAST")
+                scale = SCALE_MAX
+            }
+        }
+    }
+    load_fade(mode, channel, target, scale, cycles)
+}
+
+/// Starts the loaded fade, on a channel this task has acquired. The handler gives it back at the end.
+priv fn start_fade(mode: u32, channel: u32, wait: u32) needs { std.Unsafe, Data, Hal, Own, idf.Rtos, idf.Semaphore, idf.Libc } {
+    let fade = fade_of(mode, channel)
+    set(fade, FADE_WAIT, wait)
+    Hal.clear_fade_end(object(mode), channel)
+    idf.enter(mux())
+    fade_intr(mode, channel, true)
+    check(get(fade, FADE_STATE) == IDLE, 1426, c"_ledc_fade_start", c"fade->fsm == LEDC_FSM_IDLE")
+    set(fade, FADE_STATE, HW_FADE)
+    idf.exit(mux())
+    let _ = Own.update_duty(mode, channel)
+    if wait == WAIT_DONE {
+        hw_acquire(mode, channel)
+        hw_release(mode, channel)
+    }
+}
+
+@export("ledc_set_fade_with_time")
+pub fn set_fade_with_time(mode: u32, channel: u32, target: u32, ms: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, Done, Out, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_set_fade_with_time", 1441, mode, channel)
+        if e != idf.OK { return e }
+        if check_duty(c"ledc_set_fade_with_time", 1443, mode, channel, target) != idf.OK { return idf.INVALID_ARG }
+        if check_ready(c"ledc_set_fade_with_time", 1444, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_set_fade_with_time", 1445, mode, channel) != idf.OK { return FAIL }
+        hw_acquire(mode, channel)
+        load_timed_fade(mode, channel, target, ms)
+        hw_release(mode, channel)
+        idf.OK
+    }
+}
+
+@overflow(wrap)
+priv fn check_step(func: std.ffi.CStr, line: i32, scale: u32, cycles: u32) -> i32 needs { idf.Log } {
+    if scale == 0 || scale > SCALE_MAX { return refuse(idf.INVALID_ARG, func, line, c"fade scale argument is invalid") }
+    if cycles == 0 || cycles > CYCLES_MAX { return refuse(idf.INVALID_ARG, func, line + 1, c"cycle_num argument is invalid") }
+    idf.OK
+}
+
+@export("ledc_set_fade_with_step")
+pub fn set_fade_with_step(mode: u32, channel: u32, target: u32, scale: u32, cycles: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Done, Out, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_set_fade_with_step", 1455, mode, channel)
+        if e != idf.OK { return e }
+        if check_step(c"ledc_set_fade_with_step", 1457, scale, cycles) != idf.OK { return idf.INVALID_ARG }
+        if check_duty(c"ledc_set_fade_with_step", 1459, mode, channel, target) != idf.OK { return idf.INVALID_ARG }
+        if check_ready(c"ledc_set_fade_with_step", 1460, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_set_fade_with_step", 1461, mode, channel) != idf.OK { return FAIL }
+        hw_acquire(mode, channel)
+        load_fade(mode, channel, target, scale, cycles)
+        hw_release(mode, channel)
+        idf.OK
+    }
+}
+
+/// C looks for the fade before it checks the numbers that find it. Here the check comes first, so that
+/// numbers out of range answer `ESP_ERR_INVALID_ARG` and never what lies past the table.
+@export("ledc_fade_start")
+pub fn fade_start(mode: u32, channel: u32, wait: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        if mode >= MODES || channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"ledc_fade_start", 1472, c"channel argument is invalid") }
+        if fade_of(mode, channel) == 0 { return refuse(idf.INVALID_STATE, c"ledc_fade_start", 1471, c"LEDC fade service not installed") }
+        if wait >= FADE_MODES { return refuse(idf.INVALID_ARG, c"ledc_fade_start", 1473, c"fade_mode argument is invalid") }
+        if check_ready(c"ledc_fade_start", 1474, mode) != idf.OK { return idf.INVALID_STATE }
+        hw_acquire(mode, channel)
+        start_fade(mode, channel, wait)
+        idf.OK
+    }
+}
+
+@export("ledc_fade_func_install")
+pub fn fade_func_install(flags: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, idf.Log } {
+        if idf.load(statics(HANDLE)) != 0 { return refuse(idf.INVALID_STATE, c"ledc_fade_func_install", 1536, c"fade function already installed") }
+        Own.isr_register(std.ffi.CFn.raw(Data.handler()).to_u32(), 0, flags | INTR_FLAG_IRAM, statics(HANDLE))
+    }
+}
+
+@export("ledc_fade_func_uninstall")
+pub fn fade_func_uninstall() {
+    provide { std.Unsafe, Data, System, Done, idf.Semaphore, idf.Libc } {
+        if idf.load(statics(HANDLE)) != 0 {
+            let _ = System.intr_free(idf.load(statics(HANDLE)))
+            idf.store(statics(HANDLE), 0)
+        }
+        for mode in 0..MODES { for channel in 0..CHANNELS { delete_fade(mode, channel) } }
+    }
+}
+
+@export("ledc_cb_register")
+pub fn cb_register(mode: u32, channel: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, Data, Done, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_cb_register", 1558, mode, channel)
+        if e != idf.OK { return e }
+        if callbacks == 0 { return refuse(idf.INVALID_ARG, c"ledc_cb_register", 1560, c"callback argument is invalid") }
+        if check_ready(c"ledc_cb_register", 1561, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_cb_register", 1562, mode, channel) != idf.OK { return FAIL }
+        let callback = idf.load(callbacks)
+        if callback != 0 && !idf.in_iram(callback) { warn(c"fade callback not in IRAM") }
+        if user != 0 && !idf.internal(user) { warn(c"user context not in internal RAM") }
+        set(fade_of(mode, channel), FADE_CALLBACK, callback)
+        set(fade_of(mode, channel), FADE_ARG, user)
+        idf.OK
+    }
+}
+
+@export("ledc_set_duty_and_update")
+@overflow(wrap)
+pub fn set_duty_and_update(mode: u32, channel: u32, duty: u32, hpoint: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Done, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_set_duty_and_update", 1580, mode, channel)
+        if e != idf.OK { return e }
+        if check_duty(c"ledc_set_duty_and_update", 1582, mode, channel, duty) != idf.OK { return idf.INVALID_ARG }
+        if hpoint > HPOINT_MAX { return refuse(idf.INVALID_ARG, c"ledc_set_duty_and_update", 1583, c"hpoint argument is invalid") }
+        if check_ready(c"ledc_set_duty_and_update", 1584, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_set_duty_and_update", 1585, mode, channel) != idf.OK { return FAIL }
+        hw_acquire(mode, channel)
+        idf.enter(mux())
+        plain_duty(mode, channel, hpoint.to_i32(), duty)
+        _ledc_update_duty(mode, channel)
+        idf.exit(mux())
+        hw_release(mode, channel)
+        idf.OK
+    }
+}
+
+@export("ledc_set_fade_time_and_start")
+pub fn set_fade_time_and_start(mode: u32, channel: u32, target: u32, ms: u32, wait: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, Done, Out, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_set_fade_time_and_start", 1597, mode, channel)
+        if e != idf.OK { return e }
+        if wait >= FADE_MODES { return refuse(idf.INVALID_ARG, c"ledc_set_fade_time_and_start", 1599, c"fade_mode argument is invalid") }
+        if check_ready(c"ledc_set_fade_time_and_start", 1600, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_set_fade_time_and_start", 1601, mode, channel) != idf.OK { return FAIL }
+        if check_duty(c"ledc_set_fade_time_and_start", 1602, mode, channel, target) != idf.OK { return idf.INVALID_ARG }
+        op_lock(mode, channel)
+        hw_acquire(mode, channel)
+        load_timed_fade(mode, channel, target, ms)
+        start_fade(mode, channel, wait)
+        op_unlock(mode, channel)
+        idf.OK
+    }
+}
+
+@export("ledc_set_fade_step_and_start")
+pub fn set_fade_step_and_start(mode: u32, channel: u32, target: u32, scale: u32, cycles: u32, wait: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Own, Done, Out, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        let e = check_channel(c"ledc_set_fade_step_and_start", 1613, mode, channel)
+        if e != idf.OK { return e }
+        if wait >= FADE_MODES { return refuse(idf.INVALID_ARG, c"ledc_set_fade_step_and_start", 1615, c"fade_mode argument is invalid") }
+        if check_ready(c"ledc_set_fade_step_and_start", 1616, mode) != idf.OK { return idf.INVALID_STATE }
+        if prepare_fade(c"ledc_set_fade_step_and_start", 1617, mode, channel) != idf.OK { return FAIL }
+        if check_step(c"ledc_set_fade_step_and_start", 1618, scale, cycles) != idf.OK { return idf.INVALID_ARG }
+        if check_duty(c"ledc_set_fade_step_and_start", 1620, mode, channel, target) != idf.OK { return idf.INVALID_ARG }
+        op_lock(mode, channel)
+        hw_acquire(mode, channel)
+        load_fade(mode, channel, target, scale, cycles)
+        start_fade(mode, channel, wait)
+        op_unlock(mode, channel)
+        idf.OK
+    }
+}
+
+pub fn root() {}

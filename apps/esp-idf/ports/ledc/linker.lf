@@ -1,0 +1,6 @@
+# ledc.c marks these IRAM_ATTR: the fade interrupt always runs with the flash cache off.
+[mapping:blood_ledc]
+archive: libesp_driver_ledc.a
+entries:
+    ledc: ledc_fade_isr (noflash)
+    ledc: duty_config (noflash)

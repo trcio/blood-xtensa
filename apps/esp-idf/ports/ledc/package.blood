@@ -1,0 +1,2 @@
+/// `components/esp_driver_ledc/src/ledc.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "ledc", entry: "ledc.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
