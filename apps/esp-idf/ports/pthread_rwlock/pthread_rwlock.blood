@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2021-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/pthread/pthread_rwlock.c.
+
+/// POSIX read-write locks: every function `components/pthread/pthread_rwlock.c` exports.
+///
+/// A `pthread_rwlock_t` is one word: the address of a [[BYTES]]-byte block holding a condition variable, a
+/// mutex and three counts. `layout.c` holds C's compiler to the types this file shares with C.
+namespace pthread_rwlock;
+
+/// `esp_pthread_rwlock_t`, by byte offset. The counts are single bytes, the readers' a signed one.
+priv const CHANGED: u32 = 0
+priv const MUTEX: u32 = 4
+priv const READERS: u32 = 8
+priv const WRITERS: u32 = 9
+priv const WAITING: u32 = 10
+priv const BYTES: u32 = 12
+
+/// `PTHREAD_RWLOCK_INITIALIZER`: a lock its first user makes.
+priv const NOT_MADE: u32 = 0xFFFF_FFFF
+
+priv extern service Threads {
+    @c_symbol("pthread_lazy_init_lock") fn lazy_lock() -> std.ffi.Ptr<u32>;
+    fn mutex_init(mutex: u32, attributes: u32) -> i32 = "pthread_mutex_init";
+    fn mutex_destroy(mutex: u32) -> i32 = "pthread_mutex_destroy";
+    fn mutex_lock(mutex: u32) -> i32 = "pthread_mutex_lock";
+    fn mutex_try_lock(mutex: u32) -> i32 = "pthread_mutex_trylock";
+    fn mutex_unlock(mutex: u32) -> i32 = "pthread_mutex_unlock";
+    fn cond_init(cond: u32, attributes: u32) -> i32 = "pthread_cond_init";
+    fn cond_destroy(cond: u32) -> i32 = "pthread_cond_destroy";
+    fn cond_wait(cond: u32, mutex: u32) -> i32 = "pthread_cond_wait";
+    fn cond_broadcast(cond: u32) -> i32 = "pthread_cond_broadcast";
+    fn verbose(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, lock: u32) = "esp_log_write";
+}
+
+/// Whether anyone reads: the count is above zero as C's `int8_t`.
+@inline @overflow(wrap)
+priv fn read_locked(rw: u32) -> bool needs { std.Unsafe } {
+    let n = idf.load_u8(rw + READERS)
+    n != 0 && n < 128
+}
+@inline @overflow(wrap)
+priv fn write_locked(rw: u32) -> bool needs { std.Unsafe } { idf.load_u8(rw + WRITERS) != 0 }
+@inline @overflow(wrap)
+priv fn writer_waits(rw: u32) -> bool needs { std.Unsafe } { idf.load_u8(rw + WAITING) != 0 }
+/// Adds `change` to one of the counts, which wraps as C's does.
+@inline @overflow(wrap)
+priv fn count(at: u32, change: u32) needs { std.Unsafe } { idf.store_u8(at, idf.load_u8(at) + change) }
+
+@overflow(wrap)
+priv fn make(lock: u32) -> i32 needs { std.Unsafe, Threads, idf.Libc } {
+    let rw = idf.Libc.calloc_r(0, 1, BYTES)
+    if rw == 0 { return idf.ENOMEM }
+    if Threads.mutex_init(rw + MUTEX, 0) != 0 {
+        idf.Libc.free(rw)
+        return idf.ENOMEM
+    }
+    if Threads.cond_init(rw + CHANGED, 0) != 0 {
+        let _ = Threads.mutex_destroy(rw + MUTEX)
+        idf.Libc.free(rw)
+        return idf.ENOMEM
+    }
+    idf.store(lock, rw)
+    0
+}
+
+/// Makes a statically initialized lock on first use. An error number, or 0.
+priv fn made(lock: u32) -> i32 needs { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+    if lock == 0 { return idf.EINVAL }
+    if idf.load(lock) == NOT_MADE {
+        let mux = Threads.lazy_lock().raw().to_u32()
+        idf.enter(mux)
+        let failed = if idf.load(lock) == NOT_MADE { make(lock) } else { 0 }
+        idf.exit(mux)
+        if failed != 0 { return failed }
+    }
+    if idf.load(lock) == 0 { idf.EINVAL } else { 0 }
+}
+
+@export("pthread_rwlock_init")
+pub fn init(lock: u32, attributes: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc } {
+        if lock == 0 { return idf.EINVAL }
+        // IDF has no attributes for these locks yet.
+        if attributes != 0 { return idf.ENOSYS }
+        make(lock)
+    }
+}
+
+@export("pthread_rwlock_destroy")
+@overflow(wrap)
+pub fn destroy(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE {
+            Threads.verbose(idf.VERBOSE, c"pthread_rw_lock", if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: %s %p\u{1b}[0m\n" } else { c"V (%lu) %s: %s %p\n" }, idf.Log.timestamp(), c"pthread_rw_lock", c"pthread_rwlock_destroy", lock)
+        }
+        if lock == 0 { return idf.EINVAL }
+        let rw = idf.load(lock)
+        if rw == NOT_MADE { return 0 }
+        if rw == 0 { return idf.EINVAL }
+        let _ = Threads.mutex_lock(rw + MUTEX)
+        if idf.load_u8(rw + READERS) != 0 || write_locked(rw) || writer_waits(rw) {
+            let _ = Threads.mutex_unlock(rw + MUTEX)
+            return idf.EBUSY
+        }
+        let _ = Threads.cond_destroy(rw + CHANGED)
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        let _ = Threads.mutex_destroy(rw + MUTEX)
+        idf.Libc.free(rw)
+        0
+    }
+}
+
+@export("pthread_rwlock_rdlock")
+@overflow(wrap)
+pub fn read_lock(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+        let failed = made(lock)
+        if failed != 0 { return failed }
+        let rw = idf.load(lock)
+        failed = Threads.mutex_lock(rw + MUTEX)
+        if failed != 0 { return failed }
+        // Once a reader has waited, it lets waiting writers go first.
+        if write_locked(rw) {
+            loop {
+                let _ = Threads.cond_wait(rw + CHANGED, rw + MUTEX)
+                if !write_locked(rw) && !writer_waits(rw) { break }
+            }
+        }
+        count(rw + READERS, 1)
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        0
+    }
+}
+
+@export("pthread_rwlock_tryrdlock")
+@overflow(wrap)
+pub fn try_read_lock(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+        let failed = made(lock)
+        if failed != 0 { return failed }
+        let rw = idf.load(lock)
+        failed = Threads.mutex_try_lock(rw + MUTEX)
+        if failed != 0 { return failed }
+        let busy = write_locked(rw)
+        if !busy { count(rw + READERS, 1) }
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        if busy { idf.EBUSY } else { 0 }
+    }
+}
+
+@export("pthread_rwlock_wrlock")
+@overflow(wrap)
+pub fn write_lock(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+        let failed = made(lock)
+        if failed != 0 { return failed }
+        let rw = idf.load(lock)
+        failed = Threads.mutex_lock(rw + MUTEX)
+        if failed != 0 { return failed }
+        count(rw + WAITING, 1)
+        while read_locked(rw) || write_locked(rw) { let _ = Threads.cond_wait(rw + CHANGED, rw + MUTEX) }
+        count(rw + WAITING, 0xFF)
+        count(rw + WRITERS, 1)
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        0
+    }
+}
+
+@export("pthread_rwlock_trywrlock")
+@overflow(wrap)
+pub fn try_write_lock(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+        let failed = made(lock)
+        if failed != 0 { return failed }
+        let rw = idf.load(lock)
+        failed = Threads.mutex_try_lock(rw + MUTEX)
+        if failed != 0 { return failed }
+        // A writer that is waiting goes before this one.
+        let busy = read_locked(rw) || write_locked(rw) || writer_waits(rw)
+        if !busy { count(rw + WRITERS, 1) }
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        if busy { idf.EBUSY } else { 0 }
+    }
+}
+
+@export("pthread_rwlock_unlock")
+@overflow(wrap)
+pub fn unlock(lock: u32) -> i32 {
+    provide { std.Unsafe, Threads, idf.Libc, idf.Rtos } {
+        let failed = made(lock)
+        if failed != 0 { return failed }
+        let rw = idf.load(lock)
+        failed = Threads.mutex_lock(rw + MUTEX)
+        if failed != 0 { return failed }
+        let reading = read_locked(rw)
+        if reading && write_locked(rw) {
+            idf.Libc.assert_failed(c"pthread_rwlock.blood", 0, c"pthread_rwlock_unlock", c"!(esp_rwlock->active_readers > 0 && esp_rwlock->active_writers > 0)")
+        }
+        if reading { count(rw + READERS, 0xFF) } else { idf.store_u8(rw + WRITERS, 0) }
+        if idf.load_u8(rw + READERS) == 0 || !reading { let _ = Threads.cond_broadcast(rw + CHANGED) }
+        let _ = Threads.mutex_unlock(rw + MUTEX)
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object.
+@export("pthread_include_pthread_rwlock_impl")
+pub fn include() {}
+
+pub fn root() {}
