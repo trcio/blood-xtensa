@@ -277,14 +277,14 @@ test "a static archive's scope lists every @c_static its package declares, and o
         let data = """
             namespace tables
             priv extern service Tables {
-                @c_static("tables_b", init: [1, "tables_a"]) fn b() -> std.ffi.MutPtr<u32>;
-                @c_static("tables_a", init: [0; 2]) fn a() -> std.ffi.MutPtr<u32>;
-                @c_static("tables_mac", init: [3]) @target(os: "macos") fn mac() -> std.ffi.MutPtr<u32>;
-                @c_symbol("elsewhere") fn other() -> std.ffi.MutPtr<u32>;
+                @c_static("tables_b", init: [1, "tables_a"]) fn b() -> u64;
+                @c_static("tables_a", init: [0; 2]) fn a() -> u64;
+                @c_static("tables_mac", init: [3]) @target(os: "macos") fn mac() -> u64;
+                @c_symbol("elsewhere") fn other() -> u64;
                 fn call(x: u32) -> u32 = "tables_call";
             }
             """
-        let files: Vec<(str, str)> = [rt, ("src/tables.blood", data)]
+        let files: Vec<(str, str)> = [rt.clone(), ("src/tables.blood", data.clone())]
         let triple = "xtensa-esp-unknown-elf"
         let .Ok(sc) = hdr_k2_scope(files, "tables", triple, .StaticLib)? else { assert false; return }
         assert [blood.c_link_name(s) for s in sc.statics] == ["tables_b", "tables_a"]
