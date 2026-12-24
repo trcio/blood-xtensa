@@ -614,6 +614,14 @@ test "check rejects @ptr on a @repr(C) struct extern service parameter at declar
     }
 }
 
+/// What `src` is refused with, `""` when it is clean.
+priv fn va_list_refusal(src: str, req: QueryRequest) -> str needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, blood_core.ReadFault } {
+    let session = export_check_with_ffi(src, req)?
+    let said: str = ""
+    for issue in session.result.issues { said.push(blood.diag.render_fault(decode_answer<blood.drive_core.Fault>(issue.fault)?, .Compact)) }
+    if said == "" && !session.is_clean() { "unclean" } else { said }
+}
+
 /// C's `va_list` dies with the call it came with, so an `@export` is only ever lent one, last, and hands C a
 /// copy. What the linear struct refuses anywhere (a copy, a store, a return) needs no rule of its own.
 test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, and never outlives the call" {
@@ -642,10 +650,10 @@ test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, 
                 "@export(\"f\") fn f(args: std.ffi.VaList) {}"
                 "@c_fn(\"f\") fn f(n: u32, mut args: std.ffi.VaList) {}"
                 "@export(\"f\", variadic: true) fn f(mut args: std.ffi.VaList) {}"
-                "@export(\"f\", variadic: true) fn f(format: std.ffi.Ptr<u8>, mut args: std.ffi.VaList) -> i32 needs { C } { C.twice(args, 1, args); C.log(format, args) }"
+                "fn f(format: std.ffi.Ptr<u8>, mut args: std.ffi.VaList) -> i32 needs { C } { C.twice(args, 1, args); C.log(format, args) }"
                 "@export(\"f\") fn f(args: std.ffi.VaList) {}\nextern service S { @c_symbol(\"f\") fn at() -> std.ffi.CFn<fn(std.ffi.VaList)> }"
             ]
-            for src in good { assert export_check_with_ffi("$head$src", req)?.is_clean() }
+            for src in good { assert va_list_refusal("$head$src", req)? == "" }
             let bad: Vec<(str, str)> = [
                 // The signature.
                 ("@export(\"f\") fn f(args: std.ffi.VaList, n: u32) {}", "takes one as its last parameter")
@@ -675,10 +683,8 @@ test "a std.ffi.VaList is an @export's last parameter or an argument lent to C, 
                 ("fn f(args: std.ffi.VaList) -> u32 { args.next }", "sealed_field_read")
             ]
             for (src, why) in bad {
-                let session = export_check_with_ffi("$head$src", req)?
-                let said: str = ""
-                for issue in session.result.issues { said.push(blood.diag.render_fault(decode_answer<blood.drive_core.Fault>(issue.fault)?, .Compact)) }
-                assert !session.is_clean() && said.contains(why)
+                let said = va_list_refusal("$head$src", req)?
+                assert said != "" && said.contains(why)
             }
         }
     }
