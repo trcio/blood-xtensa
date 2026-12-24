@@ -1,0 +1,5 @@
+# mcpwm_fault.c marks its handler IRAM_ATTR: with CONFIG_MCPWM_ISR_IRAM_SAFE it runs with the flash cache off.
+[mapping:blood_mcpwm_fault]
+archive: libesp_driver_mcpwm.a
+entries:
+    mcpwm_fault: mcpwm_gpio_fault_default_isr (noflash)

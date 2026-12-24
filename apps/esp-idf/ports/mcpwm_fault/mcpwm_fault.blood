@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_fault.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's faults: every function `components/esp_driver_mcpwm/src/mcpwm_fault.c` exports on
+/// the ESP32, and its interrupt handler. A fault is a pin that says something is wrong, or a call that does;
+/// operators brake on it. Both kinds start with the same three words, the last of them the function that
+/// deletes that kind. `mcpwm.blood` has what the driver's files share.
+///
+/// With `CONFIG_MCPWM_ISR_IRAM_SAFE` the handler runs while the flash cache is off.
+namespace mcpwm_fault;
+
+/// `fault_detect`: three bits that turn detection on, then three for the level that means a fault.
+priv const DETECT_LEVEL_SHIFT: u32 = 3
+
+/// `fh_cfg1`: any change of these bits is a software fault.
+priv const FORCE_CBC: u32 = 1 << 3
+priv const FORCE_OST: u32 = 1 << 4
+
+/// `mcpwm_gpio_fault_config_t`, and its flags but the pulls, which are the shared module's.
+@repr(C) @derive(Copy)
+pub struct Config { group: u32, priority: u32, pad: u32, flags: u32 }
+priv const ACTIVE_HIGH: u32 = 1
+priv const LOOP_BACK: u32 = 2
+
+/// `mcpwm_fault_event_callbacks_t`.
+@repr(C) @derive(Copy)
+pub struct Callbacks { on_enter: u32, on_exit: u32 }
+
+priv extern service C {
+    @c_symbol("mcpwm_gpio_fault_default_isr") fn handler() -> std.ffi.CFn<u64>;
+    @c_symbol("mcpwm_del_gpio_fault") fn delete_gpio() -> std.ffi.CFn<u64>;
+    @c_symbol("mcpwm_del_soft_fault") fn delete_soft() -> std.ffi.CFn<u64>;
+}
+priv extern service Delete { @indirect fn call(delete: u64, fault: u32) -> i32; }
+
+@inline(always)
+priv fn events(id: u32) -> u32 { mcpwm.event(mcpwm.EVENT_FAULT_ENTER, id) | mcpwm.event(mcpwm.EVENT_FAULT_EXIT, id) }
+@inline @overflow(wrap)
+priv fn detect(group: u32, bit: u32, on: bool) needs { std.Unsafe } { mcpwm.reg_switch(mcpwm.registers(group) + mcpwm.FAULT_DETECT, 1u32 << (bit & 31), on) }
+
+@overflow(wrap)
+priv fn destroy(fault: u32) -> i32 needs { std.Unsafe, mcpwm.Group, mcpwm.Intr, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+    if mcpwm.get(fault, mcpwm.FAULT_INTR) != 0 {
+        let e = mcpwm.Intr.free(mcpwm.get(fault, mcpwm.FAULT_INTR))
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_gpio_fault_destroy", 79, c"uninstall interrupt service failed") }
+    }
+    if mcpwm.get(fault, mcpwm.BASE_GROUP) != 0 { mcpwm.leave_group(mcpwm.get(fault, mcpwm.BASE_GROUP), mcpwm.GROUP_FAULTS, mcpwm.get(fault, mcpwm.FAULT_ID)) }
+    idf.Libc.free(fault)
+    idf.OK
+}
+
+@inline @overflow(wrap)
+priv fn set_up(fault: u32, c: Config) -> i32 needs { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Log } {
+    let joined = mcpwm.join_group(c.group, fault, mcpwm.BASE_GROUP, mcpwm.FAULT_ID, mcpwm.GROUP_FAULTS, mcpwm.FAULTS, c"mcpwm_gpio_fault_register_to_group", 40, 59, c"%sE (%lu) %s: %s(%d): no free gpio fault in group (%d)%s\n")
+    if joined != idf.OK { return mcpwm.refuse(joined, c"mcpwm_new_gpio_fault", 106, c"register gpio fault failed") }
+    let group = mcpwm.get(fault, mcpwm.BASE_GROUP)
+    let id = mcpwm.get(fault, mcpwm.FAULT_ID)
+    let agreed = mcpwm.Group.check_priority(group, c.priority)
+    if agreed != idf.OK { return mcpwm.refuse(agreed, c"mcpwm_new_gpio_fault", 114, c"set group interrupt priority failed") }
+    mcpwm.connect_input(c.pad, mcpwm.signal(group, mcpwm.SIGNAL_FAULT, id), c.flags, c.flags & LOOP_BACK != 0)
+    // The group's faults share this register.
+    idf.enter(group + mcpwm.GROUP_MUX)
+    detect(group, DETECT_LEVEL_SHIFT + id, c.flags & ACTIVE_HIGH != 0)
+    idf.exit(group + mcpwm.GROUP_MUX)
+    detect(group, id, true)
+    mcpwm.set(fault, mcpwm.BASE_TYPE, mcpwm.FAULT_GPIO)
+    mcpwm.set(fault, mcpwm.FAULT_PAD, c.pad)
+    mcpwm.set(fault, mcpwm.BASE_DELETE, std.ffi.CFn.raw(C.delete_gpio()).to_u32())
+    idf.OK
+}
+
+@export("mcpwm_new_gpio_fault")
+pub fn new_gpio_fault(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        mcpwm.show_debug()
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_gpio_fault", 95, c"invalid argument") }
+        if out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_gpio_fault", 95, c"invalid argument") }
+        let c = given.read()
+        let grouped = mcpwm.check_group(c.group, c"mcpwm_new_gpio_fault", 96)
+        if grouped != idf.OK { return grouped }
+        let ranked = mcpwm.check_priority(c.priority, c"mcpwm_new_gpio_fault", 99)
+        if ranked != idf.OK { return ranked }
+        let fault = mcpwm.make(mcpwm.FAULT_BYTES)
+        if fault == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_gpio_fault", 104, c"no mem for gpio fault") }
+        let e = set_up(fault, c)
+        if e != idf.OK {
+            let _ = destroy(fault)
+            return e
+        }
+        idf.store(out, fault)
+        mcpwm.debug(c"D (%lu) %s: new gpio fault (%d,%d) at %p, GPIO: %d\n", c.group, mcpwm.get(fault, mcpwm.FAULT_ID), fault, c.pad, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_gpio_fault")
+pub fn del_gpio_fault(fault: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, mcpwm.Pads, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let group = mcpwm.get(fault, mcpwm.BASE_GROUP)
+        let id = mcpwm.get(fault, mcpwm.FAULT_ID)
+        mcpwm.debug(c"D (%lu) %s: del GPIO fault (%d,%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), id, 0, 0, 0, 0)
+        mcpwm.drop_events(group, events(id))
+        detect(group, id, false)
+        mcpwm.Pads.connect_in(mcpwm.PAD_ZERO, mcpwm.signal(group, mcpwm.SIGNAL_FAULT, id), false)
+        let e = destroy(fault)
+        if e != idf.OK { mcpwm.refuse(e, c"mcpwm_del_gpio_fault", 184, c"destroy GPIO fault failed") } else { idf.OK }
+    }
+}
+
+@export("mcpwm_new_soft_fault")
+pub fn new_soft_fault(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Say, idf.Libc, idf.Log } {
+        if config == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_soft_fault", 192, c"invalid argument") }
+        let fault = mcpwm.make(mcpwm.SOFT_FAULT_BYTES)
+        if fault == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_soft_fault", 194, c"no mem for soft fault") }
+        mcpwm.set(fault, mcpwm.BASE_TYPE, mcpwm.FAULT_SOFT)
+        mcpwm.set(fault, mcpwm.BASE_DELETE, std.ffi.CFn.raw(C.delete_soft()).to_u32())
+        idf.store(out, fault)
+        mcpwm.debug(c"D (%lu) %s: new soft fault at %p\n", fault, 0, 0, 0, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_soft_fault")
+pub fn del_soft_fault(fault: u32) -> i32 {
+    provide { mcpwm.Say, idf.Libc, idf.Log } {
+        mcpwm.debug(c"D (%lu) %s: del soft fault %p\n", fault, 0, 0, 0, 0, 0)
+        idf.Libc.free(fault)
+        idf.OK
+    }
+}
+
+@export("mcpwm_soft_fault_activate")
+pub fn soft_fault_activate(fault: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if fault == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_soft_fault_activate", 219, c"invalid argument") }
+        if mcpwm.get(fault, mcpwm.BASE_TYPE) != mcpwm.FAULT_SOFT { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_soft_fault_activate", 220, c"not a valid soft fault") }
+        let oper = mcpwm.get(fault, mcpwm.SOFT_FAULT_OPER)
+        if oper == 0 { return mcpwm.refuse(idf.INVALID_STATE, c"mcpwm_soft_fault_activate", 224, c"no operator is assigned to the fault") }
+        let mode = mcpwm.get(oper, mcpwm.OPER_SOFT_BRAKE)
+        if mode > mcpwm.BRAKE_OST { return mcpwm.refuse_number(idf.INVALID_STATE, c"mcpwm_soft_fault_activate", 234, c"%sE (%lu) %s: %s(%d): unknown brake mode:%d%s\n", mode) }
+        let at = mcpwm.oper_reg(oper, mcpwm.BRAKE_CONFIG1)
+        idf.reg_write(at, idf.reg_read(at) ^ (if mode == mcpwm.BRAKE_CBC { FORCE_CBC } else { FORCE_OST }))
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_fault")
+pub fn del_fault(fault: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if fault == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_fault", 242, c"invalid argument") }
+        provide { Delete } { Delete.call(mcpwm.get(fault, mcpwm.BASE_DELETE).to_u64(), fault) }
+    }
+}
+
+@export("mcpwm_fault_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(fault: u32, callbacks: Option<std.ffi.Ptr<Callbacks>>, user: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, idf.Rtos, mcpwm.Say, idf.Log } {
+        let Option.Some(given) = callbacks else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 248, c"invalid argument") }
+        if fault == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 248, c"invalid argument") }
+        if mcpwm.get(fault, mcpwm.BASE_TYPE) != mcpwm.FAULT_GPIO { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 249, c"only gpio fault can register event callback") }
+        let c = given.read()
+        if !mcpwm.callable(c.on_enter) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 258, c"on_fault_enter callback not in IRAM") }
+        if !mcpwm.callable(c.on_exit) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 261, c"on_fault_exit callback not in IRAM") }
+        if !mcpwm.reachable(user) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_fault_register_event_callbacks", 264, c"user context not in internal RAM") }
+        let group = mcpwm.get(fault, mcpwm.BASE_GROUP)
+        let id = mcpwm.get(fault, mcpwm.FAULT_ID)
+        if mcpwm.get(fault, mcpwm.FAULT_INTR) == 0 {
+            let e = mcpwm.install(group, 0, events(id), C.handler(), fault, fault + mcpwm.FAULT_INTR)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_fault_register_event_callbacks", 273, c"install interrupt service for gpio fault failed") }
+        }
+        idf.enter(group + mcpwm.GROUP_MUX)
+        mcpwm.switch_events(group, mcpwm.event(mcpwm.EVENT_FAULT_ENTER, id), c.on_enter != 0)
+        mcpwm.switch_events(group, mcpwm.event(mcpwm.EVENT_FAULT_EXIT, id), c.on_exit != 0)
+        idf.exit(group + mcpwm.GROUP_MUX)
+        mcpwm.set(fault, mcpwm.FAULT_ON_ENTER, c.on_enter)
+        mcpwm.set(fault, mcpwm.FAULT_ON_EXIT, c.on_exit)
+        mcpwm.set(fault, mcpwm.FAULT_USER, user)
+        idf.OK
+    }
+}
+
+@export("mcpwm_gpio_fault_default_isr")
+@overflow(wrap)
+pub fn default_isr(fault: u32) {
+    provide { std.Unsafe, mcpwm.Intr } { provide { mcpwm.Callback } {
+        let id = mcpwm.get(fault, mcpwm.FAULT_ID)
+        let due = mcpwm.take_events(mcpwm.get(fault, mcpwm.BASE_GROUP), events(id))
+        let data = mcpwm.Event { value: 0, detail: 0 }
+        let user = mcpwm.get(fault, mcpwm.FAULT_USER)
+        let entered = mcpwm.call_back(due, mcpwm.event(mcpwm.EVENT_FAULT_ENTER, id), mcpwm.get(fault, mcpwm.FAULT_ON_ENTER), fault, mut data, user)
+        let left = mcpwm.call_back(due, mcpwm.event(mcpwm.EVENT_FAULT_EXIT, id), mcpwm.get(fault, mcpwm.FAULT_ON_EXIT), fault, mut data, user)
+        if entered || left { mcpwm.Intr.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}
