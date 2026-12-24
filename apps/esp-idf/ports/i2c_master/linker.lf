@@ -1,0 +1,6 @@
+# The handler i2c_master.c marks IRAM_ATTR. IDF's own linker.lf places the four functions it shares with tasks, by the
+# names they have here too.
+[mapping:blood_i2c_master]
+archive: libesp_driver_i2c.a
+entries:
+    i2c_master: i2c_master_isr_handler_default (noflash)

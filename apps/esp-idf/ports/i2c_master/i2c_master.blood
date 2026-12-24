@@ -1,0 +1,1200 @@
+// SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_i2c/i2c_master.c, with parts of
+// components/hal/esp32/include/hal/i2c_ll.h.
+
+/// The master half of the I2C driver: every function `components/esp_driver_i2c/i2c_master.c` exports on the
+/// ESP32, and its interrupt handler.
+///
+/// A transaction is a list of operations: starts, writes, reads and a stop. The hardware takes commands for
+/// them and has 32 bytes of FIFO each way, so a write or a read goes out in pieces of at most 32 bytes, each
+/// ended by an `END` command that holds the bus until the next. Without a queue a task sends each piece and
+/// waits for the interrupt after it. With one the interrupt sends the next piece itself, and the next
+/// transaction after the last.
+///
+/// The bus, the devices and the operations are this file's own, so their fields are words, C's `bool`s and
+/// halfwords included: a write of more than 65,535 bytes ends here, where C's count of what is sent wraps. C's
+/// fields that nothing reads are left out, and with them the queue storage it allocates and never uses.
+/// `layout.c` holds gcc to the numbers that are C's.
+namespace i2c_master;
+
+/// `i2c_bus_t`, by byte offset, which `i2c_common.c` makes. `PULL_UP` is a `bool`.
+priv const PORT: u32 = 0
+priv const MUX: u32 = 8
+priv const HAL: u32 = 16
+priv const CLOCK: u32 = 20
+priv const CLOCK_HERTZ: u32 = 24
+priv const SDA: u32 = 28
+priv const SCL: u32 = 32
+priv const PULL_UP: u32 = 36
+priv const INTR: u32 = 40
+priv const PM_LOCK: u32 = 44
+priv const BUS_MODE: u32 = 48 + 16 * sdkconfig.PM_ENABLE
+
+/// The master. `LOCK` guards the whole bus, and `STEP` is given when the next command may go out.
+priv const BUS: u32 = 0
+priv const LOCK: u32 = 4
+priv const COMMAND: u32 = 8
+priv const STATUS: u32 = 12
+priv const EVENT: u32 = 16
+/// Bytes the hardware reads for the current command.
+priv const READING: u32 = 20
+/// The transaction: the device's address, its operations and how many are left. The queues hold copies.
+priv const ADDRESS: u32 = 24
+priv const OPS: u32 = 28
+priv const LEFT: u32 = 32
+priv const OWN_OPS: u32 = 36
+/// The current operation's number.
+priv const AT: u32 = 292
+priv const STEP: u32 = 296
+priv const EVENTS: u32 = 300
+priv const HAS_READ: u32 = 304
+priv const ASYNC: u32 = 308
+priv const NO_ACK_CHECK: u32 = 312
+priv const DONE: u32 = 316
+priv const QUIET: u32 = 320
+priv const DEVICES: u32 = 324
+priv const TEN_BITS: u32 = 328
+priv const DEPTH: u32 = 332
+/// Transactions not yet back in the ready queue, and those still waiting to be sent.
+priv const IN_FLIGHT: u32 = 336
+priv const WAITING: u32 = 340
+priv const ALL_SENT: u32 = 344
+priv const BUSY: u32 = 348
+/// Whether the current transaction came from the queue, and whether the next may.
+priv const FROM_QUEUE: u32 = 352
+priv const NEXT_READY: u32 = 356
+priv const READY: u32 = 360
+priv const PROGRESS: u32 = 364
+priv const FINISHED: u32 = 368
+/// Operations of queued transactions, `DEPTH` lists of 16, the next one to fill and how many are in use.
+priv const LISTS: u32 = 372
+priv const NEXT_LIST: u32 = 376
+priv const LISTS_USED: u32 = 380
+priv const MASTER_BYTES: u32 = 384
+
+/// An operation: the hardware's command, the bytes, how many are done and how many there are.
+priv const OP_COMMAND: u32 = 0
+priv const OP_DATA: u32 = 4
+priv const OP_USED: u32 = 8
+priv const OP_TOTAL: u32 = 12
+priv const OP_BYTES: u32 = 16
+priv const MOST_OPS: u32 = 16
+priv const LIST_BYTES: u32 = 256
+
+/// A device, in the list of its bus by `NEXT`.
+priv const MASTER: u32 = 0
+priv const DEVICE_ADDRESS: u32 = 4
+priv const SPEED: u32 = 8
+priv const WAIT_US: u32 = 12
+priv const DEVICE_TEN_BITS: u32 = 16
+priv const DEVICE_NO_ACK_CHECK: u32 = 20
+priv const ON_DONE: u32 = 24
+priv const USER: u32 = 28
+priv const NEXT: u32 = 32
+priv const DEVICE_BYTES: u32 = 36
+priv const NO_ADDRESS: u32 = 0xFFFF
+
+/// `i2c_master_status_t` and `i2c_master_event_t`.
+priv const READS: u32 = 0
+priv const WRITES: u32 = 1
+priv const STARTS: u32 = 2
+priv const STOPS: u32 = 3
+priv const IDLE: u32 = 4
+priv const ACK_ERROR: u32 = 5
+priv const COMPLETE: u32 = 6
+priv const TIMED_OUT: u32 = 7
+priv const EVENT_NONE: u32 = 0
+priv const EVENT_DONE: u32 = 1
+priv const EVENT_NACK: u32 = 2
+priv const EVENT_TIMEOUT: u32 = 3
+
+/// `i2c_ll_hw_cmd_t`: a number of bytes in the low eight bits, then these.
+priv const CHECK_ACK: u32 = 1 << 8
+priv const SEND_NACK: u32 = 1 << 10
+priv const RESTART: u32 = 0
+priv const WRITE: u32 = 1 << 11
+priv const READ: u32 = 2 << 11
+priv const STOP: u32 = 3 << 11
+priv const END_PIECE: u32 = 4 << 11
+priv const KIND: u32 = 7 << 11
+
+/// A port's registers, from the address in the bus's `HAL`.
+priv const REG_STATUS: u32 = 0x08
+priv const REG_FIFO_CONF: u32 = 0x18
+priv const REG_FIFO: u32 = 0x1C
+priv const REG_INTR_CLEAR: u32 = 0x24
+priv const REG_INTR_ENABLE: u32 = 0x28
+priv const REG_INTR_STATUS: u32 = 0x2C
+priv const REG_SCL_FILTER: u32 = 0x50
+priv const REG_SDA_FILTER: u32 = 0x54
+priv const REG_COMMANDS: u32 = 0x58
+priv const STATUS_BUSY: u32 = 1 << 4
+priv const FIFO_CONF_OFF: u32 = 1 << 10
+priv const FIFO_CONF_RESET_RX: u32 = 1 << 12
+priv const FIFO_CONF_RESET_TX: u32 = 1 << 13
+priv const FILTER_ON: u32 = 1 << 3
+priv const INTR_END: u32 = 1 << 3
+priv const INTR_ARBITRATION: u32 = 1 << 5
+priv const INTR_COMPLETE: u32 = 1 << 7
+priv const INTR_TIMEOUT: u32 = 1 << 8
+priv const INTR_NACK: u32 = 1 << 10
+priv const INTR_MASTER: u32 = 0x5A8
+priv const INTR_ALL: u32 = 0xFFFF
+/// Where bytes are written to each port's FIFO: its address on the other bus.
+priv const FIFO_WRITE_0: u32 = 0x6001_301C
+priv const FIFO_WRITE_1: u32 = 0x6002_701C
+priv const FIFO_BYTES: u32 = 32
+
+priv const PORTS: i32 = 2
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+priv const PADS: u32 = 40
+priv const VALID: u64 = 0xFF_0EFF_FFFF
+priv const OUTPUT_OPEN_DRAIN: u32 = 6
+priv const BOTH_OPEN_DRAIN: u32 = 7
+/// `I2C_MEM_ALLOC_CAPS`, and the flags of `I2C_INTR_ALLOC_FLAG`.
+priv const CAPS: u32 = if sdkconfig.I2C_ISR_IRAM_SAFE != 0 { 0x804 } else { 0x1000 }
+priv const INTR_FLAGS: u32 = 1 << 8 | 14 | (if sdkconfig.I2C_ISR_IRAM_SAFE != 0 { 1 << 10 } else { 0 })
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+priv const FAIL: i32 = -1
+priv const TIMEOUT: i32 = 0x107
+priv const DEFAULT_WAIT_US: u32 = 2000
+
+priv extern service Data {
+    /// `s_platform`: the master of each port.
+    @c_static("blood_i2c_masters", init: [0; 2]) fn masters() -> std.ffi.MutPtr<u32>;
+    @c_symbol("i2c_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+    @c_symbol("i2c_master_isr_handler_default") fn handler() -> std.ffi.CFn<u64>;
+}
+
+/// This file's own functions that others in it call. The first three run in the interrupt too.
+priv extern service Shared {
+    fn write_piece(master: u32, op: u32, mut addressed: Count) = "s_i2c_write_command";
+    fn read_piece(master: u32, op: u32) = "s_i2c_read_command";
+    fn start_or_stop(master: u32, op: u32, mut addressed: Count) = "s_i2c_start_end_command";
+    fn send_async(master: u32, mut woken: Count) = "s_i2c_send_command_async";
+    fn transmit_many(device: u32, buffers: Buffer, count: u32, ms: i32) -> i32 = "i2c_master_multi_buffer_transmit";
+}
+
+/// A number a C function changes in its caller's variable, FreeRTOS's `BaseType_t` that says a task woke, and
+/// an event in a queue.
+@repr(C) @derive(Copy)
+pub struct Count { value: u32 }
+/// `i2c_transaction_t`, as the queues hold it.
+@repr(C) @derive(Copy)
+pub struct Transaction { address: u32, ops: u32, count: u32 }
+/// `i2c_operation_t[16]`.
+@repr(C)
+pub struct Ops { words: [u32; 64] }
+/// `i2c_hal_timing_config_t`, which only the hardware layer looks into.
+@repr(C) @derive(Copy)
+pub struct Timing { words: [u32; 16] }
+/// `i2c_master_transmit_multi_buffer_info_t`.
+@repr(C) @derive(Copy)
+pub struct Buffer { from: u32, bytes: u32 }
+
+priv extern service Hal {
+    fn init(hal: u32) = "i2c_hal_master_init";
+    fn start(hal: u32) = "i2c_hal_master_trans_start";
+    fn get_timing(hal: u32, mut timing: Timing) = "i2c_hal_get_timing_config";
+    fn set_timing(hal: u32, mut timing: Timing) = "i2c_hal_set_timing_config";
+    fn set_speed(hal: u32, speed: u32, clock: u32, hertz: u32) = "_i2c_hal_set_bus_timing";
+    fn set_wait(hal: u32, us: u32, hertz: u32) = "i2c_hal_master_set_scl_timeout_val";
+}
+
+priv extern service Driver {
+    fn acquire_bus(port: i32, out: u32, mode: u32) -> i32 = "i2c_acquire_bus_handle";
+    fn release_bus(bus: u32) -> i32 = "i2c_release_bus_handle";
+    fn select_clock(bus: u32, source: u32) -> i32 = "i2c_select_periph_clock";
+    fn set_pins(bus: u32) -> i32 = "i2c_common_set_pins";
+    fn deinit_pins(bus: u32) -> i32 = "i2c_common_deinit_pins";
+    fn is_occupied(port: i32) -> bool = "i2c_bus_occupied";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn delay_us(us: u32) = "esp_rom_delay_us";
+    fn set_direction(pad: u32, mode: u32) -> i32 = "gpio_set_direction";
+    fn set_level(pad: u32, level: u32) -> i32 = "gpio_set_level";
+    fn get_level(pad: u32) -> i32 = "gpio_get_level";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bits: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv extern service Queue {
+    fn create_with_caps(length: u32, bytes: u32, caps: u32) -> u32 = "xQueueCreateWithCaps";
+    fn delete_with_caps(queue: u32) = "vQueueDeleteWithCaps";
+    fn create_semaphore(most: u32, first: u32, kind: u8, caps: u32) -> u32 = "xSemaphoreCreateGenericWithCaps";
+    fn delete_semaphore(semaphore: u32) = "vSemaphoreDeleteWithCaps";
+    fn create(length: u32, bytes: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn delete(queue: u32) = "vQueueDelete";
+    fn reset(queue: u32, new: i32) -> i32 = "xQueueGenericReset";
+    fn receive_event(queue: u32, mut event: Count, ticks: u32) -> i32 = "xQueueReceive";
+    fn send_event(queue: u32, event: u32, mut woken: Count, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn receive(queue: u32, mut item: Transaction, ticks: u32) -> i32 = "xQueueReceive";
+    fn send(queue: u32, item: Transaction, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn receive_from_isr(queue: u32, mut item: Transaction, mut woken: Count) -> i32 = "xQueueReceiveFromISR";
+    /// `xSemaphoreTakeFromISR`, whose item is null, and `xSemaphoreGiveFromISR`.
+    fn take_from_isr(semaphore: u32, item: u32, mut woken: Count) -> i32 = "xQueueReceiveFromISR";
+    fn give_from_isr(semaphore: u32, mut woken: Count) -> i32 = "xQueueGiveFromISR";
+}
+priv const BINARY_SEMAPHORE: u8 = 3
+priv const QUEUES: u32 = 3
+
+priv extern service Callback { @indirect fn on_done(callback: u64, device: u32, event: Count, user: u32) -> bool; }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"i2c.master", func, line, text)
+    code
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// The address of one of a bus's registers.
+@inline(always) @overflow(wrap)
+priv fn reg(bus: u32, register: u32) -> u32 needs { std.Unsafe } { get(bus, HAL) + register }
+@inline(always)
+priv fn bus_busy(bus: u32) -> bool needs { std.Unsafe } { idf.reg_read(reg(bus, REG_STATUS)) & STATUS_BUSY != 0 }
+/// `i2c_ll_master_write_cmd_reg`.
+@inline(always) @overflow(wrap)
+priv fn command(bus: u32, index: u32, value: u32) needs { std.Unsafe } { idf.reg_write(reg(bus, REG_COMMANDS) + 4 * index, value) }
+@inline(always)
+priv fn fifo_put(bus: u32, byte: u32) needs { std.Unsafe } { idf.reg_write(if get(bus, PORT) == 0 { FIFO_WRITE_0 } else { FIFO_WRITE_1 }, byte) }
+@inline(always)
+priv fn reset_fifos(bus: u32) needs { std.Unsafe } {
+    idf.reg_set(reg(bus, REG_FIFO_CONF), FIFO_CONF_RESET_TX)
+    idf.reg_clear(reg(bus, REG_FIFO_CONF), FIFO_CONF_RESET_TX)
+    idf.reg_set(reg(bus, REG_FIFO_CONF), FIFO_CONF_RESET_RX)
+    idf.reg_clear(reg(bus, REG_FIFO_CONF), FIFO_CONF_RESET_RX)
+}
+
+/// The master's status is atomic in C, and so is the number of the current operation.
+@inline(always) @overflow(wrap)
+priv fn status(master: u32) -> u32 needs { std.Unsafe, idf.Cpu } { idf.atomic_load(master + STATUS) }
+@inline(always) @overflow(wrap)
+priv fn set_status(master: u32, value: u32) needs { std.Unsafe, idf.Cpu } { idf.atomic_store(master + STATUS, value) }
+@inline(always) @overflow(wrap)
+priv fn current(master: u32) -> u32 needs { std.Unsafe, idf.Cpu } { get(master, OPS) + OP_BYTES * idf.atomic_load(master + AT) }
+@inline(always) @overflow(wrap)
+priv fn next_op(master: u32) needs { std.Unsafe, idf.Cpu } {
+    while true {
+        let at = idf.atomic_load(master + AT)
+        if idf.exchange(master + AT, at, at + 1) { break }
+    }
+    set(master, LEFT, get(master, LEFT) - 1)
+}
+@inline(always) @overflow(wrap)
+priv fn rewind(master: u32) needs { std.Unsafe, idf.Cpu } {
+    set(master, COMMAND, 0)
+    idf.atomic_store(master + AT, 0)
+}
+
+/// `pdMS_TO_TICKS`, in 32 bits as FreeRTOS has it, and for ever for -1.
+@inline @overflow(wrap)
+priv fn ticks_of(ms: i32) -> u32 { if ms == -1 { idf.FOREVER } else { ms.to_u32() * sdkconfig.FREERTOS_HZ / 1000 } }
+
+/// `s_i2c_master_clear_bus`: clocks a slave that holds the data line, cut off in the middle of a byte, until it
+/// lets go, then sends a stop.
+@overflow(wrap)
+priv fn clear_bus(bus: u32) needs { std.Unsafe, Driver } {
+    let (sda, scl) = (get(bus, SDA), get(bus, SCL))
+    let _ = Driver.set_direction(scl, OUTPUT_OPEN_DRAIN)
+    let _ = Driver.set_direction(sda, BOTH_OPEN_DRAIN)
+    let _ = Driver.set_level(scl, 0)
+    let _ = Driver.set_level(sda, 1)
+    Driver.delay_us(5)
+    for i in 0..9 {
+        if Driver.get_level(sda) != 0 { break }
+        let _ = Driver.set_level(scl, 1)
+        Driver.delay_us(5)
+        let _ = Driver.set_level(scl, 0)
+        Driver.delay_us(5)
+    }
+    let _ = Driver.set_level(sda, 0)
+    let _ = Driver.set_level(scl, 1)
+    Driver.delay_us(5)
+    let _ = Driver.set_level(sda, 1)
+    let _ = Driver.set_pins(bus)
+}
+
+@overflow(wrap)
+priv fn set_filter(bus: u32, clocks: u32) needs { std.Unsafe } {
+    if clocks > 0 {
+        idf.reg_field(reg(bus, REG_SCL_FILTER), 7, clocks)
+        idf.reg_field(reg(bus, REG_SDA_FILTER), 7, clocks)
+        idf.reg_set(reg(bus, REG_SCL_FILTER), FILTER_ON)
+        idf.reg_set(reg(bus, REG_SDA_FILTER), FILTER_ON)
+    } else {
+        idf.reg_clear(reg(bus, REG_SCL_FILTER), FILTER_ON)
+        idf.reg_clear(reg(bus, REG_SDA_FILTER), FILTER_ON)
+    }
+}
+
+/// `s_i2c_hw_fsm_reset`: the ESP32 can only reset the whole port, so its timing and filter are put back after.
+@overflow(wrap)
+priv fn reset_port(master: u32, clear: bool) needs { std.Unsafe, Hal, Driver } {
+    let bus = get(master, BUS)
+    let timing = Timing { words: [0; 16] }
+    Hal.get_timing(bus + HAL, mut timing)
+    let filter = idf.reg_read(reg(bus, REG_SDA_FILTER)) & 7
+    if clear { clear_bus(bus) }
+    Driver.rcc_enter()
+    idf.reg_write(CLOCK_RESET, if get(bus, PORT) == 0 { 1 << 7 } else { 1 << 18 })
+    idf.reg_write(CLOCK_RESET, 0)
+    Driver.rcc_exit()
+    Hal.init(bus + HAL)
+    idf.reg_clear(reg(bus, REG_FIFO_CONF), FIFO_CONF_OFF)
+    idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_ALL)
+    idf.reg_write(reg(bus, REG_INTR_CLEAR), INTR_ALL)
+    Hal.set_timing(bus + HAL, mut timing)
+    set_filter(bus, filter)
+}
+
+/// Sends the commands so far, unless the interrupt will. As in C, inside the critical section.
+@inline(always) @overflow(wrap)
+priv fn go(master: u32, bus: u32) needs { std.Unsafe, Hal, idf.Rtos } {
+    idf.enter(bus + MUX)
+    if get(master, ASYNC) == 0 { Hal.start(bus + HAL) }
+    idf.exit(bus + MUX)
+}
+
+/// Puts the next piece of a write into the FIFO, behind the address if that is there already.
+@export("s_i2c_write_command")
+@overflow(wrap)
+pub fn write_piece(master: u32, op: u32, addressed: u32) {
+    provide { std.Unsafe, Hal, idf.Rtos, idf.Cpu } {
+        let bus = get(master, BUS)
+        let before = idf.load(addressed)
+        let (used, total) = (get(op, OP_USED), get(op, OP_TOTAL))
+        let bytes = if total - used < FIFO_BYTES - before { total - used } else { FIFO_BYTES - before }
+        let from = get(op, OP_DATA) + used
+        set(op, OP_USED, used + bytes)
+        idf.store(addressed, 0)
+        set_status(master, WRITES)
+        idf.enter(bus + MUX)
+        for i in 0..bytes { fifo_put(bus, idf.load_u8(from + i)) }
+        command(bus, get(master, COMMAND), get(op, OP_COMMAND) & ~0xFFu32 | bytes + before)
+        idf.exit(bus + MUX)
+        command(bus, get(master, COMMAND) + 1, END_PIECE)
+        set(master, COMMAND, 0)
+        if used + bytes == total { next_op(master) }
+        go(master, bus)
+    }
+}
+
+/// Has the hardware read the next piece. A read of one byte has nothing before its last, so that operation is
+/// passed over, and as in C the last one's command goes out first with a length of 0.
+@export("s_i2c_read_command")
+@overflow(wrap)
+pub fn read_piece(master: u32, op: u32) {
+    provide { std.Unsafe, Hal, idf.Rtos, idf.Cpu } {
+        let bus = get(master, BUS)
+        let left = get(op, OP_TOTAL) - get(op, OP_USED)
+        let bytes = if left < FIFO_BYTES { left } else { FIFO_BYTES }
+        set(master, READING, bytes)
+        set(master, HAS_READ, 1)
+        let value = get(op, OP_COMMAND) & ~0xFFu32 | bytes
+        idf.enter(bus + MUX)
+        if value & SEND_NACK == 0 && get(op, OP_TOTAL) == 0 {
+            next_op(master)
+            value = get(current(master), OP_COMMAND)
+        }
+        command(bus, get(master, COMMAND), value)
+        command(bus, get(master, COMMAND) + 1, END_PIECE)
+        idf.exit(bus + MUX)
+        set_status(master, READS)
+        go(master, bus)
+    }
+}
+
+/// Adds a command, and moves on to the next place.
+@inline(always) @overflow(wrap)
+priv fn add_command(master: u32, bus: u32, value: u32) needs { std.Unsafe } {
+    command(bus, get(master, COMMAND), value)
+    set(master, COMMAND, get(master, COMMAND) + 1)
+}
+
+/// The address as it goes out: a byte, or two for ten bits, with the direction in the lowest bit of the first.
+/// None for a device that has no address. Answers how many bytes.
+@inline(always) @overflow(wrap)
+priv fn put_address(master: u32, bus: u32, reads: u32) -> u32 needs { std.Unsafe } {
+    let address = get(master, ADDRESS)
+    if address == NO_ADDRESS { return 0 }
+    let long = get(master, TEN_BITS) != 0
+    fifo_put(bus, ((if long { address >> 8 | 0x78 } else { address }) << 1 | reads) & 0xFF)
+    if !long { return 1 }
+    fifo_put(bus, address & 0xFF)
+    2
+}
+
+/// A start takes the device's address with it: ahead of a write it only goes into the FIFO, and the write's
+/// command counts it. A ten-bit read writes the address first and starts again.
+@export("s_i2c_start_end_command")
+@overflow(wrap)
+pub fn start_or_stop(master: u32, op: u32, addressed: u32) {
+    provide { std.Unsafe, idf.Rtos, idf.Cpu, idf.Semaphore } {
+        let bus = get(master, BUS)
+        idf.enter(bus + MUX)
+        add_command(master, bus, get(op, OP_COMMAND))
+        idf.exit(bus + MUX)
+        if get(op, OP_COMMAND) & KIND == RESTART {
+            let next = get(current(master) + OP_BYTES, OP_COMMAND) & KIND
+            idf.enter(bus + MUX)
+            if next == READ {
+                if get(master, TEN_BITS) != 0 {
+                    let _ = put_address(master, bus, 0)
+                    add_command(master, bus, WRITE | 2)
+                    add_command(master, bus, RESTART)
+                }
+                let _ = put_address(master, bus, 1)
+                add_command(master, bus, WRITE | 1 | (if get(master, NO_ACK_CHECK) != 0 { 0 } else { CHECK_ACK }))
+            } else if next == STOP {
+                let _ = put_address(master, bus, 0)
+                add_command(master, bus, WRITE | CHECK_ACK | 1)
+            } else {
+                idf.store(addressed, idf.load(addressed) + put_address(master, bus, 0))
+            }
+            idf.exit(bus + MUX)
+            // Only a task comes here without a queue, so C's branch for an interrupt that gives this is left out.
+            if get(master, ASYNC) == 0 { let _ = idf.give(get(master, STEP)) }
+        } else {
+            set_status(master, STOPS)
+        }
+        idf.enter(bus + MUX)
+        next_op(master)
+        idf.exit(bus + MUX)
+    }
+}
+
+/// Sends one operation, or the next piece of it.
+@inline(always)
+priv fn send_op(master: u32, mut addressed: Count) -> bool needs { std.Unsafe, Shared, idf.Cpu } {
+    let op = current(master)
+    let kind = get(op, OP_COMMAND) & KIND
+    if kind == WRITE { Shared.write_piece(master, op, mut addressed) } else if kind == READ { Shared.read_piece(master, op) } else { Shared.start_or_stop(master, op, mut addressed) }
+    kind == WRITE || kind == READ
+}
+
+/// `s_i2c_send_commands`: sends the transaction, waiting before each command for the interrupt to give `STEP`,
+/// and then for the event that ends it.
+@overflow(wrap)
+priv fn send_all(master: u32, ticks: u32) needs { std.Unsafe, Shared, Hal, Driver, Queue, idf.Cpu, idf.Semaphore, idf.Log } {
+    let bus = get(master, BUS)
+    let addressed = Count { value: 0 }
+    let _ = Queue.reset(get(master, EVENTS), idf.FALSE)
+    set(master, EVENT, EVENT_NONE)
+    while get(master, LEFT) != 0 {
+        if idf.Semaphore.take(get(master, STEP), ticks) != idf.TRUE {
+            set_status(master, TIMED_OUT)
+            rewind(master)
+            idf.log_error(c"i2c.master", c"I2C software timeout")
+            let _ = idf.give(get(master, STEP))
+            return
+        }
+        if status(master) == TIMED_OUT {
+            reset_port(master, true)
+            rewind(master)
+            idf.log_error(c"i2c.master", c"I2C hardware timeout detected")
+            let _ = idf.give(get(master, STEP))
+            return
+        }
+        if status(master) == ACK_ERROR {
+            idf.log_error(c"i2c.master", c"I2C hardware NACK detected")
+            command(bus, 0, STOP)
+            Hal.start(bus + HAL)
+            // The stop has an event of its own.
+            break
+        }
+        let _ = send_op(master, mut addressed)
+    }
+    Hal.start(bus + HAL)
+    let event = Count { value: EVENT_NONE }
+    if Queue.receive_event(get(master, EVENTS), mut event, ticks) == idf.TRUE {
+        if event.value == EVENT_DONE { set_status(master, COMPLETE) }
+        // The stop is still to come.
+        if event.value == EVENT_NACK { while bus_busy(bus) {} }
+        if event.value == EVENT_TIMEOUT { idf.log_error(c"i2c.master", c"I2C transaction timeout detected") }
+        if event.value == EVENT_NACK && get(master, QUIET) == 0 { idf.log_error(c"i2c.master", c"I2C transaction unexpected nack detected") }
+    } else {
+        rewind(master)
+        set_status(master, TIMED_OUT)
+    }
+    let _ = idf.give(get(master, STEP))
+}
+
+/// Puts the finished transaction in the queue of those, if it came from one.
+@inline(always) @overflow(wrap)
+priv fn recycle(master: u32, mut woken: Count) needs { std.Unsafe, Queue } {
+    set(master, LISTS_USED, get(master, LISTS_USED) - 1)
+    let _ = Queue.send_event(get(master, FINISHED), master + ADDRESS, mut woken, 0)
+}
+
+/// Sends the transaction up to its next piece, without waiting. The task that starts it calls this, and then the
+/// interrupt after each piece. A `NACK` or a timeout ends the transaction.
+@export("s_i2c_send_command_async")
+@overflow(wrap)
+pub fn send_command_async(master: u32, woken_at: u32) {
+    provide { std.Unsafe, Shared, Hal, Queue, idf.Cpu } {
+        let bus = get(master, BUS)
+        let woken = Count { value: idf.load(woken_at) }
+        let queued = get(master, FROM_QUEUE) != 0
+        let event = get(master, EVENT)
+        if get(master, LEFT) == 0 {
+            set(master, BUSY, 0)
+            if queued {
+                let _ = Queue.take_from_isr(get(master, LOCK), 0, mut woken)
+                set(master, NEXT_READY, 1)
+                let _ = Queue.give_from_isr(get(master, LOCK), mut woken)
+                recycle(master, mut woken)
+            }
+            set(master, ALL_SENT, 1)
+        } else if event == EVENT_NACK || event == EVENT_TIMEOUT {
+            set(master, ALL_SENT, 1)
+            set(master, BUSY, 0)
+            if queued { recycle(master, mut woken) }
+            set(master, LEFT, 0)
+            set(master, EVENT, EVENT_NONE)
+        } else {
+            while bus_busy(bus) {}
+            let addressed = Count { value: 0 }
+            while get(master, LEFT) != 0 {
+                set(master, BUSY, 1)
+                set(master, ALL_SENT, 0)
+                if send_op(master, mut addressed) { break }
+            }
+            Hal.start(bus + HAL)
+        }
+        idf.store(woken_at, woken.value)
+    }
+}
+
+/// `s_i2c_transaction_start`: sets the hardware up for the device, and sends the transaction.
+@overflow(wrap)
+priv fn start(device: u32, ms: i32) -> i32 needs { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+    let master = get(device, MASTER)
+    let bus = get(master, BUS)
+    let pm = get(bus, PM_LOCK)
+    // Stuck, the hardware would report the same missing acknowledge for ever.
+    if status(master) == TIMED_OUT || bus_busy(bus) { reset_port(master, true) }
+    if pm != 0 {
+        let e = Driver.pm_acquire(pm)
+        if e != idf.OK { return refuse(e, c"s_i2c_transaction_start", 621, c"acquire pm_lock failed") }
+    }
+    idf.enter_from_task(bus + MUX)
+    set_status(master, IDLE)
+    rewind(master)
+    set(master, READING, 0)
+    Hal.set_speed(bus + HAL, get(device, SPEED), get(bus, CLOCK), get(bus, CLOCK_HERTZ))
+    Hal.set_wait(bus + HAL, get(device, WAIT_US), get(bus, CLOCK_HERTZ))
+    reset_fifos(bus)
+    idf.reg_set(reg(bus, REG_INTR_ENABLE), INTR_MASTER)
+    idf.exit_from_task(bus + MUX)
+    let result = idf.OK
+    if get(master, ASYNC) != 0 {
+        let woken = Count { value: 0 }
+        Shared.send_async(master, mut woken)
+    } else {
+        send_all(master, ticks_of(ms))
+        if status(master) != COMPLETE { result = idf.INVALID_STATE }
+        idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_MASTER)
+    }
+    if pm != 0 {
+        let e = Driver.pm_release(pm)
+        if e != idf.OK { return refuse(e, c"s_i2c_transaction_start", 659, c"release pm_lock failed") }
+    }
+    result
+}
+
+/// `i2c_isr_receive_handler`: takes a piece of a read out of the FIFO. Reading that directly can lose bytes, as
+/// its pointer may jump, so each goes through the read that IDF has for the registers with that fault.
+@inline(always) @overflow(wrap)
+priv fn take_piece(master: u32, bus: u32) needs { std.Unsafe, Driver, idf.Rtos, idf.Cpu } {
+    if status(master) != READS { return }
+    let op = current(master)
+    idf.enter(bus + MUX)
+    let bytes = get(master, READING)
+    let used = get(op, OP_USED)
+    for i in 0..bytes {
+        let word = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(reg(bus, REG_FIFO)) } else { Driver.dport_read(reg(bus, REG_FIFO)) }
+        idf.store_u8(get(op, OP_DATA) + used + i, word)
+    }
+    set(op, OP_USED, used + bytes)
+    set(master, COMMAND, 0)
+    if used + bytes == get(op, OP_TOTAL) {
+        next_op(master)
+        set(op, OP_USED, 0)
+    }
+    idf.exit(bus + MUX)
+}
+
+/// The device of the current transaction, or 0.
+@inline(always) @overflow(wrap)
+priv fn device_of(master: u32) -> u32 needs { std.Unsafe } {
+    let device = get(master, DEVICES)
+    while device != 0 && get(device, DEVICE_ADDRESS) != get(master, ADDRESS) { device = get(device, NEXT) }
+    device
+}
+
+/// Starts the next transaction in the queue.
+@inline(always) @overflow(wrap)
+priv fn start_queued(master: u32, bus: u32, mut woken: Count) needs { std.Unsafe, Shared, Queue, idf.Cpu } {
+    set(master, WAITING, get(master, WAITING) - 1)
+    set(master, NEXT_READY, 0)
+    let t = Transaction { address: 0, ops: 0, count: 0 }
+    if Queue.receive_from_isr(get(master, PROGRESS), mut t, mut woken) != idf.TRUE { return }
+    set(master, FROM_QUEUE, 1)
+    rewind(master)
+    set_status(master, IDLE)
+    set(master, READING, 0)
+    reset_fifos(bus)
+    set(master, ADDRESS, t.address)
+    set(master, OPS, t.ops)
+    set(master, LEFT, t.count)
+    Shared.send_async(master, mut woken)
+}
+
+@export("i2c_master_isr_handler_default")
+@overflow(wrap)
+pub fn isr_handler_default(master: u32) {
+    provide { std.Unsafe, Shared, Driver, Queue, idf.Rtos, idf.Cpu } { provide { Callback } {
+        let bus = get(master, BUS)
+        let woken = Count { value: 0 }
+        set(master, DONE, 0)
+        let active = idf.reg_read(reg(bus, REG_INTR_STATUS))
+        idf.reg_write(reg(bus, REG_INTR_CLEAR), active)
+        if active == 0 { return }
+        if active & INTR_NACK != 0 {
+            set_status(master, ACK_ERROR)
+            set(master, EVENT, EVENT_NACK)
+        } else if active & (INTR_TIMEOUT | INTR_ARBITRATION) != 0 {
+            set_status(master, TIMED_OUT)
+            set(master, EVENT, EVENT_TIMEOUT)
+        } else if active & INTR_COMPLETE != 0 {
+            set(master, DONE, 1)
+            set(master, EVENT, EVENT_DONE)
+        }
+        if get(master, EVENT) != EVENT_NONE { let _ = Queue.send_event(get(master, EVENTS), master + EVENT, mut woken, 0) }
+        if get(master, HAS_READ) != 0 && active & (INTR_COMPLETE | INTR_END) != 0 { take_piece(master, bus) }
+        if get(master, ASYNC) == 0 {
+            let _ = Queue.give_from_isr(get(master, STEP), mut woken)
+        } else {
+            let _ = Queue.take_from_isr(get(master, LOCK), 0, mut woken)
+            let device = device_of(master)
+            let _ = Queue.give_from_isr(get(master, LOCK), mut woken)
+            if device == 0 { return }
+            let event = Count { value: get(master, EVENT) }
+            Shared.send_async(master, mut woken)
+            if get(master, DONE) != 0 {
+                // As in C, what the callback answers is not looked at.
+                if get(device, ON_DONE) != 0 { let _ = Callback.on_done(get(device, ON_DONE).to_u64(), device, event, get(device, USER)) }
+                if get(master, NEXT_READY) != 0 && get(master, WAITING) > 0 && get(master, BUSY) == 0 { start_queued(master, bus, mut woken) }
+            }
+        }
+        if woken.value == 1 { Driver.switch_after_isr() }
+    } }
+}
+
+@inline @overflow(wrap)
+priv fn put_op(mut ops: Ops, index: u32, value: u32, data: u32, total: u32) {
+    let at = (4 * index).to_u64()
+    ops.words[at] = value
+    ops.words[at + 1] = data
+    ops.words[at + 2] = 0
+    ops.words[at + 3] = total
+}
+@overflow(wrap)
+priv fn copy_ops(to: u32, ops: Ops, count: u32) needs { std.Unsafe } {
+    for i in 0..4 * count { set(to, 4 * i, ops.words[i.to_u64()]) }
+}
+
+/// Makes the operations the master's current transaction, not from the queue.
+@overflow(wrap)
+priv fn take_ops(device: u32, ops: Ops, count: u32) needs { std.Unsafe } {
+    let master = get(device, MASTER)
+    copy_ops(master + OWN_OPS, ops, count)
+    set(master, TEN_BITS, get(device, DEVICE_TEN_BITS))
+    set(master, ADDRESS, get(device, DEVICE_ADDRESS))
+    set(master, OPS, master + OWN_OPS)
+    set(master, LEFT, count)
+    set(master, ALL_SENT, 0)
+    set(master, FROM_QUEUE, 0)
+}
+
+/// `s_i2c_synchronous_transaction`.
+@overflow(wrap)
+priv fn transact_now(device: u32, ops: Ops, count: u32, ms: i32) -> i32 needs { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+    let master = get(device, MASTER)
+    set(master, DONE, 0)
+    if idf.Semaphore.take(get(master, LOCK), ticks_of(ms)) != idf.TRUE { return TIMEOUT }
+    take_ops(device, ops, count)
+    set(master, NO_ACK_CHECK, get(device, DEVICE_NO_ACK_CHECK))
+    let e = start(device, ms)
+    if e != idf.OK {
+        let _ = refuse(e, c"s_i2c_synchronous_transaction", 945, c"I2C transaction failed")
+        // So that this does not touch the transactions after it.
+        reset_port(master, false)
+    }
+    let _ = idf.give(get(master, LOCK))
+    e
+}
+
+@inline
+priv fn queue_failed(line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } { refuse(FAIL, c"s_i2c_asynchronous_transaction", line, text) }
+
+/// `s_i2c_asynchronous_transaction`: starts the transaction if the bus has nothing to do, or queues it.
+///
+/// As in C, a transaction that finds the bus idle only after it is in the queue is taken out again and lost:
+/// what starts then is the last one, which has no operations left.
+@overflow(wrap)
+priv fn transact_later(device: u32, ops: Ops, count: u32, ms: i32) -> i32 needs { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+    let master = get(device, MASTER)
+    if get(master, ALL_SENT) != 0 && get(master, WAITING) == 0 {
+        take_ops(device, ops, count)
+        let e = start(device, ms)
+        return if e != idf.OK { refuse(e, c"s_i2c_asynchronous_transaction", 868, c"I2C transaction failed") } else { idf.OK }
+    }
+    let depth = get(master, DEPTH)
+    let _ = idf.Semaphore.take(get(master, LOCK), idf.FOREVER)
+    let room = get(master, LISTS_USED) != depth
+    let list = get(master, LISTS) + LIST_BYTES * get(master, NEXT_LIST)
+    if room {
+        set(master, LISTS_USED, get(master, LISTS_USED) + 1)
+        copy_ops(list, ops, count)
+        for i in 4 * count..64 { set(list, 4 * i, 0) }
+        set(master, NEXT_LIST, if get(master, NEXT_LIST) + 1 == depth { 0 } else { get(master, NEXT_LIST) + 1 })
+    }
+    let _ = idf.give(get(master, LOCK))
+    if !room { return refuse(idf.INVALID_STATE, c"s_i2c_asynchronous_transaction", 889, c"ops list is full, please increase your trans_queue_depth") }
+    // A place of the ready queue's, or that of a finished transaction.
+    let t = Transaction { address: 0, ops: 0, count: 0 }
+    if get(master, IN_FLIGHT) < depth {
+        if Queue.receive(get(master, READY), mut t, idf.FOREVER) != idf.TRUE { return queue_failed(893, c"no transaction in the ready queue") }
+    } else {
+        if Queue.receive(get(master, FINISHED), mut t, idf.FOREVER) != idf.TRUE { return queue_failed(895, c"recycle transaction from done queue failed") }
+        set(master, IN_FLIGHT, get(master, IN_FLIGHT) - 1)
+    }
+    t = Transaction { address: get(device, DEVICE_ADDRESS), ops: list, count: count }
+    if Queue.send(get(master, PROGRESS), t, idf.FOREVER, 0) != idf.TRUE {
+        if Queue.send(get(master, READY), t, 0, 0) != idf.TRUE { return refuse(idf.INVALID_STATE, c"s_i2c_asynchronous_transaction", 918, c"ready queue full") }
+        return idf.OK
+    }
+    set(master, IN_FLIGHT, get(master, IN_FLIGHT) + 1)
+    set(master, WAITING, get(master, WAITING) + 1)
+    if get(master, ALL_SENT) == 0 { return idf.OK }
+    if Queue.receive(get(master, PROGRESS), mut t, idf.FOREVER) != idf.TRUE { return queue_failed(908, c"get trans from progress queue failed") }
+    set(master, LISTS_USED, get(master, LISTS_USED) - 1)
+    set(master, IN_FLIGHT, get(master, IN_FLIGHT) - 1)
+    set(master, WAITING, get(master, WAITING) - 1)
+    set(master, ALL_SENT, 0)
+    set(master, FROM_QUEUE, 0)
+    let e = start(device, ms)
+    if e != idf.OK { refuse(e, c"s_i2c_asynchronous_transaction", 915, c"I2C transaction failed") } else { idf.OK }
+}
+
+/// Runs the operations, with C's message for a failure: `line` without a queue, and two on with one.
+@overflow(wrap)
+priv fn transact(device: u32, ops: Ops, count: u32, ms: i32, func: std.ffi.CStr, line: i32) -> i32 needs { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+    let now = get(get(device, MASTER), ASYNC) == 0
+    let e = if now { transact_now(device, ops, count, ms) } else { transact_later(device, ops, count, ms) }
+    if e != idf.OK { refuse(e, func, if now { line } else { line + 2 }, c"I2C transaction failed") } else { idf.OK }
+}
+
+/// `i2c_master_bus_destroy`. As in C, a bus somebody else holds too keeps this master's queues for ever.
+@overflow(wrap)
+priv fn destroy(master: u32) needs { std.Unsafe, Driver, Queue, idf.Libc } {
+    let released = idf.OK
+    if get(master, BUS) != 0 {
+        let _ = Driver.deinit_pins(get(master, BUS))
+        released = Driver.release_bus(get(master, BUS))
+    }
+    if released == idf.OK {
+        if get(master, LOCK) != 0 { Queue.delete_semaphore(get(master, LOCK)) }
+        if get(master, STEP) != 0 { Queue.delete_semaphore(get(master, STEP)) }
+        if get(master, EVENTS) != 0 { Queue.delete_with_caps(get(master, EVENTS)) }
+        idf.Libc.free(get(master, LISTS))
+        for i in 0..QUEUES { if get(master, READY + 4 * i) != 0 { Queue.delete(get(master, READY + 4 * i)) } }
+    }
+    idf.Libc.free(master)
+}
+
+/// `i2c_master_bus_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { port: i32, sda: u32, scl: u32, clock: u32, filter: u32, priority: u32, depth: u32, flags: u32 }
+priv const CONFIG_PULL_UP: u32 = 1
+priv const CONFIG_POWER_DOWN: u32 = 2
+
+@inline
+priv fn valid(pad: u32) -> bool { pad < PADS && VALID >> pad.to_u64() & 1 != 0 }
+
+/// The parts whose failure takes the whole master down again.
+@overflow(wrap)
+priv fn set_up(master: u32, c: Config) -> i32 needs { std.Unsafe, Hal, Driver, Queue, idf.Rtos, idf.Semaphore, idf.Log } {
+    let acquired = Driver.acquire_bus(c.port, master + BUS, 0)
+    if acquired != idf.OK { return refuse(acquired, c"i2c_new_master_bus", 976, c"I2C bus acquire failed") }
+    let bus = get(master, BUS)
+    set(bus, SCL, c.scl)
+    set(bus, SDA, c.sda)
+    idf.store_u8(bus + PULL_UP, c.flags & CONFIG_PULL_UP)
+    if c.flags & CONFIG_PULL_UP == 0 {
+        idf.log_text(idf.WARN, c"i2c.master", c"Please check pull-up resistances whether be connected properly. Otherwise unexpected behavior would happen. For more detailed information, please read docs")
+    }
+    let pins = Driver.set_pins(bus)
+    let set_clock = if pins != idf.OK { refuse(pins, c"i2c_param_master_config", 800, c"i2c master set pin failed") } else { Driver.select_clock(bus, c.clock) }
+    if pins == idf.OK && set_clock != idf.OK { let _ = refuse(set_clock, c"i2c_param_master_config", 802, c"i2c select clock failed") }
+    if set_clock != idf.OK { return refuse(set_clock, c"i2c_new_master_bus", 987, c"i2c configure parameter failed") }
+    idf.enter_from_task(bus + MUX)
+    Hal.init(bus + HAL)
+    idf.exit_from_task(bus + MUX)
+    set(master, LOCK, Queue.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    if get(master, LOCK) == 0 { return refuse(idf.NO_MEM, c"i2c_new_master_bus", 1016, c"No memory for binary semaphore") }
+    let _ = idf.give(get(master, LOCK))
+    set(master, STEP, Queue.create_semaphore(0, 0, BINARY_SEMAPHORE, CAPS))
+    if get(master, STEP) == 0 { return refuse(idf.NO_MEM, c"i2c_new_master_bus", 1020, c"no memory for i2c semaphore struct") }
+    set(master, EVENTS, Queue.create_with_caps(1, 4, CAPS))
+    if get(master, EVENTS) == 0 { return refuse(idf.NO_MEM, c"i2c_new_master_bus", 1023, c"no memory for i2c queue struct") }
+    idf.reg_write(reg(bus, REG_INTR_CLEAR), INTR_MASTER)
+    idf.OK
+}
+
+/// The queues of a master that sends its transactions in the background.
+@overflow(wrap)
+priv fn set_up_queues(master: u32, depth: u32) -> i32 needs { std.Unsafe, Queue, idf.Libc, idf.Log } {
+    idf.log_text(idf.WARN, c"i2c.master", c"Please note i2c asynchronous is only used for specific scenario currently. It's experimental for other users because user cannot get bus error from API. And It's not compatible with ``i2c_master_probe``. If user makes sure there won't be any error on bus and tested with no problem, this message can be ignored.")
+    set(master, ASYNC, 1)
+    set(master, ALL_SENT, 1)
+    set(master, NEXT_READY, 1)
+    set(master, DEPTH, depth)
+    for i in 0..QUEUES {
+        let queue = Queue.create(depth, 12, 0)
+        set(master, READY + 4 * i, queue)
+        idf.check(queue != 0, c"/IDF/components/esp_driver_i2c/i2c_master.c", 1058, c"i2c_new_master_bus", c"i2c_master->trans_queues[i]")
+    }
+    for i in 0..depth {
+        if Queue.send(get(master, READY), Transaction { address: 0, ops: 0, count: 0 }, 0, 0) != idf.TRUE { return refuse(idf.INVALID_STATE, c"i2c_new_master_bus", 1063, c"ready queue full") }
+    }
+    set(master, LISTS, idf.Libc.calloc(depth, LIST_BYTES, CAPS))
+    if get(master, LISTS) == 0 { return refuse(idf.NO_MEM, c"i2c_new_master_bus", 1068, c"no mem for operations") }
+    idf.OK
+}
+
+/// As in C, a null config is read before it is checked, and a priority that is refused, or queues there is no
+/// memory for, leave the bus taken.
+@export("i2c_new_master_bus")
+@overflow(wrap)
+pub fn new_master_bus(config: std.ffi.Ptr<Config>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, Queue, idf.Rtos, idf.Semaphore, idf.Libc, idf.Log } {
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 { Driver.log_level(c"i2c.master", idf.DEBUG) }
+        let c = config.read_unchecked()
+        if c.port < -1 || c.port >= PORTS { return refuse(idf.INVALID_ARG, c"i2c_new_master_bus", 965, c"invalid i2c port number") }
+        if !valid(c.sda) || !valid(c.scl) { return refuse(idf.INVALID_ARG, c"i2c_new_master_bus", 966, c"invalid SDA/SCL pin number") }
+        if c.flags & CONFIG_POWER_DOWN != 0 { return refuse(idf.NOT_SUPPORTED, c"i2c_new_master_bus", 969, c"not able to power down in light sleep") }
+        let master = idf.Libc.calloc(1, MASTER_BYTES, CAPS)
+        if master == 0 { return refuse(idf.NO_MEM, c"i2c_new_master_bus", 974, c"no memory for i2c master bus") }
+        let ready = set_up(master, c)
+        if ready != idf.OK {
+            destroy(master)
+            return ready
+        }
+        let priority = if c.priority != 0 { 1u32 << (c.priority & 31) } else { 0 }
+        if c.priority != 0 && priority & LOW_MEDIUM_PRIORITIES == 0 {
+            idf.refused_number(c"i2c.master", c"i2c_new_master_bus", 1030, c"E (%lu) %s: %s(%d): invalid interrupt priority:%d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid interrupt priority:%d\u{1b}[0m\n", c.priority)
+            return idf.INVALID_ARG
+        }
+        if c.depth != 0 {
+            let queued = set_up_queues(master, c.depth)
+            if queued != idf.OK { return queued }
+        }
+        let bus = get(master, BUS)
+        let port = get(bus, PORT)
+        let source = idf.load_u8(Data.signals().raw().to_u32() + 6 * port + 5)
+        let installed = Driver.intr_alloc(source, INTR_FLAGS | priority, reg(bus, REG_INTR_STATUS), INTR_MASTER, std.ffi.CFn.raw(Data.handler()).to_u32(), master, bus + INTR)
+        if installed != idf.OK {
+            let _ = refuse(installed, c"i2c_new_master_bus", 1077, c"install i2c master interrupt failed")
+            destroy(master)
+            return installed
+        }
+        set(master, STATUS, IDLE)
+        // A `uint8_t`, and padding after it.
+        set_filter(bus, c.filter & 0xFF)
+        let _ = idf.give(get(master, STEP))
+        idf.store(out, master)
+        set(Data.masters().raw().to_u32(), 4 * port, master)
+        idf.OK
+    }
+}
+
+/// `i2c_device_config_t`: `address` is a `uint16_t`, and padding after it.
+@repr(C) @derive(Copy)
+pub struct DeviceConfig { ten_bits: u32, address: u32, speed: u32, wait_us: u32, flags: u32 }
+
+@export("i2c_master_bus_add_device")
+@overflow(wrap)
+pub fn bus_add_device(master: u32, config: Option<std.ffi.Ptr<DeviceConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Semaphore, idf.Libc, idf.Log } {
+        if master == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_bus_add_device", 1098, c"this bus is not initialized, please call `i2c_new_master_bus`") }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"i2c_master_bus_add_device", 1099, c"invalid argument") }
+        let c = given.read_unchecked()
+        if c.speed == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_bus_add_device", 1100, c"invalid scl frequency") }
+        if get(get(master, BUS), BUS_MODE) != 0 {
+            idf.log_error(c"i2c.master", c"This is not master bus!")
+            return idf.INVALID_ARG
+        }
+        let device = idf.Libc.calloc(1, DEVICE_BYTES, CAPS)
+        if device == 0 { return refuse(idf.NO_MEM, c"i2c_master_bus_add_device", 1107, c"no memory for i2c master device") }
+        set(device, DEVICE_ADDRESS, c.address & 0xFFFF)
+        set(device, SPEED, c.speed)
+        set(device, DEVICE_TEN_BITS, c.ten_bits)
+        set(device, MASTER, master)
+        set(device, DEVICE_NO_ACK_CHECK, c.flags & 1)
+        set(device, WAIT_US, if c.wait_us == 0 { DEFAULT_WAIT_US } else { c.wait_us })
+        let _ = idf.Semaphore.take(get(master, LOCK), idf.FOREVER)
+        set(device, NEXT, get(master, DEVICES))
+        set(master, DEVICES, device)
+        let _ = idf.give(get(master, LOCK))
+        idf.store(out, device)
+        idf.OK
+    }
+}
+
+@export("i2c_master_bus_rm_device")
+@overflow(wrap)
+pub fn bus_rm_device(device: u32) -> i32 {
+    provide { std.Unsafe, idf.Cpu, idf.Semaphore, idf.Libc, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_bus_rm_device", 1133, c"this device is not initialized") }
+        let master = get(device, MASTER)
+        if status(master) <= STARTS { return refuse(idf.INVALID_STATE, c"i2c_master_bus_rm_device", 1134, c"Wrong I2C status, cannot delete device") }
+        let _ = idf.Semaphore.take(get(master, LOCK), idf.FOREVER)
+        let link = master + DEVICES
+        while idf.load(link) != 0 && idf.load(link) != device { link = idf.load(link) + NEXT }
+        if idf.load(link) == device { idf.store(link, get(device, NEXT)) }
+        let _ = idf.give(get(master, LOCK))
+        idf.Libc.free(device)
+        idf.OK
+    }
+}
+
+@export("i2c_del_master_bus")
+pub fn del_master_bus(master: u32) -> i32 {
+    provide { std.Unsafe, Driver, Queue, idf.Libc, idf.Log } {
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 && master != 0 { idf.Log.number(idf.DEBUG, c"i2c.master", c"D (%lu) %s: del i2c bus(%d)\n", idf.Log.timestamp(), c"i2c.master", get(get(master, BUS), PORT)) }
+        if master == 0 {
+            let _ = refuse(idf.INVALID_ARG, c"i2c_master_bus_destroy", 813, c"no memory for i2c master bus")
+            return refuse(idf.INVALID_ARG, c"i2c_del_master_bus", 1158, c"destroy i2c bus failed")
+        }
+        destroy(master)
+        idf.OK
+    }
+}
+
+@export("i2c_master_bus_reset")
+pub fn bus_reset(master: u32) -> i32 {
+    provide { std.Unsafe, Hal, Driver, idf.Cpu, idf.Log } {
+        if master == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_bus_reset", 1164, c"This bus is not initialized") }
+        reset_port(master, true)
+        set_status(master, IDLE)
+        idf.OK
+    }
+}
+
+@export("i2c_master_get_bus_handle")
+@overflow(wrap)
+pub fn get_bus_handle(port: i32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Log } {
+        if port < 0 || port >= PORTS { return refuse(idf.INVALID_ARG, c"i2c_master_get_bus_handle", 1174, c"invalid i2c port number") }
+        if !Driver.is_occupied(port) {
+            idf.log_error(c"i2c.master", c"this port has not been initialized, please initialize it first")
+            return idf.INVALID_STATE
+        }
+        idf.store(out, get(Data.masters().raw().to_u32(), 4 * port.to_u32()))
+        idf.OK
+    }
+}
+
+@inline
+priv fn acked(device: u32) -> u32 needs { std.Unsafe } { if get(device, DEVICE_NO_ACK_CHECK) != 0 { WRITE } else { WRITE | CHECK_ACK } }
+
+@export("i2c_master_multi_buffer_transmit")
+@overflow(wrap)
+pub fn multi_buffer_transmit(device: u32, buffers: u32, count: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_multi_buffer_transmit", 1186, c"i2c handle not initialized") }
+        if count > MOST_OPS - 2 { return refuse(idf.INVALID_ARG, c"i2c_master_multi_buffer_transmit", 1187, c"i2c command list cannot contain so many commands") }
+        if buffers == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_multi_buffer_transmit", 1188, c"buffer info array is empty") }
+        let ops = Ops { words: [0; 64] }
+        put_op(mut ops, 0, RESTART, 0, 0)
+        let used: u32 = 1
+        for i in 0..count {
+            let (from, bytes) = (get(buffers, 8 * i), get(buffers, 8 * i + 4))
+            if bytes != 0 {
+                put_op(mut ops, used, acked(device), from, bytes)
+                used += 1
+            }
+        }
+        put_op(mut ops, used, STOP, 0, 0)
+        transact(device, ops, used + 1, ms, c"i2c_master_multi_buffer_transmit", 1207)
+    }
+}
+
+@export("i2c_master_transmit")
+pub fn transmit(device: u32, from: u32, bytes: u32, ms: i32) -> i32 {
+    provide { Shared, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_transmit", 1216, c"i2c handle not initialized") }
+        if from == 0 || bytes == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_transmit", 1217, c"i2c transmit buffer or size invalid") }
+        Shared.transmit_many(device, Buffer { from: from, bytes: bytes }, 1, ms)
+    }
+}
+
+/// A read, from a start on: its last byte is an operation of its own, which the master does not acknowledge.
+@overflow(wrap)
+priv fn put_read(mut ops: Ops, at: u32, to: u32, bytes: u32) {
+    put_op(mut ops, at, RESTART, 0, 0)
+    put_op(mut ops, at + 1, READ, to, bytes - 1)
+    put_op(mut ops, at + 2, READ | SEND_NACK, to + bytes - 1, 1)
+    put_op(mut ops, at + 3, STOP, 0, 0)
+}
+
+@export("i2c_master_transmit_receive")
+pub fn transmit_receive(device: u32, from: u32, bytes: u32, to: u32, room: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_transmit_receive", 1227, c"i2c handle not initialized") }
+        if from == 0 || bytes == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_transmit_receive", 1228, c"i2c transmit buffer or size invalid") }
+        if to == 0 || room == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_transmit_receive", 1229, c"i2c receive buffer or size invalid") }
+        let ops = Ops { words: [0; 64] }
+        put_op(mut ops, 0, RESTART, 0, 0)
+        put_op(mut ops, 1, acked(device), from, bytes)
+        put_read(mut ops, 2, to, room)
+        transact(device, ops, 6, ms, c"i2c_master_transmit_receive", 1241)
+    }
+}
+
+@export("i2c_master_receive")
+pub fn receive(device: u32, to: u32, room: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_receive", 1250, c"i2c handle not initialized") }
+        if to == 0 || room == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_receive", 1251, c"i2c receive buffer or size invalid") }
+        let ops = Ops { words: [0; 64] }
+        put_read(mut ops, 0, to, room)
+        transact(device, ops, 4, ms, c"i2c_master_receive", 1261)
+    }
+}
+
+/// Asks whether a device answers to `address`: a start, the address and a stop.
+@export("i2c_master_probe")
+@overflow(wrap)
+pub fn probe(master: u32, address: u16, ms: i32) -> i32 {
+    provide { std.Unsafe, Shared, Hal, Driver, Queue, idf.Cpu, idf.Semaphore, idf.Log } {
+        if master == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_probe", 1270, c"i2c handle not initialized") }
+        let ticks = ticks_of(ms)
+        if idf.Semaphore.take(get(master, LOCK), ticks) != idf.TRUE { return TIMEOUT }
+        let bus = get(master, BUS)
+        rewind(master)
+        set(master, DONE, 0)
+        set_status(master, IDLE)
+        set(master, QUIET, 1)
+        let ops = Ops { words: [0; 64] }
+        put_op(mut ops, 0, RESTART, 0, 0)
+        put_op(mut ops, 1, STOP, 0, 0)
+        copy_ops(master + OWN_OPS, ops, 2)
+        set(master, ADDRESS, address.to_u32())
+        set(master, OPS, master + OWN_OPS)
+        set(master, LEFT, 2)
+        // There is no device to ask for its speed, so 100 kHz, and 20 ms for one that holds the clock.
+        Hal.set_speed(bus + HAL, 100_000, get(bus, CLOCK), get(bus, CLOCK_HERTZ))
+        reset_fifos(bus)
+        idf.reg_set(reg(bus, REG_INTR_ENABLE), INTR_MASTER)
+        Hal.set_wait(bus + HAL, 20_000, get(bus, CLOCK_HERTZ))
+        send_all(master, ticks)
+        let result = idf.OK
+        if status(master) == ACK_ERROR {
+            result = idf.NOT_FOUND
+        } else if status(master) == TIMED_OUT {
+            idf.log_error(c"i2c.master", c"probe device timeout. Please check if xfer_timeout_ms and pull-ups are correctly set up")
+            result = TIMEOUT
+        }
+        set_status(master, COMPLETE)
+        set(master, QUIET, 0)
+        idf.reg_clear(reg(bus, REG_INTR_ENABLE), INTR_MASTER)
+        let _ = idf.give(get(master, LOCK))
+        result
+    }
+}
+
+/// Runs a list of the user's own operations: `i2c_operation_job_t`s, 16 bytes each, with a command, a
+/// one-byte flag, the bytes and how many.
+@export("i2c_master_execute_defined_operations")
+@overflow(wrap)
+pub fn execute_defined_operations(device: u32, jobs: u32, count: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Shared, Hal, Driver, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_execute_defined_operations", 1326, c"i2c handle not initialized") }
+        if jobs == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_execute_defined_operations", 1327, c"i2c operation pointer is invalid") }
+        if count > MOST_OPS { return refuse(idf.INVALID_ARG, c"i2c_master_execute_defined_operations", 1328, c"i2c command list cannot contain so many commands") }
+        let ops = Ops { words: [0; 64] }
+        for i in 0..count {
+            let job = jobs + 16 * i
+            let kind = idf.load(job)
+            if kind == 0 {
+                put_op(mut ops, i, RESTART, 0, 0)
+            } else if kind == 1 {
+                put_op(mut ops, i, WRITE | (if idf.load_u8(job + 4) != 0 { CHECK_ACK } else { 0 }), get(job, 8), get(job, 12))
+            } else if kind == 2 {
+                let nack = idf.load_u8(job + 4) & 1 != 0
+                put_op(mut ops, i, READ | (if nack { SEND_NACK } else { 0 }), get(job, 8), get(job, 12))
+                if i + 1 < count && idf.load(job + 16) == 3 && idf.load_u8(job + 4) != 1 {
+                    idf.log_error(c"i2c.master", c"ack_value must be NACK (1) when the next command of READ is STOP.")
+                    return idf.INVALID_ARG
+                }
+            } else if kind == 3 {
+                put_op(mut ops, i, STOP, 0, 0)
+            } else {
+                idf.log_error(c"i2c.master", c"Invalid command.")
+                return idf.INVALID_ARG
+            }
+        }
+        transact(device, ops, count, ms, c"i2c_master_execute_defined_operations", 1366)
+    }
+}
+
+@export("i2c_master_register_event_callbacks")
+pub fn register_event_callbacks(device: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_register_event_callbacks", 1375, c"i2c handle not initialized") }
+        if get(get(device, MASTER), ASYNC) == 0 {
+            idf.log_error(c"i2c.master", c"I2C transaction queue is not initialized, so you can't use callback here, please resister the bus again with trans_queue_depth != 0")
+            return idf.INVALID_STATE
+        }
+        let on_done = idf.load(callbacks)
+        if sdkconfig.I2C_ISR_IRAM_SAFE != 0 {
+            if on_done != 0 && !idf.in_iram(on_done) { return refuse(idf.INVALID_ARG, c"i2c_master_register_event_callbacks", 1384, c"i2c trans done callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"i2c_master_register_event_callbacks", 1387, c"user context not in internal RAM") }
+        }
+        set(device, ON_DONE, on_done)
+        set(device, USER, user)
+        idf.OK
+    }
+}
+
+@export("i2c_master_bus_wait_all_done")
+@overflow(wrap)
+pub fn bus_wait_all_done(master: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Queue, idf.Log } {
+        if master == 0 { return refuse(idf.INVALID_ARG, c"i2c_master_bus_wait_all_done", 1398, c"invalid argument") }
+        let ticks = if ms < 0 { idf.FOREVER } else { ticks_of(ms) }
+        for i in 0..get(master, IN_FLIGHT) {
+            let t = Transaction { address: 0, ops: 0, count: 0 }
+            if Queue.receive(get(master, FINISHED), mut t, ticks) != idf.TRUE { return refuse(TIMEOUT, c"i2c_master_bus_wait_all_done", 1404, c"flush timeout") }
+            if Queue.send(get(master, READY), t, 0, 0) != idf.TRUE { return refuse(idf.INVALID_STATE, c"i2c_master_bus_wait_all_done", 1406, c"ready queue full") }
+            set(master, IN_FLIGHT, get(master, IN_FLIGHT) - 1)
+        }
+        idf.OK
+    }
+}
+
+pub fn root() {}
