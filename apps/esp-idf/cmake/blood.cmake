@@ -19,15 +19,17 @@ foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
 endforeach()
 
 # blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
-#               [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...])
+#               [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
+#               [RENAME <exported name>=<C name>...])
 #
 # Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
 # uses. Each CONFIG option reaches the package as a constant of namespace sdkconfig: 0 or 1 for a
 # switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
+# RENAME gives a symbol the C name Blood's compiler does not let a file export.
 function(blood_replace)
-    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG;WITHOUT;ALIASES" ${ARGN})
+    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;CONFIG;WITHOUT;ALIASES;RENAME" ${ARGN})
     idf_component_get_property(lib ${arg_COMPONENT} COMPONENT_LIB)
     if(NOT TARGET ${lib})
         message(STATUS "Blood: ${arg_COMPONENT} is not in this app, so ${arg_OBJECT} stays out")
@@ -107,6 +109,11 @@ function(blood_replace)
         set(opt s)
     endif()
 
+    set(renames)
+    foreach(rename ${arg_RENAME})
+        list(APPEND renames --redefine-sym ${rename})
+    endforeach()
+
     set(object ${stage}/${arg_OBJECT}.blood.o)
     # One relocatable object: the port, and the parts of Blood's library and runtime it uses, with every
     # name but its exports made local. Its COMDAT groups have done their work by then, and gcc's objects have
@@ -117,7 +124,7 @@ function(blood_replace)
         COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
         COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
-        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${aliases} ${object}
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${aliases} ${renames} ${object}
         DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package
         COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"

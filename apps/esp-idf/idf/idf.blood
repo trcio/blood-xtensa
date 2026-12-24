@@ -26,11 +26,14 @@ pub extern service Libc {
     fn malloc(bytes: u32) -> u32 = "malloc";
     /// `calloc(n, bytes)`, by the capability call it makes: Blood's own `calloc` is a 16-byte aligned one.
     fn calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
+    /// `calloc(1, bytes)` as `calloc` does it, through newlib's reentrant form, which ignores `reent`.
+    fn calloc_r(reent: u32, n: u32, bytes: u32) -> u32 = "_calloc_r";
     fn free(p: u32) = "free";
 }
 
 pub extern service Cpu {
     @asm("rsr.prid %0") fn prid() -> u32;
+    @asm("rsr.ps %0") fn ps() -> u32;
     @asm("memw") fn memw();
     @asm("memw ; mov %0, %3 ; wsr.scompare1 %2 ; s32c1i %0, %1, 0 ; memw") fn compare_and_swap(at: u32, expected: u32, desired: u32) -> u32;
 }
@@ -82,6 +85,19 @@ pub fn store(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u32>.fro
 pub fn load_i32(at: u32) -> i32 needs { std.Unsafe } { std.ffi.Ptr<i32>.from_raw(at.to_u64()).read_unchecked() }
 @inline
 pub fn store_i32(at: u32, value: i32) needs { std.Unsafe } { std.ffi.MutPtr<i32>.from_raw(at.to_u64()).write_unchecked(value) }
+@inline
+pub fn load_u8(at: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u8>.from_raw(at.to_u64()).read_unchecked().to_u32() }
+@inline @overflow(wrap)
+pub fn store_u8(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw(at.to_u64()).write_unchecked(value.to_u8()) }
+
+/// A 64-bit integer, as gcc reads and writes one: two words, low first.
+@inline @overflow(wrap)
+pub fn load_i64(at: u32) -> i64 needs { std.Unsafe } { (load(at).to_u64() | load(at + 4).to_u64() << 32).to_i64() }
+@inline @overflow(wrap)
+pub fn store_i64(at: u32, value: i64) needs { std.Unsafe } {
+    store(at, value.to_u32())
+    store(at + 4, (value >> 32).to_u32())
+}
 
 /// A peripheral register, read or written whole.
 @inline
@@ -159,9 +175,12 @@ pub extern service Log {
     fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, n: u32) = "esp_log_write";
 }
 
-/// `ESP_LOG_ERROR` and `ESP_LOG_INFO`.
+/// `ESP_LOG_ERROR`, `ESP_LOG_WARN`, `ESP_LOG_INFO`, `ESP_LOG_DEBUG` and `ESP_LOG_VERBOSE`.
 pub const ERROR: u32 = 1
+pub const WARN: u32 = 2
 pub const INFO: u32 = 3
+pub const DEBUG: u32 = 4
+pub const VERBOSE: u32 = 5
 
 /// What `ESP_RETURN_ON_FALSE` does when its condition is false, short of returning.
 @cold
@@ -200,6 +219,10 @@ pub fn exit(mux: u32) needs { Rtos } { Rtos.critical_exit(mux) }
 @inline
 pub fn core_id() -> u32 needs { Cpu } { (Cpu.prid() >> 13) & 1 }
 
+/// `xPortCanYield()`: whether this runs where a task switch can, not in an interrupt or with any masked.
+@inline
+pub fn can_yield() -> bool needs { Cpu } { Cpu.ps() & 15 == 0 }
+
 /// `atomic_compare_exchange_strong` on a word in internal RAM: whether the word was `expected`, and is
 /// now `desired`. [[atomic_load]] and [[atomic_store]] are `atomic_load` and `atomic_store`. They are the
 /// instructions gcc writes for an `_Atomic int`, in line, so that code in IRAM may use them.
@@ -218,6 +241,58 @@ pub fn atomic_store(at: u32, value: u32) needs { std.Unsafe, Cpu } {
     store(at, value)
     Cpu.memw()
 }
+
+/// newlib's `errno`, and the error numbers POSIX functions answer with.
+pub extern service Errno { fn location() -> u32 = "__errno"; }
+
+pub const EPERM: i32 = 1
+pub const ENOENT: i32 = 2
+pub const ESRCH: i32 = 3
+pub const EBADF: i32 = 9
+pub const EAGAIN: i32 = 11
+pub const ENOMEM: i32 = 12
+pub const EBUSY: i32 = 16
+pub const EINVAL: i32 = 22
+pub const ENOSPC: i32 = 28
+pub const EDEADLK: i32 = 45
+pub const ENOSYS: i32 = 88
+pub const ETIMEDOUT: i32 = 116
+
+/// `errno = code; return -1;`
+@inline
+pub fn fails(code: i32) -> i32 needs { std.Unsafe, Errno } {
+    store_i32(Errno.location(), code)
+    -1
+}
+
+/// FreeRTOS semaphores and mutexes, by the functions `semphr.h`'s macros call.
+pub extern service Semaphore {
+    fn take(semaphore: u32, ticks: u32) -> i32 = "xQueueSemaphoreTake";
+    fn give_item(semaphore: u32, item: u32, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn take_recursive(mutex: u32, ticks: u32) -> i32 = "xQueueTakeMutexRecursive";
+    fn give_recursive(mutex: u32) -> i32 = "xQueueGiveMutexRecursive";
+    fn create_mutex(kind: u8) -> u32 = "xQueueCreateMutex";
+    fn create_counting(most: u32, first: u32) -> u32 = "xQueueCreateCountingSemaphore";
+    fn holder(mutex: u32) -> u32 = "xQueueGetMutexHolder";
+    fn count(semaphore: u32) -> u32 = "uxQueueMessagesWaiting";
+    fn delete(semaphore: u32) = "vQueueDelete";
+}
+
+/// `queueQUEUE_TYPE_MUTEX` and `queueQUEUE_TYPE_RECURSIVE_MUTEX`.
+pub const MUTEX: u8 = 1
+pub const RECURSIVE_MUTEX: u8 = 4
+
+/// `portMAX_DELAY`.
+pub const FOREVER: u32 = 0xFFFF_FFFF
+
+/// `xSemaphoreGive`.
+@inline
+pub fn give(semaphore: u32) -> i32 needs { Semaphore } { Semaphore.give_item(semaphore, 0, 0, 0) }
+
+/// Milliseconds as ticks of `period` milliseconds (`portTICK_PERIOD_MS`), rounded up, and one more: a wait
+/// of `n` ticks ends at the `n`th tick from now, so it can be up to one tick short.
+@inline @overflow(wrap)
+pub fn ticks_for(ms: i32, period: u32) -> u32 { (ms.to_u32() + period - 1) / period + 1 }
 
 /// `esp_ptr_in_iram` and `esp_ptr_internal`.
 @inline
