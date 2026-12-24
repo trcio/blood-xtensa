@@ -1,0 +1,177 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/esp_ipc.c.
+
+/// Calls of a function on a chosen core: every function `components/esp_system/esp_ipc.c` exports, and the
+/// constructor that starts the task each core runs them in.
+///
+/// A blocking caller holds the core's mutex, writes the call into its slot, wakes the task and waits for its
+/// word that the function has begun, or ended. `esp_ipc_call_nonblocking` has a slot of its own, which it
+/// claims with one atomic step, because it may run in an interrupt.
+namespace esp_ipc;
+
+priv const CORES: u32 = sdkconfig.FREERTOS_NUMBER_OF_CORES
+priv const TWO_CORES: bool = sdkconfig.FREERTOS_UNICORE == 0
+/// `CONFIG_ESP_IPC_USES_CALLERS_PRIORITY`: each core has its own lock, and its task runs a call at the
+/// caller's priority. Without it all calls take turns, at the highest priority.
+priv const CALLERS_PRIORITY: bool = sdkconfig.ESP_IPC_USES_CALLERS_PRIORITY != 0
+priv const TOP_PRIORITY: u32 = 24
+priv const STACK: u32 = sdkconfig.ESP_IPC_TASK_STACK_SIZE + (if sdkconfig.COMPILER_OPTIMIZATION_NONE != 0 { 0x100 } else { 0 })
+
+/// The words of [[Os.state]], one for each core of every kind: the core's task, its mutex, the semaphore it
+/// answers on, the call in its slot, and the call in its slot for callers that don't wait.
+priv const TASK: u32 = 0
+priv const MUTEX: u32 = 8
+priv const ANSWER: u32 = 16
+priv const FUNCTION: u32 = 24
+priv const ARGUMENT: u32 = 32
+priv const WAIT: u32 = 40
+priv const FREE_FUNCTION: u32 = 48
+priv const FREE_ARGUMENT: u32 = 56
+priv const FREE_READY: u32 = 64
+
+/// `esp_ipc_wait_t`.
+priv const FOR_START: u32 = 1
+priv const FOR_END: u32 = 2
+
+/// `taskSCHEDULER_RUNNING`, `eIncrement`, and `queueQUEUE_TYPE_BINARY_SEMAPHORE`.
+priv const RUNNING: i32 = 2
+priv const INCREMENT: u32 = 2
+priv const BINARY: u8 = 3
+
+/// A task's name, "ipc0" or "ipc1", as FreeRTOS copies it: the characters, then the end.
+@repr(C) @derive(Copy)
+pub struct Name { text: u32, end: u32 }
+/// "ipc0". One more in the last byte is one core up.
+priv const NAME: u32 = 0x3063_7069
+
+priv extern service Os {
+    @c_static("blood_ipc_state", init: [0; 18]) fn state() -> std.ffi.MutPtr<u32>;
+    /// What FreeRTOS keeps a semaphore in, for each core. `layout.c` has them: their size is an option's.
+    @c_symbol("blood_ipc_mutexes") fn mutexes() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_ipc_answers") fn answers() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_ipc_semaphore_bytes") fn semaphore_bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("ipc_task") fn entry() -> std.ffi.CFn<u64>;
+    /// `__attribute__((constructor))`.
+    @c_static("blood_ipc_constructor", init: ["esp_ipc_init"], section: ".ctors") fn constructor() -> std.ffi.MutPtr<u32>;
+    fn mutex_in(kind: u8, at: u32) -> u32 = "xQueueCreateMutexStatic";
+    fn semaphore_in(length: u32, item: u32, storage: u32, at: u32, kind: u8) -> u32 = "xQueueGenericCreateStatic";
+    fn create(entry: u32, name: Name, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 = "xTaskCreatePinnedToCore";
+    fn current() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn scheduler() -> i32 = "xTaskGetSchedulerState";
+    fn priority(task: u32) -> u32 = "uxTaskPriorityGet";
+    fn set_priority(task: u32, priority: u32) = "vTaskPrioritySet";
+    fn notify(task: u32, index: u32, value: u32, action: u32, previous: u32) -> i32 = "xTaskGenericNotify";
+    fn notify_isr(task: u32, index: u32, woken: u32) = "vTaskGenericNotifyGiveFromISR";
+    fn wait(index: u32, clear: i32, ticks: u32) -> u32 = "ulTaskGenericNotifyTake";
+    fn in_isr() -> i32 = "xPortInIsrContext";
+    /// The same in FreeRTOS's own kernel for more cores.
+    fn in_isr_smp() -> i32 = "xPortCheckIfInISR";
+    fn compare_and_set(at: u32, expected: u32, desired: u32) -> bool = "esp_cpu_compare_and_set";
+    fn isr_init() = "esp_ipc_isr_init";
+}
+
+priv extern service Callback { @indirect fn run(function: u64, arg: u32); }
+
+/// One of the words of [[Os.state]]. C's are `volatile`, or read after a call that LLVM can't see into.
+@inline @overflow(wrap)
+priv fn get(word: u32, core: u32) -> u32 needs { std.Unsafe, Os } { idf.reg_read(Os.state().raw().to_u32() + word + 4 * core) }
+@inline @overflow(wrap)
+priv fn set(word: u32, core: u32, value: u32) needs { std.Unsafe, Os } { idf.reg_write(Os.state().raw().to_u32() + word + 4 * core, value) }
+
+@inline
+priv fn wake(core: u32) needs { std.Unsafe, Os } { let _ = Os.notify(get(TASK, core), 0, 0, INCREMENT, 0) }
+
+/// The task of one core. It runs calls with the flash cache off, so `linker.lf` puts it in IRAM.
+@export("ipc_task")
+@overflow(wrap)
+pub fn task(core: u32) {
+    provide { std.Unsafe, Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        idf.check(core == idf.core_id(), c"esp_ipc.c", 58, c"ipc_task", c"cpuid == xPortGetCoreID()")
+        if sdkconfig.ESP_IPC_ISR_ENABLE != 0 { Os.isr_init() }
+        while true {
+            let _ = Os.wait(0, idf.TRUE, idf.FOREVER)
+            let free = get(FREE_FUNCTION, core)
+            if get(FREE_READY, core) != 0 && free != 0 {
+                provide { Callback } { Callback.run(free.to_u64(), get(FREE_ARGUMENT, core)) }
+                set(FREE_READY, core, 0)
+                set(FREE_FUNCTION, core, 0)
+            }
+            // The slot is read whole before the answer, which lets the next caller write it.
+            let function = if TWO_CORES { get(FUNCTION, core) } else { 0 }
+            if function != 0 {
+                let (arg, wait, answer) = (get(ARGUMENT, core), get(WAIT, core), get(ANSWER, core))
+                set(FUNCTION, core, 0)
+                if wait != FOR_START && wait != FOR_END { idf.Libc.abort() }
+                if wait == FOR_START { let _ = idf.give(answer) }
+                provide { Callback } { Callback.run(function.to_u64(), arg) }
+                if wait == FOR_END { let _ = idf.give(answer) }
+            }
+        }
+    }
+}
+
+/// Starts the tasks, before `app_main` and before the scheduler.
+@export("esp_ipc_init")
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Os, idf.Libc } {
+        let bytes = idf.load(Os.semaphore_bytes().raw().to_u32())
+        for core in 0..CORES {
+            set(MUTEX, core, Os.mutex_in(idf.MUTEX, Os.mutexes().raw().to_u32() + bytes * core))
+            set(ANSWER, core, Os.semaphore_in(1, 0, 0, Os.answers().raw().to_u32() + bytes * core, BINARY))
+            let made = Os.create(std.ffi.CFn.raw(Os.entry()).to_u32(), Name { text: NAME + (core << 24), end: 0 }, STACK, core, TOP_PRIORITY, Os.state().raw().to_u32() + TASK + 4 * core, core)
+            idf.check(made == idf.TRUE, c"esp_ipc.c", 123, c"esp_ipc_init", c"res == pdTRUE")
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn call_and_wait(core: u32, function: u32, arg: u32, wait: u32) -> i32 needs { std.Unsafe, Os, idf.Semaphore } {
+    if core >= CORES { return idf.INVALID_ARG }
+    if get(TASK, core) == 0 || Os.scheduler() != RUNNING { return idf.INVALID_STATE }
+    let lock = if CALLERS_PRIORITY { core } else { 0 }
+    if CALLERS_PRIORITY {
+        let own = Os.priority(Os.current())
+        // Raised before the wait too: whoever holds the mutex waits for this task, at a lower priority.
+        if Os.priority(get(TASK, core)) < own { Os.set_priority(get(TASK, core), own) }
+        let _ = idf.Semaphore.take(get(MUTEX, lock), idf.FOREVER)
+        Os.set_priority(get(TASK, core), own)
+    } else { let _ = idf.Semaphore.take(get(MUTEX, lock), idf.FOREVER) }
+    set(ARGUMENT, core, arg)
+    set(WAIT, core, wait)
+    // Last: the task takes the call once the function is there.
+    set(FUNCTION, core, function)
+    wake(core)
+    let _ = idf.Semaphore.take(get(ANSWER, core), idf.FOREVER)
+    let _ = idf.give(get(MUTEX, lock))
+    idf.OK
+}
+
+@export("esp_ipc_call")
+pub fn call(core: u32, function: u32, arg: u32) -> i32 { provide { std.Unsafe, Os, idf.Semaphore } { call_and_wait(core, function, arg, FOR_START) } }
+
+@export("esp_ipc_call_blocking")
+pub fn call_blocking(core: u32, function: u32, arg: u32) -> i32 { provide { std.Unsafe, Os, idf.Semaphore } { call_and_wait(core, function, arg, FOR_END) } }
+
+@export("esp_ipc_call_nonblocking")
+@overflow(wrap)
+pub fn call_nonblocking(core: u32, function: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Cpu } {
+        if core >= CORES || get(TASK, core) == 0 { return idf.INVALID_ARG }
+        if core == idf.core_id() && Os.scheduler() != RUNNING { return idf.INVALID_STATE }
+        // `ESP_FAIL`: the last call is not done yet.
+        if !Os.compare_and_set(Os.state().raw().to_u32() + FREE_FUNCTION + 4 * core, 0, function) { return -1 }
+        set(FREE_ARGUMENT, core, arg)
+        set(FREE_READY, core, 1)
+        if (if sdkconfig.FREERTOS_SMP != 0 { Os.in_isr_smp() } else { Os.in_isr() }) != 0 { Os.notify_isr(get(TASK, core), 0, 0) } else {
+            if CALLERS_PRIORITY { Os.set_priority(get(TASK, core), TOP_PRIORITY) }
+            wake(core)
+        }
+        idf.OK
+    }
+}
+
+pub fn root() {}

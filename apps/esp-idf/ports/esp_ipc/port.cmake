@@ -1,0 +1,7 @@
+if(CONFIG_FREERTOS_UNICORE AND NOT CONFIG_APPTRACE_GCOV_ENABLE)
+    message(STATUS "Blood: esp_ipc.c is empty with one core, so esp_ipc stays out")
+else()
+    blood_replace(COMPONENT esp_system OBJECT esp_ipc SOURCES esp_ipc.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+                  CONFIG FREERTOS_NUMBER_OF_CORES FREERTOS_UNICORE FREERTOS_SMP ESP_IPC_USES_CALLERS_PRIORITY ESP_IPC_ISR_ENABLE
+                         ESP_IPC_TASK_STACK_SIZE COMPILER_OPTIMIZATION_NONE)
+endif()

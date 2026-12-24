@@ -1,0 +1,2 @@
+/// `components/esp_system/esp_ipc.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_ipc", entry: "esp_ipc.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

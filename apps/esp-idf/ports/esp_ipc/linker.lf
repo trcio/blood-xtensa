@@ -1,0 +1,6 @@
+# esp_ipc.c marks its task IRAM_ATTR.
+[mapping:blood_esp_ipc]
+archive: libesp_system.a
+entries:
+    if FREERTOS_UNICORE = n:
+        esp_ipc: ipc_task (noflash)
