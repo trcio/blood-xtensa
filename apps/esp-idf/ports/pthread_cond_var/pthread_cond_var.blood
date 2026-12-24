@@ -1,0 +1,237 @@
+// SPDX-FileCopyrightText: 2017-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/pthread/pthread_cond_var.c.
+
+/// POSIX condition variables: every function `components/pthread/pthread_cond_var.c` exports.
+///
+/// A `pthread_cond_t` is one word, the address of a lock and a queue of waiters. Each waiter lives on its
+/// own task's stack, with the FreeRTOS semaphore it sleeps on. `layout.c` holds C's compiler to the types
+/// and constants below.
+namespace pthread_cond_var;
+
+/// `esp_pthread_cond_t`, by byte offset: a newlib lock, then a `TAILQ_HEAD`, the first waiter and the
+/// address of the last link.
+priv const LOCK: u32 = 0
+priv const FIRST: u32 = 4
+priv const LAST: u32 = 8
+priv const BYTES: u32 = 12
+
+/// What C calls `esp_pthread_cond_waiter_t`, one per waiting task: the FreeRTOS semaphore it sleeps on,
+/// then a `TAILQ_ENTRY`, the next waiter and the address of the link that names this one. A static
+/// semaphore's handle is the address of its memory, so the semaphore comes first here and one address
+/// serves for both.
+///
+/// The memory is a `StaticSemaphore_t` with every FreeRTOS option on that makes one bigger, 8 words more
+/// than with none: an array's length here is a literal, and cannot follow `sdkconfig`.
+@repr(C)
+pub struct Waiter { semaphore: [u32; 29], next: u32, link: u32 }
+priv const NEXT: u32 = 4 * 29
+priv const LINK: u32 = NEXT + 4
+
+/// `PTHREAD_COND_INITIALIZER`: a condition variable its first user makes.
+priv const NOT_MADE: u32 = 0xFFFF_FFFF
+priv const TICK_MS: u32 = 1000 / sdkconfig.FREERTOS_HZ
+
+/// `struct timeval`.
+@repr(C) @derive(Copy)
+pub struct Timeval { sec: i64, usec: i32 }
+
+priv extern service Os {
+    @c_symbol("pthread_lazy_init_lock") fn lazy_lock() -> std.ffi.Ptr<u32>;
+    fn lock_init(lock: u32) = "_lock_init_recursive";
+    fn lock_close(lock: u32) = "_lock_close_recursive";
+    fn lock(lock: u32) = "_lock_acquire_recursive";
+    fn unlock(lock: u32) = "_lock_release_recursive";
+    fn mutex_lock(mutex: u32) -> i32 = "pthread_mutex_lock";
+    fn mutex_unlock(mutex: u32) -> i32 = "pthread_mutex_unlock";
+    /// Makes the semaphore in the waiter, and answers the address of both.
+    fn semaphore_in(most: u32, first: u32, mut waiter: Waiter) -> u32 = "xQueueCreateCountingSemaphoreStatic";
+    fn semaphore_out(mut waiter: Waiter) = "vQueueDelete";
+    fn now(mut at: Timeval, zone: u32) -> i32 = "gettimeofday";
+    fn warn(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, attributes: u32) = "esp_log_write";
+}
+
+@overflow(wrap)
+priv fn make(cond: u32) -> i32 needs { std.Unsafe, Os, idf.Libc } {
+    let cv = idf.Libc.calloc_r(0, 1, BYTES)
+    if cv == 0 { return idf.ENOMEM }
+    Os.lock_init(cv + LOCK)
+    idf.store(cv + FIRST, 0)
+    idf.store(cv + LAST, cv + FIRST)
+    idf.store(cond, cv)
+    0
+}
+
+/// Makes a statically initialized condition variable on first use. An error number, or 0.
+priv fn made(cond: u32) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Rtos } {
+    if cond == 0 || idf.load(cond) == 0 { return idf.EINVAL }
+    if idf.load(cond) != NOT_MADE { return 0 }
+    let mux = Os.lazy_lock().raw().to_u32()
+    idf.enter(mux)
+    let failed = if idf.load(cond) == NOT_MADE { make(cond) } else { 0 }
+    idf.exit(mux)
+    failed
+}
+
+@export("pthread_cond_signal")
+@overflow(wrap)
+pub fn signal(cond: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Rtos, idf.Semaphore } {
+        let failed = made(cond)
+        if failed != 0 { return failed }
+        let cv = idf.load(cond)
+        Os.lock(cv + LOCK)
+        let waiter = idf.load(cv + FIRST)
+        if waiter != 0 { let _ = idf.give(waiter) }
+        Os.unlock(cv + LOCK)
+        0
+    }
+}
+
+@export("pthread_cond_broadcast")
+@overflow(wrap)
+pub fn broadcast(cond: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Rtos, idf.Semaphore } {
+        let failed = made(cond)
+        if failed != 0 { return failed }
+        let cv = idf.load(cond)
+        Os.lock(cv + LOCK)
+        let waiter = idf.load(cv + FIRST)
+        while waiter != 0 {
+            let _ = idf.give(waiter)
+            waiter = idf.load(waiter + NEXT)
+        }
+        Os.unlock(cv + LOCK)
+        0
+    }
+}
+
+/// Ticks from now until the `struct timespec` at `until`, at least one more than that long; none once it
+/// has passed.
+@overflow(wrap)
+priv fn ticks_until(until: u32) -> u32 needs { std.Unsafe, Os } {
+    let now = Timeval { sec: 0, usec: 0 }
+    let _ = Os.now(mut now, 0)
+    let sec = idf.load_i64(until)
+    let usec = (idf.load_i32(until + 8) + 999) / 1000
+    if sec < now.sec || sec == now.sec && usec < now.usec { return 0 }
+    let (left, left_us) = (sec - now.sec, usec - now.usec)
+    if left_us < 0 {
+        left -= 1
+        left_us += 1000000
+    }
+    // C keeps the milliseconds in a 32-bit `long`, and takes one that wrapped below zero for the past.
+    let ms = (left * 1000).to_i32() + (left_us + 999) / 1000
+    if ms <= 0 { 0 } else { idf.ticks_for(ms, TICK_MS) }
+}
+
+/// Lets go of `mutex` and sleeps until signalled, or until `until` unless that is null.
+@overflow(wrap)
+priv fn sleep(cond: u32, mutex: u32, until: u32) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Rtos, idf.Semaphore } {
+    let failed = made(cond)
+    if failed != 0 { return failed }
+    let cv = idf.load(cond)
+    let ticks = if until == 0 { idf.FOREVER } else { ticks_until(until) }
+    if ticks == 0 { return idf.ETIMEDOUT }
+
+    let waiter = Waiter { semaphore: [0; 29], next: 0, link: 0 }
+    let own = Os.semaphore_in(1, 0, mut waiter)
+
+    Os.lock(cv + LOCK)
+    let link = idf.load(cv + LAST)
+    idf.store(own + NEXT, 0)
+    idf.store(own + LINK, link)
+    idf.store(link, own)
+    idf.store(cv + LAST, own + NEXT)
+    Os.unlock(cv + LOCK)
+    let _ = Os.mutex_unlock(mutex)
+
+    let woken = idf.Semaphore.take(own, ticks) == idf.TRUE
+
+    Os.lock(cv + LOCK)
+    let next = idf.load(own + NEXT)
+    let before = idf.load(own + LINK)
+    idf.store(if next != 0 { next + LINK } else { cv + LAST }, before)
+    idf.store(before, next)
+    Os.unlock(cv + LOCK)
+    Os.semaphore_out(mut waiter)
+    let _ = Os.mutex_lock(mutex)
+    if woken { 0 } else { idf.ETIMEDOUT }
+}
+
+@export("pthread_cond_wait")
+pub fn wait(cond: u32, mutex: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Rtos, idf.Semaphore } { sleep(cond, mutex, 0) }
+}
+
+@export("pthread_cond_timedwait")
+pub fn timed_wait(cond: u32, mutex: u32, until: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Rtos, idf.Semaphore } { sleep(cond, mutex, until) }
+}
+
+@export("pthread_cond_init")
+pub fn init(cond: u32, _attributes: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc } { if cond == 0 { idf.EINVAL } else { make(cond) } }
+}
+
+@export("pthread_cond_destroy")
+@overflow(wrap)
+pub fn destroy(cond: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        if cond == 0 || idf.load(cond) == 0 { return idf.EINVAL }
+        let cv = idf.load(cond)
+        if cv == NOT_MADE { return 0 }
+        Os.lock(cv + LOCK)
+        let busy = idf.load(cv + FIRST) != 0
+        Os.unlock(cv + LOCK)
+        if busy { return idf.EBUSY }
+        idf.store(cond, 0)
+        Os.lock_close(cv + LOCK)
+        idf.Libc.free(cv)
+        0
+    }
+}
+
+// The attribute functions are here so that code naming them links. None does anything.
+
+/// Always inlined, so that `func` is a literal wherever it is used: a `CStr` that could be null is checked,
+/// and the check's text takes 208 bytes of RAM.
+@inline(always)
+priv fn not_yet(func: std.ffi.CStr, attributes: u32) -> i32 needs { Os, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s not yet implemented (%p)\u{1b}[0m\n" } else { c"W (%lu) %s: %s not yet implemented (%p)\n" }
+        Os.warn(idf.WARN, c"esp_pthread", format, idf.Log.timestamp(), c"esp_pthread", func, attributes)
+    }
+    idf.ENOSYS
+}
+
+@export("pthread_condattr_init")
+pub fn attributes_init(at: u32) -> i32 { provide { Os, idf.Log } { not_yet(c"pthread_condattr_init", at) } }
+@export("pthread_condattr_destroy")
+pub fn attributes_destroy(at: u32) -> i32 { provide { Os, idf.Log } { not_yet(c"pthread_condattr_destroy", at) } }
+@export("pthread_condattr_getpshared")
+pub fn attributes_shared(at: u32, _out: u32) -> i32 { provide { Os, idf.Log } { not_yet(c"pthread_condattr_getpshared", at) } }
+@export("pthread_condattr_setpshared")
+pub fn attributes_set_shared(at: u32, _shared: i32) -> i32 { provide { Os, idf.Log } { not_yet(c"pthread_condattr_setpshared", at) } }
+@export("pthread_condattr_getclock")
+pub fn attributes_clock(at: u32, _out: u32) -> i32 { provide { Os, idf.Log } { not_yet(c"pthread_condattr_getclock", at) } }
+
+/// Refuses in the log, yet answers 0: newlib's own did, and code depends on it.
+@export("pthread_condattr_setclock")
+pub fn attributes_set_clock(_at: u32, _clock: u32) -> i32 {
+    provide { Os, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+            let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s: not yet supported!\u{1b}[0m\n" } else { c"W (%lu) %s: %s: not yet supported!\n" }
+            idf.Log.text(idf.WARN, c"esp_pthread", format, idf.Log.timestamp(), c"esp_pthread", c"pthread_condattr_setclock")
+        }
+        0
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object.
+@export("pthread_include_pthread_cond_var_impl")
+pub fn include() {}
+
+pub fn root() {}

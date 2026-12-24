@@ -1,0 +1,2 @@
+/// `components/pthread/pthread_cond_var.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "pthread_cond_var", entry: "pthread_cond_var.root", ffi: Ffi { symbols: ["*", "@asm"] } }
