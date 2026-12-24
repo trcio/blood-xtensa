@@ -1,0 +1,4 @@
+# The cases start and stop the task watchdog themselves.
+CONFIG_ESP_TASK_WDT_INIT=n
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_EVENT_LOOP_PROFILING=y
