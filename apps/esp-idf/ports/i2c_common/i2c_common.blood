@@ -1,0 +1,300 @@
+// SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_i2c/i2c_common.c, with parts of
+// components/hal/esp32/include/hal/i2c_ll.h.
+
+/// What the I2C driver's master and slave halves share: every function
+/// `components/esp_driver_i2c/i2c_common.c` exports on the ESP32. A bus is `i2c_private.h`'s `i2c_bus_t`;
+/// `layout.c` holds gcc to the offsets below.
+namespace i2c_common;
+
+/// `i2c_bus_t`, by byte offset. `PULL_UP` is a `bool`.
+priv const PORT: u32 = 0
+priv const MUX: u32 = 8
+priv const HAL: u32 = 16
+priv const CLOCK: u32 = 20
+priv const CLOCK_HERTZ: u32 = 24
+priv const SDA: u32 = 28
+priv const SCL: u32 = 32
+priv const PULL_UP: u32 = 36
+priv const INTR: u32 = 40
+priv const PM_LOCK: u32 = 44
+priv const PM_NAME: u32 = 48
+priv const MODE: u32 = 48 + 16 * sdkconfig.PM_ENABLE
+priv const BYTES: u32 = MODE + 4
+
+priv const PORTS: u32 = 2
+priv const ANY_PORT: i32 = -1
+
+/// `I2C_MEM_ALLOC_CAPS`.
+priv const CAPS: u32 = if sdkconfig.I2C_ISR_IRAM_SAFE != 0 { 0x804 } else { 0x1000 }
+
+priv const CLOCK_APB: u32 = 4
+/// `esp_pm_lock_type_t`.
+priv const PM_APB_FREQ_MAX: u32 = 1
+priv const PM_NO_LIGHT_SLEEP: u32 = 2
+
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+priv const FUNCTION_GPIO: u32 = 2
+priv const ALWAYS_LOW: u32 = 0x30
+
+/// `s_i2c_platform`: its lock, the two buses once there are any, and how many hold each.
+priv const BUSES: u32 = 4
+priv const HOLDERS: u32 = 12
+
+priv extern service Data {
+    @c_static("blood_i2c_platform", init: [0; 5]) fn platform() -> std.ffi.MutPtr<u32>;
+    /// `i2c_periph_signal[port]`: six bytes, SDA out and in, SCL out and in, a pad function and the interrupt.
+    @c_symbol("i2c_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+}
+priv const SDA_OUT: u32 = 0
+priv const SDA_IN: u32 = 1
+priv const SCL_OUT: u32 = 2
+priv const SCL_IN: u32 = 3
+
+priv extern service Driver {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    /// `DPORT_READ_PERI_REG` with both cores running.
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn hal_init(hal: u32, port: u32) = "_i2c_hal_init";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn clock_hertz(source: u32, precision: u32, out: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn pm_create(kind: u32, arg: i32, name: u32, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn name(to: u32, format: std.ffi.CStr, ...port: u32) -> i32 = "sprintf";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn new_bus(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, port: u32, at: u32) = "esp_log_write";
+    fn conflict(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, now: u32, asked: u32) = "esp_log_write";
+}
+
+priv extern service Pin {
+    fn set_level(pad: u32, level: u32) -> i32 = "gpio_set_level";
+    fn input_on(pad: u32) -> i32 = "gpio_input_enable";
+    fn output_off(pad: u32) -> i32 = "gpio_output_disable";
+    fn open_drain_on(pad: u32) -> i32 = "gpio_od_enable";
+    fn pull_up_on(pad: u32) -> i32 = "gpio_pullup_en";
+    fn pull_up_off(pad: u32) -> i32 = "gpio_pullup_dis";
+    fn pull_down_off(pad: u32) -> i32 = "gpio_pulldown_dis";
+    fn select(pad: u32, function: u32) -> i32 = "gpio_func_sel";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+}
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"i2c.common", func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn platform() -> u32 needs { Data } { Data.platform().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn signal(port: u32, which: u32) -> u32 needs { std.Unsafe, Data } { idf.load_u8(Data.signals().raw().to_u32() + 6 * port + which) }
+
+/// `i2c_ll_enable_bus_clock` inside `PERIPH_RCC_ATOMIC`, and on the way up `i2c_ll_reset_register`, which
+/// writes the whole reset register as C does.
+priv fn bus_clock(port: u32, on: bool) needs { std.Unsafe, Driver } {
+    let bit: u32 = if port == 0 { 1 << 7 } else { 1 << 18 }
+    Driver.rcc_enter()
+    let now = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(CLOCK_ENABLE) } else { Driver.dport_read(CLOCK_ENABLE) }
+    idf.reg_write(CLOCK_ENABLE, now & ~bit | (if on { bit } else { 0 }))
+    if on {
+        idf.reg_write(CLOCK_RESET, bit)
+        idf.reg_write(CLOCK_RESET, 0)
+    }
+    Driver.rcc_exit()
+}
+
+/// `s_i2c_bus_handle_acquire`, with the lock held. As in C, a bus there is no memory for is 0 with `ESP_OK`, and
+/// one that is taken is counted and handed out all the same, with an error.
+@overflow(wrap)
+priv fn take(port: u32, out: u32, mode: u32) -> i32 needs { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+    if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 { Driver.log_level(c"i2c.common", idf.DEBUG) }
+    let at = platform() + 4 * port
+    let bus = get(at, BUSES)
+    let taken = bus != 0
+    if taken {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: I2C bus id(%d) has already been acquired\u{1b}[0m\n" } else { c"E (%lu) %s: I2C bus id(%d) has already been acquired\n" }
+            idf.Log.number(idf.ERROR, c"i2c.common", format, idf.Log.timestamp(), c"i2c.common", port)
+        }
+    } else {
+        bus = idf.Libc.calloc(1, BYTES, CAPS)
+        if bus != 0 {
+            set(at, BUSES, bus)
+            set(bus, PORT, port)
+            set(bus, MUX, idf.MUX_FREE)
+            set(bus, MUX + 4, 0)
+            set(bus, MODE, mode)
+            bus_clock(port, true)
+            Driver.hal_init(bus + HAL, port)
+        }
+    }
+    if bus != 0 { set(at, HOLDERS, get(at, HOLDERS) + 1) }
+    if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 && !taken {
+        Driver.new_bus(idf.DEBUG, c"i2c.common", c"D (%lu) %s: new bus(%d) at %p\n", idf.Log.timestamp(), c"i2c.common", port, bus)
+    }
+    idf.store(out, bus)
+    if taken { idf.INVALID_STATE } else { idf.OK }
+}
+
+/// As in C, this does not check the port's number.
+@export("i2c_bus_occupied")
+@overflow(wrap)
+pub fn bus_occupied(port: u32) -> bool { provide { std.Unsafe, Data } { get(platform() + 4 * port, BUSES) != 0 } }
+
+/// Makes the bus of a port, or with -1 of the first free one.
+@export("i2c_acquire_bus_handle")
+@overflow(wrap)
+pub fn acquire_bus_handle(port: i32, out: u32, mode: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        Driver.lock(platform())
+        let wanted = port.to_u32()
+        if port == ANY_PORT {
+            wanted = PORTS
+            for i in 0..PORTS {
+                if get(platform() + 4 * i, BUSES) == 0 {
+                    wanted = i
+                    break
+                }
+            }
+            if wanted == PORTS {
+                idf.log_error(c"i2c.common", c"acquire bus failed, no free bus")
+                Driver.unlock(platform())
+                return idf.NOT_FOUND
+            }
+        }
+        let e = take(wanted, out, mode)
+        if e != idf.OK { idf.log_error(c"i2c.common", c"acquire bus failed") }
+        Driver.unlock(platform())
+        e
+    }
+}
+
+/// Lets go of a bus, and frees it when nobody else holds it. As in C, a failure to free its interrupt or its
+/// power lock leaves the platform's lock taken.
+@export("i2c_release_bus_handle")
+@overflow(wrap)
+pub fn release_bus_handle(bus: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        let port = get(bus, PORT)
+        let at = platform() + 4 * port
+        let gone = false
+        Driver.lock(platform())
+        if get(at, BUSES) != 0 {
+            set(at, HOLDERS, get(at, HOLDERS) - 1)
+            gone = get(at, HOLDERS) == 0
+            if gone {
+                set(at, BUSES, 0)
+                if get(bus, INTR) != 0 {
+                    let e = Driver.intr_free(get(bus, INTR))
+                    if e != idf.OK { return refuse(e, c"i2c_release_bus_handle", 210, c"delete interrupt service failed") }
+                }
+                if get(bus, PM_LOCK) != 0 {
+                    let e = Driver.pm_delete(get(bus, PM_LOCK))
+                    if e != idf.OK { return refuse(e, c"i2c_release_bus_handle", 213, c"delete pm_lock failed") }
+                }
+                bus_clock(port, false)
+                idf.Libc.free(bus)
+            }
+        }
+        Driver.unlock(platform())
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 && gone { idf.Log.number(idf.DEBUG, c"i2c.common", c"D (%lu) %s: delete bus %d\n", idf.Log.timestamp(), c"i2c.common", port) }
+        if get(at, HOLDERS) != 0 { return refuse(idf.INVALID_STATE, c"i2c_release_bus_handle", 247, c"Bus not freed entirely") }
+        idf.OK
+    }
+}
+
+@export("i2c_select_periph_clock")
+@overflow(wrap)
+pub fn select_periph_clock(bus: u32, source: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+        if bus == 0 { return refuse(idf.INVALID_ARG, c"i2c_select_periph_clock", 254, c"I2C empty controller handle") }
+        idf.enter_from_task(bus + MUX)
+        let now = get(bus, CLOCK)
+        if now == 0 { set(bus, CLOCK, source) }
+        idf.exit_from_task(bus + MUX)
+        if now != 0 && now != source {
+            if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): group clock conflict, already is %d but attempt to %d\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): group clock conflict, already is %d but attempt to %d\n" }
+                Driver.conflict(idf.ERROR, c"i2c.common", format, idf.Log.timestamp(), c"i2c.common", c"i2c_select_periph_clock", 265, now, source)
+            }
+            return idf.INVALID_STATE
+        }
+        // This writes the bus's rate only when it succeeds, which C does through a local.
+        let e = Driver.clock_hertz(source, 1, bus + CLOCK_HERTZ)
+        if e != idf.OK { return refuse(e, c"i2c_select_periph_clock", 277, c"i2c get clock frequency error") }
+        if sdkconfig.PM_ENABLE != 0 {
+            // The clock must neither stop nor change while the bus runs.
+            let _ = Driver.name(bus + PM_NAME, c"I2C_%d", get(bus, PORT))
+            let made = Driver.pm_create(if source == CLOCK_APB { PM_APB_FREQ_MAX } else { PM_NO_LIGHT_SLEEP }, 0, bus + PM_NAME, bus + PM_LOCK)
+            if made != idf.OK { return refuse(made, c"i2c_select_periph_clock", 309, c"create pm lock failed") }
+        }
+        if sdkconfig.I2C_ENABLE_DEBUG_LOG != 0 {
+            idf.Log.number(idf.DEBUG, c"i2c.common", c"D (%lu) %s: bus clock source frequency: %luhz\n", idf.Log.timestamp(), c"i2c.common", get(bus, CLOCK_HERTZ))
+        }
+        idf.OK
+    }
+}
+
+/// One of the two lines: open drain, high until somebody pulls it low, and its level read back.
+priv fn connect(pad: u32, pull_up: bool, out: u32, back: u32) -> i32 needs { Pin } {
+    let e = Pin.set_level(pad, 1)
+    if e != idf.OK { return e }
+    let _ = Pin.input_on(pad)
+    let _ = Pin.open_drain_on(pad)
+    let _ = if pull_up { Pin.pull_up_on(pad) } else { Pin.pull_up_off(pad) }
+    let _ = Pin.pull_down_off(pad)
+    let _ = Pin.select(pad, FUNCTION_GPIO)
+    Pin.connect_out(pad, out, false, false)
+    Pin.connect_in(pad, back, false)
+    idf.OK
+}
+
+@export("i2c_common_set_pins")
+@overflow(wrap)
+pub fn set_pins(bus: u32) -> i32 {
+    provide { std.Unsafe, Data, Pin, idf.Log } {
+        let port = get(bus, PORT)
+        let pull_up = idf.load_u8(bus + PULL_UP) != 0
+        let sda = connect(get(bus, SDA), pull_up, signal(port, SDA_OUT), signal(port, SDA_IN))
+        if sda != idf.OK {
+            let _ = refuse(sda, c"s_hp_i2c_pins_config", 322, c"i2c sda pin set level failed")
+            return refuse(sda, c"i2c_common_set_pins", 406, c"config i2c pins failed")
+        }
+        let scl = connect(get(bus, SCL), pull_up, signal(port, SCL_OUT), signal(port, SCL_IN))
+        if scl != idf.OK {
+            let _ = refuse(scl, c"s_hp_i2c_pins_config", 336, c"i2c scl pin set level failed")
+            return refuse(scl, c"i2c_common_set_pins", 406, c"config i2c pins failed")
+        }
+        idf.OK
+    }
+}
+
+/// Takes the two lines off their pads. The peripheral listens to a constant low instead.
+@export("i2c_common_deinit_pins")
+pub fn deinit_pins(bus: u32) -> i32 {
+    provide { std.Unsafe, Data, Pin, idf.Log } {
+        let port = get(bus, PORT)
+        let sda = Pin.output_off(get(bus, SDA))
+        if sda != idf.OK { return refuse(sda, c"i2c_common_deinit_pins", 422, c"disable i2c pins failed") }
+        Pin.connect_in(ALWAYS_LOW, signal(port, SDA_IN), false)
+        let scl = Pin.output_off(get(bus, SCL))
+        if scl != idf.OK { return refuse(scl, c"i2c_common_deinit_pins", 425, c"disable i2c pins failed") }
+        Pin.connect_in(ALWAYS_LOW, signal(port, SCL_IN), false)
+        idf.OK
+    }
+}
+
+pub fn root() {}

@@ -1,0 +1,2 @@
+blood_replace(COMPONENT esp_driver_i2c OBJECT i2c_common SOURCES i2c_common.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG PM_ENABLE I2C_ISR_IRAM_SAFE I2C_ENABLE_DEBUG_LOG)
