@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2018-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_event/esp_event_private.c.
+
+/// `esp_event_is_handler_registered`, all that `components/esp_event/esp_event_private.c` holds. Only
+/// `esp_event`'s tests call it.
+namespace esp_event_private;
+
+/// `esp_event_loop_instance_t`, and the four kinds of list node under it, by byte offset. `esp_event.blood`
+/// says how they hang together.
+priv const LOOP_MUTEX: u32 = 16
+priv const LOOP_NODES: u32 = 20
+priv const NODE_HANDLERS: u32 = 0
+priv const NODE_BASES: u32 = 4
+priv const NODE_NEXT: u32 = 8
+priv const BASE: u32 = 0
+priv const BASE_HANDLERS: u32 = 4
+priv const BASE_IDS: u32 = 8
+priv const BASE_NEXT: u32 = 12
+priv const ID: u32 = 0
+priv const ID_HANDLERS: u32 = 4
+priv const ID_NEXT: u32 = 8
+priv const HANDLER_CONTEXT: u32 = 0
+priv const HANDLER_NEXT: u32 = if sdkconfig.ESP_EVENT_LOOP_PROFILING != 0 { 16 } else { 4 }
+
+/// `ESP_EVENT_ANY_ID`. `ESP_EVENT_ANY_BASE` is 0.
+priv const ANY_ID: i32 = -1
+
+/// Whether the list of handlers that starts at `head` has `handler`.
+@overflow(wrap)
+priv fn listed(head: u32, handler: u32) -> bool needs { std.Unsafe } {
+    let at = idf.load(head)
+    while at != 0 {
+        if idf.load(idf.load(at + HANDLER_CONTEXT)) == handler { return true }
+        at = idf.load(at + HANDLER_NEXT)
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn registered(event_loop: u32, base: u32, id: i32, handler: u32) -> bool needs { std.Unsafe } {
+    let node = idf.load(event_loop + LOOP_NODES)
+    while node != 0 {
+        if base == 0 && id == ANY_ID && listed(node + NODE_HANDLERS, handler) { return true }
+        let at = idf.load(node + NODE_BASES)
+        while at != 0 {
+            if idf.load(at + BASE) == base {
+                if id == ANY_ID && listed(at + BASE_HANDLERS, handler) { return true }
+                let event = idf.load(at + BASE_IDS)
+                while event != 0 {
+                    if idf.load_i32(event + ID) == id && listed(event + ID_HANDLERS, handler) { return true }
+                    event = idf.load(event + ID_NEXT)
+                }
+            }
+            at = idf.load(at + BASE_NEXT)
+        }
+        node = idf.load(node + NODE_NEXT)
+    }
+    false
+}
+
+/// C gives the loop's mutex back at the end without having taken it, and so does this.
+@export("esp_event_is_handler_registered")
+@overflow(wrap)
+pub fn is_registered(event_loop: u32, base: u32, id: i32, handler: u32) -> bool {
+    provide { std.Unsafe, idf.Semaphore } {
+        let found = registered(event_loop, base, id, handler)
+        let _ = idf.give(idf.load(event_loop + LOOP_MUTEX))
+        found
+    }
+}
+
+pub fn root() {}
