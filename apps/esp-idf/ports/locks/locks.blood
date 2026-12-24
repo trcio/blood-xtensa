@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/newlib/locks.c.
+
+/// newlib's locks, on FreeRTOS mutexes: every function `components/newlib/locks.c` exports on the ESP32.
+///
+/// A lock is one word, the handle of a mutex. Until the scheduler runs, taking and giving one does
+/// nothing. The older `_lock_*` calls take the word's address, and make the mutex on first use if the word
+/// is still 0; the `__retarget_lock_*` calls, which newlib itself makes, take the handle.
+///
+/// C marks all of these `IRAM_ATTR`, and `linker.lf` puts them there. Every use of `malloc`'s lists and of
+/// `stdio` comes through here, so nothing in this file may allocate or lock through Blood's runtime. The
+/// helpers `linker.lf` names are never inlined, because ldgen refuses a name that is not in the object.
+///
+/// newlib names nine locks of its own, and IDF gives them two mutexes between them. One object with
+/// several names is beyond Blood's `@c_static`, so `layout.c` defines the two and their nine names.
+namespace locks;
+
+priv extern service Os {
+    @c_static("blood_lock_init_spinlock", init: [0xB33F_FFFF, 0]) fn making() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_common_mutex") fn common() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_common_recursive_mutex") fn common_recursive() -> std.ffi.Ptr<u32>;
+    /// The locks of the newlib 2.2.0 in the ESP32's ROM.
+    @c_symbol("__sfp_lock") fn rom_sfp() -> std.ffi.MutPtr<u32>;
+    @c_symbol("__sinit_lock") fn rom_sinit() -> std.ffi.MutPtr<u32>;
+    @c_symbol("__env_lock_object") fn rom_env() -> std.ffi.MutPtr<u32>;
+    @c_symbol("__tz_lock_object") fn rom_tz() -> std.ffi.MutPtr<u32>;
+    fn scheduler() -> i32 = "xTaskGetSchedulerState";
+    fn create_static(kind: u8, memory: u32) -> u32 = "xQueueCreateMutexStatic";
+    fn take_isr(mutex: u32, item: u32, mut woken: i32) -> i32 = "xQueueReceiveFromISR";
+    fn give_isr(mutex: u32, mut woken: i32) -> i32 = "xQueueGiveFromISR";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn abort() = "abort";
+}
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } {
+    if !ok { idf.Libc.assert_failed(c"locks.blood", 0, func, expr) }
+}
+
+/// Whether the scheduler has started: `xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED`.
+@inline(always)
+priv fn running() -> bool needs { Os } { Os.scheduler() != 1 }
+
+/// Makes the mutex for the lock at `lock`, unless another task got there first.
+@inline(never)
+priv fn make_lock(lock: u32, kind: u8) needs { std.Unsafe, Os, idf.Rtos, idf.Semaphore } {
+    let mux = Os.making().raw().to_u32()
+    idf.enter(mux)
+    if idf.load(lock) == 0 {
+        let mutex = idf.Semaphore.create_mutex(kind)
+        if mutex == 0 { Os.abort() }
+        idf.store(lock, mutex)
+    }
+    idf.exit(mux)
+}
+
+/// Deletes a mutex, which nobody may hold. The caller is in the critical section.
+@inline(always)
+priv fn delete(mutex: u32) needs { idf.Libc, idf.Semaphore } {
+    check(idf.Semaphore.holder(mutex) == 0, c"_lock_close", c"xSemaphoreGetMutexHolder(h) == NULL")
+    idf.Semaphore.delete(mutex)
+}
+
+/// Waits up to `ticks` for `mutex`. In an interrupt nothing can wait, so there a mutex that was to be
+/// waited for and is taken, or any recursive one, is the end of the program. 0, or -1 without the mutex.
+@inline(never)
+priv fn take_lock(mutex: u32, ticks: u32, kind: u8) -> i32 needs { Os, idf.Cpu, idf.Semaphore } {
+    if !running() { return 0 }
+    let taken: i32 = if idf.can_yield() {
+        if kind == idf.RECURSIVE_MUTEX { idf.Semaphore.take_recursive(mutex, ticks) } else { idf.Semaphore.take(mutex, ticks) }
+    } else {
+        if kind == idf.RECURSIVE_MUTEX { Os.abort() }
+        let woken: i32 = idf.FALSE
+        let got = Os.take_isr(mutex, 0, mut woken)
+        if got == idf.FALSE && ticks > 0 { Os.abort() }
+        if woken != idf.FALSE { Os.switch_after_isr() }
+        got
+    }
+    if taken == idf.TRUE { 0 } else { -1 }
+}
+
+/// [[take_lock]] for the lock at `lock`, made now if it never was.
+@inline(never)
+priv fn take_at(lock: u32, ticks: u32, kind: u8) -> i32 needs { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu, idf.Semaphore } {
+    let mutex = idf.load(lock)
+    if mutex == 0 {
+        if !running() { return 0 }
+        make_lock(lock, kind)
+        mutex = idf.load(lock)
+        check(mutex != 0, c"lock_acquire_generic", c"h != NULL")
+    }
+    take_lock(mutex, ticks, kind)
+}
+
+@inline(never)
+priv fn give_lock(mutex: u32, kind: u8) needs { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+    if !running() { return }
+    check(mutex != 0, c"lock_release_generic", c"h")
+    if idf.can_yield() {
+        let _ = if kind == idf.RECURSIVE_MUTEX { idf.Semaphore.give_recursive(mutex) } else { idf.give(mutex) }
+        return
+    }
+    if kind == idf.RECURSIVE_MUTEX { Os.abort() }
+    let woken: i32 = idf.FALSE
+    let _ = Os.give_isr(mutex, mut woken)
+    if woken != idf.FALSE { Os.switch_after_isr() }
+}
+
+@export("_lock_init")
+pub fn init(lock: u32) {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Semaphore } {
+        idf.store(lock, 0)
+        make_lock(lock, idf.MUTEX)
+    }
+}
+@export("_lock_init_recursive")
+pub fn init_recursive(lock: u32) {
+    provide { std.Unsafe, Os, idf.Rtos, idf.Semaphore } {
+        idf.store(lock, 0)
+        make_lock(lock, idf.RECURSIVE_MUTEX)
+    }
+}
+
+@inline(never)
+priv fn close_at(lock: u32) needs { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+    let mux = Os.making().raw().to_u32()
+    idf.enter(mux)
+    if idf.load(lock) != 0 {
+        delete(idf.load(lock))
+        idf.store(lock, 0)
+    }
+    idf.exit(mux)
+}
+
+@export("_lock_close")
+pub fn close(lock: u32) { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } { close_at(lock) } }
+@export("_lock_close_recursive")
+pub fn close_recursive(lock: u32) { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Semaphore } { close_at(lock) } }
+
+@export("_lock_acquire")
+pub fn acquire(lock: u32) { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu, idf.Semaphore } { let _ = take_at(lock, idf.FOREVER, idf.MUTEX) } }
+@export("_lock_acquire_recursive")
+pub fn acquire_recursive(lock: u32) { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu, idf.Semaphore } { let _ = take_at(lock, idf.FOREVER, idf.RECURSIVE_MUTEX) } }
+@export("_lock_try_acquire")
+pub fn try_acquire(lock: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu, idf.Semaphore } { take_at(lock, 0, idf.MUTEX) } }
+@export("_lock_try_acquire_recursive")
+pub fn try_acquire_recursive(lock: u32) -> i32 { provide { std.Unsafe, Os, idf.Rtos, idf.Libc, idf.Cpu, idf.Semaphore } { take_at(lock, 0, idf.RECURSIVE_MUTEX) } }
+@export("_lock_release")
+pub fn release(lock: u32) { provide { std.Unsafe, Os, idf.Libc, idf.Cpu, idf.Semaphore } { give_lock(idf.load(lock), idf.MUTEX) } }
+@export("_lock_release_recursive")
+pub fn release_recursive(lock: u32) { provide { std.Unsafe, Os, idf.Libc, idf.Cpu, idf.Semaphore } { give_lock(idf.load(lock), idf.RECURSIVE_MUTEX) } }
+
+@export("__retarget_lock_init")
+pub fn handle_init(lock: u32) { init(lock) }
+@export("__retarget_lock_init_recursive")
+pub fn handle_init_recursive(lock: u32) { init_recursive(lock) }
+
+@inline(never)
+priv fn close_handle(mutex: u32) needs { Os, idf.Rtos, idf.Libc, idf.Semaphore } {
+    let mux = Os.making().raw().to_u32()
+    idf.enter(mux)
+    if mutex != 0 { delete(mutex) }
+    idf.exit(mux)
+}
+
+@export("__retarget_lock_close")
+pub fn handle_close(mutex: u32) { provide { Os, idf.Rtos, idf.Libc, idf.Semaphore } { close_handle(mutex) } }
+@export("__retarget_lock_close_recursive")
+pub fn handle_close_recursive(mutex: u32) { provide { Os, idf.Rtos, idf.Libc, idf.Semaphore } { close_handle(mutex) } }
+
+@inline(always)
+priv fn check_lock(mutex: u32) needs { idf.Libc } { check(mutex != 0, c"check_lock_nonzero", c"lock != NULL && \"Uninitialized lock used\"") }
+
+@export("__retarget_lock_acquire")
+pub fn handle_acquire(mutex: u32) {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        let _ = take_lock(mutex, idf.FOREVER, idf.MUTEX)
+    }
+}
+@export("__retarget_lock_acquire_recursive")
+pub fn handle_acquire_recursive(mutex: u32) {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        let _ = take_lock(mutex, idf.FOREVER, idf.RECURSIVE_MUTEX)
+    }
+}
+@export("__retarget_lock_try_acquire")
+pub fn handle_try_acquire(mutex: u32) -> i32 {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        take_lock(mutex, 0, idf.MUTEX)
+    }
+}
+@export("__retarget_lock_try_acquire_recursive")
+pub fn handle_try_acquire_recursive(mutex: u32) -> i32 {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        take_lock(mutex, 0, idf.RECURSIVE_MUTEX)
+    }
+}
+@export("__retarget_lock_release")
+pub fn handle_release(mutex: u32) {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        give_lock(mutex, idf.MUTEX)
+    }
+}
+@export("__retarget_lock_release_recursive")
+pub fn handle_release_recursive(mutex: u32) {
+    provide { Os, idf.Libc, idf.Cpu, idf.Semaphore } {
+        check_lock(mutex)
+        give_lock(mutex, idf.RECURSIVE_MUTEX)
+    }
+}
+
+/// Makes the two mutexes behind newlib's own locks, and gives them to the newlib in ROM as well. A static
+/// mutex's handle is its address, which is what makes the nine names in `layout.c` handles.
+@export("esp_newlib_locks_init")
+pub fn start_up() {
+    provide { std.Unsafe, Os, idf.Libc } {
+        let common = Os.common().raw().to_u32()
+        let recursive = Os.common_recursive().raw().to_u32()
+        check(Os.create_static(idf.MUTEX, common) == common, c"esp_newlib_locks_init", c"handle == (SemaphoreHandle_t) &s_common_mutex")
+        check(Os.create_static(idf.RECURSIVE_MUTEX, recursive) == recursive, c"esp_newlib_locks_init", c"handle == (SemaphoreHandle_t) &s_common_recursive_mutex")
+        idf.store(Os.rom_sfp().raw().to_u32(), recursive)
+        idf.store(Os.rom_sinit().raw().to_u32(), recursive)
+        idf.store(Os.rom_env().raw().to_u32(), recursive)
+        idf.store(Os.rom_tz().raw().to_u32(), common)
+    }
+}
+
+pub fn root() {}

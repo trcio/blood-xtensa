@@ -1,0 +1,2 @@
+/// `components/newlib/locks.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "locks", entry: "locks.root", ffi: Ffi { symbols: ["*", "@asm"] } }

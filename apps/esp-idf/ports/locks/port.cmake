@@ -1,0 +1,1 @@
+blood_replace(COMPONENT newlib OBJECT locks SOURCES locks.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
