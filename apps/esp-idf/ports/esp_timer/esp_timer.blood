@@ -1,0 +1,627 @@
+// SPDX-FileCopyrightText: 2017-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_timer/src/esp_timer.c.
+
+/// esp_timer: every function `components/esp_timer/src/esp_timer.c` exports, its task and the interrupt's
+/// upper half.
+///
+/// Armed timers are in one list for each way to run a callback, the task or the interrupt, sorted by when
+/// they ring; `CONFIG_ESP_TIMER_PROFILING` keeps the others in two more, for [[dump]]. A lock guards each
+/// pair. The hardware is set to the first timer of each list, through `esp_timer_impl.h`.
+///
+/// Callers arm and stop timers with the flash cache off, and the interrupt runs then too: `linker.lf` says
+/// what goes in IRAM. A function that must be there has a C symbol of its own and is called by it, so the
+/// compiler cannot fold it into one that isn't.
+namespace esp_timer;
+
+/// `struct esp_timer`, by byte offset. Only this file knows it. The second word pair is `period`, 56 bits
+/// wide, under `flags`; `callback` holds [[DELETED]] once the timer waits to be freed.
+priv const ALARM: u32 = 0
+priv const PERIOD: u32 = 8
+priv const PERIOD_HIGH: u32 = 12
+priv const CALLBACK: u32 = 16
+priv const ARG: u32 = 20
+priv const NAME: u32 = 24
+priv const TRIGGERED: u32 = 28
+priv const ARMED: u32 = 32
+priv const SKIPPED: u32 = 36
+priv const RUN_TIME: u32 = 40
+priv const NEXT: u32 = if PROFILING { 48 } else { 24 }
+/// The word that points at this timer: another's [[NEXT]], or the list's head.
+priv const LINK: u32 = NEXT + 4
+priv const BYTES: u32 = NEXT + 8
+
+priv const PERIOD_HIGH_BITS: u32 = 0x00FF_FFFF
+priv const FLAG_ISR: u32 = 1 << 24
+priv const FLAG_SKIP: u32 = 1 << 25
+priv const DELETED: u32 = 0xF0DE_1E1E
+
+/// `esp_timer_create_args_t`.
+priv const ARGS_CALLBACK: u32 = 0
+priv const ARGS_ARG: u32 = 4
+priv const ARGS_METHOD: u32 = 8
+priv const ARGS_NAME: u32 = 12
+priv const ARGS_SKIP: u32 = 16
+
+priv const PROFILING: bool = sdkconfig.ESP_TIMER_PROFILING != 0
+priv const ISR_METHOD: bool = sdkconfig.ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD != 0
+/// `ESP_TIMER_TASK`, `ESP_TIMER_ISR` and `ESP_TIMER_MAX`.
+priv const TASK: u32 = 0
+priv const ISR: u32 = 1
+priv const METHODS: u32 = if ISR_METHOD { 2 } else { 1 }
+
+/// `UINT64_MAX`, an alarm that is not set, and `INT64_MAX`, which callers get for "no timer".
+priv const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const NO_TIMER: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+priv const FOREVER: u32 = 0xFFFF_FFFF
+priv const PRIORITY: u32 = 22
+
+priv extern service Data {
+    /// The heads of the lists, a word for each method, whether this build has the second or not.
+    @c_static("blood_esp_timer_armed", init: [0; 2]) fn armed() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_esp_timer_idle", init: [0; 2]) fn idle() -> std.ffi.MutPtr<u32>;
+    /// `portMUX_TYPE[2]`.
+    @c_static("blood_esp_timer_locks", init: [0xB33FFFFF, 0, 0xB33FFFFF, 0]) fn locks() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_esp_timer_task", init: [0]) fn task() -> std.ffi.MutPtr<u32>;
+    /// Whether a callback run in the interrupt asked for a context switch.
+    @c_static("blood_esp_timer_yield", init: [0]) fn need_yield() -> std.ffi.MutPtr<u32>;
+    /// `ESP_SYSTEM_INIT_FN(esp_timer_init_os, SECONDARY, .., 100)`: the function, then `cores | stage << 16`. The
+    /// linker script gathers it and `esp_system/startup.c` walks it, in an app that uses esp_timer. C names the
+    /// cores by option; a record's words are literals, so this names both and [[init_os]] picks.
+    @c_static("esp_system_init_fn_esp_timer_init_os", init: ["__esp_system_init_fn_esp_timer_init_os", 0x10003], section: ".esp_system_init_fn.100")
+    fn init_record() -> std.ffi.MutPtr<u32>;
+    /// `ESP_TASK_TIMER_STACK` in this build, from `layout.c`.
+    @c_symbol("blood_timer_task_stack") fn stack_bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("timer_task") fn task_entry() -> std.ffi.CFn<u64>;
+    @c_symbol("timer_alarm_handler") fn alarm_handler() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Impl {
+    fn now() -> u64 = "esp_timer_impl_get_time";
+    fn set_alarm(timestamp: u64, method: u32) = "esp_timer_impl_set_alarm_id";
+    fn next_alarm() = "esp_timer_impl_try_to_set_next_alarm";
+    fn min_period() -> u64 = "esp_timer_impl_get_min_period_us";
+    fn init(handler: u32) -> i32 = "esp_timer_impl_init";
+    fn deinit() = "esp_timer_impl_deinit";
+}
+
+/// This file's own functions that others in it must find in IRAM.
+priv extern service Own {
+    fn insert(timer: u32, set_alarm: bool) = "blood_esp_timer_insert";
+    fn remove(timer: u32) = "blood_esp_timer_remove";
+    fn arm(timer: u32, wait: u64, each: u64) -> i32 = "blood_esp_timer_arm";
+    fn fire(timer: u32, method: u32, now: u64) = "blood_esp_timer_fire";
+    fn process(method: u32) -> bool = "timer_process_alarm";
+}
+
+priv extern service Os {
+    fn task_create(entry: u32, name: std.ffi.CStr, stack: u32, arg: u32, priority: u32, handle: u32, core: u32) -> i32 = "xTaskCreatePinnedToCore";
+    fn task_delete(task: u32) = "vTaskDelete";
+    fn wait(index: u32, clear: i32, ticks: u32) -> u32 = "ulTaskGenericNotifyTake";
+    fn wake_from_isr(task: u32, index: u32, mut woken: i32) = "vTaskGenericNotifyGiveFromISR";
+    fn in_isr() -> i32 = "xPortInIsrContext";
+    fn switch_after_isr() = "_frxt_setup_switch";
+}
+
+priv extern service Print {
+    fn name(to: u32, room: u32, format: std.ffi.CStr, ...name: u32) -> i32 = "snprintf";
+    fn profile(to: u32, room: u32, format: std.ffi.CStr, ...period: u64, alarm: u64, armed: u32, triggered: u32, skipped: u32, run_time: u64) -> i32 = "snprintf";
+    fn plain(to: u32, room: u32, format: std.ffi.CStr, ...timer: u32, period: u64, alarm: u64) -> i32 = "snprintf";
+    fn literal(text: std.ffi.CStr, stream: u32) -> i32 = "fputs";
+    fn text(text: u32, stream: u32) -> i32 = "fputs";
+}
+
+priv extern service Callback { @indirect fn run(callback: u64, arg: u32); }
+
+@inline @overflow(wrap)
+priv fn get(timer: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(timer + field) }
+@inline @overflow(wrap)
+priv fn set(timer: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(timer + field, value) }
+@inline @overflow(wrap)
+priv fn add(timer: u32, field: u32, n: u32) needs { std.Unsafe } { set(timer, field, get(timer, field) + n) }
+@inline @overflow(wrap)
+priv fn alarm(timer: u32) -> u64 needs { std.Unsafe } { idf.load_wide(timer + ALARM) }
+@inline @overflow(wrap)
+priv fn set_alarm(timer: u32, at: u64) needs { std.Unsafe } { idf.store_wide(timer + ALARM, at) }
+@inline
+priv fn period(timer: u32) -> u64 needs { std.Unsafe } { get(timer, PERIOD).to_u64() | (get(timer, PERIOD_HIGH) & PERIOD_HIGH_BITS).to_u64() << 32 }
+@inline
+priv fn set_period(timer: u32, us: u64) needs { std.Unsafe } {
+    set(timer, PERIOD, us.to_u32())
+    set(timer, PERIOD_HIGH, get(timer, PERIOD_HIGH) & ~PERIOD_HIGH_BITS | (us >> 32).to_u32() & PERIOD_HIGH_BITS)
+}
+@inline
+priv fn method(timer: u32) -> u32 needs { std.Unsafe } { get(timer, PERIOD_HIGH) >> 24 & 1 }
+/// Whether the timer is armed, which it is while it has an alarm.
+@inline
+priv fn is_armed(timer: u32) -> bool needs { std.Unsafe } { alarm(timer) != 0 }
+
+@inline
+priv fn started() -> bool needs { std.Unsafe, Data } { idf.load(Data.task().raw().to_u32()) != 0 }
+@inline @overflow(wrap)
+priv fn armed_list(m: u32) -> u32 needs { Data } { Data.armed().raw().to_u32() + 4 * m }
+@inline @overflow(wrap)
+priv fn idle_list(m: u32) -> u32 needs { Data } { Data.idle().raw().to_u32() + 4 * m }
+@inline @overflow(wrap)
+priv fn mux(m: u32) -> u32 needs { Data } { Data.locks().raw().to_u32() + 8 * m }
+@inline
+priv fn lock(m: u32) needs { Data, idf.Rtos } { idf.enter(mux(m)) }
+@inline
+priv fn unlock(m: u32) needs { Data, idf.Rtos } { idf.exit(mux(m)) }
+
+/// Puts a timer where `link` points, before the timer already there: `LIST_INSERT_HEAD`, `_BEFORE` and
+/// `_AFTER` in one.
+@inline @overflow(wrap)
+priv fn link_at(link: u32, timer: u32) needs { std.Unsafe } {
+    let next = idf.load(link)
+    set(timer, NEXT, next)
+    set(timer, LINK, link)
+    if next != 0 { set(next, LINK, timer + NEXT) }
+    idf.store(link, timer)
+}
+/// `LIST_REMOVE`, which leaves the timer's own pointers as they were. Some timers are taken out twice in a
+/// row, and the second time then changes nothing.
+@inline
+priv fn unlink(timer: u32) needs { std.Unsafe } {
+    let (next, link) = (get(timer, NEXT), get(timer, LINK))
+    if next != 0 { set(next, LINK, link) }
+    idf.store(link, next)
+}
+
+@export("esp_timer_create")
+pub fn create(args: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc } {
+        if !started() { return idf.INVALID_STATE }
+        if args == 0 || get(args, ARGS_CALLBACK) == 0 || out == 0 || get(args, ARGS_METHOD) >= METHODS { return idf.INVALID_ARG }
+        let timer = idf.Libc.calloc(1, BYTES, CAP_INTERNAL_8BIT)
+        if timer == 0 { return idf.NO_MEM }
+        set(timer, CALLBACK, get(args, ARGS_CALLBACK))
+        set(timer, ARG, get(args, ARGS_ARG))
+        let m = get(args, ARGS_METHOD)
+        set(timer, PERIOD_HIGH, (if m != TASK { FLAG_ISR } else { 0 }) | (if get(args, ARGS_SKIP) & 0xFF != 0 { FLAG_SKIP } else { 0 }))
+        if PROFILING {
+            set(timer, NAME, get(args, ARGS_NAME))
+            lock(m)
+            link_at(idle_list(m), timer)
+            unlock(m)
+        }
+        idf.store(out, timer)
+        idf.OK
+    }
+}
+
+@export("esp_timer_restart")
+@overflow(wrap)
+pub fn restart(timer: u32, timeout_us: u64) -> i32 {
+    provide { std.Unsafe, Data, Impl, Own, idf.Rtos } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if !started() || !is_armed(timer) { return idf.INVALID_STATE }
+        let m = method(timer)
+        lock(m)
+        let now = Impl.now()
+        let periodic = period(timer) != 0
+        // This clears the alarm and the period.
+        Own.remove(timer)
+        let least = if periodic { Impl.min_period() } else { 0 }
+        let wait = if timeout_us > least { timeout_us } else { least }
+        set_alarm(timer, now + wait)
+        set_period(timer, if periodic { wait } else { 0 })
+        Own.insert(timer, true)
+        unlock(m)
+        idf.OK
+    }
+}
+
+/// Arms a timer for `wait` from now, and every `each` after that unless it is 0. Whether it is armed
+/// already is looked up under the lock: a timer in the list twice would make the list a loop.
+@export("blood_esp_timer_arm")
+@overflow(wrap)
+pub fn arm(timer: u32, wait: u64, each: u64) -> i32 {
+    provide { std.Unsafe, Data, Impl, Own, idf.Rtos } {
+        let at = Impl.now() + wait
+        let m = method(timer)
+        lock(m)
+        let free = !is_armed(timer)
+        if free {
+            set_alarm(timer, at)
+            set_period(timer, each)
+            if PROFILING {
+                add(timer, ARMED, 1)
+                if each != 0 { set(timer, SKIPPED, 0) }
+            }
+            Own.insert(timer, true)
+        }
+        unlock(m)
+        if free { idf.OK } else { idf.INVALID_STATE }
+    }
+}
+
+@export("esp_timer_start_once")
+pub fn start_once(timer: u32, timeout_us: u64) -> i32 {
+    provide { std.Unsafe, Data, Own } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if !started() { return idf.INVALID_STATE }
+        Own.arm(timer, timeout_us, 0)
+    }
+}
+
+@export("esp_timer_start_periodic")
+pub fn start_periodic(timer: u32, period_us: u64) -> i32 {
+    provide { std.Unsafe, Data, Impl, Own } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if !started() { return idf.INVALID_STATE }
+        let least = Impl.min_period()
+        let each = if period_us > least { period_us } else { least }
+        Own.arm(timer, each, each)
+    }
+}
+
+@export("esp_timer_stop")
+pub fn stop(timer: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, idf.Rtos } {
+        if timer == 0 { return idf.INVALID_ARG }
+        if !started() { return idf.INVALID_STATE }
+        let m = method(timer)
+        lock(m)
+        let armed = is_armed(timer)
+        if armed { Own.remove(timer) }
+        unlock(m)
+        if armed { idf.OK } else { idf.INVALID_STATE }
+    }
+}
+
+/// Leaves the freeing to the task: the timer joins its list, whichever it was made for, to ring at once.
+@export("esp_timer_delete")
+pub fn delete(timer: u32) -> i32 {
+    provide { std.Unsafe, Data, Impl, Own, idf.Rtos } {
+        if timer == 0 { return idf.INVALID_ARG }
+        let now = Impl.now()
+        lock(TASK)
+        let armed = is_armed(timer)
+        if !armed {
+            set(timer, PERIOD_HIGH, get(timer, PERIOD_HIGH) & ~FLAG_ISR)
+            set(timer, CALLBACK, DELETED)
+            set_alarm(timer, now)
+            set_period(timer, 0)
+            Own.insert(timer, true)
+        }
+        unlock(TASK)
+        if armed { idf.INVALID_STATE } else { idf.OK }
+    }
+}
+
+/// C's `timer_insert`: puts the timer after every one that rings no later than it. With `set_alarm`, a timer
+/// that comes first sets the hardware too. The caller holds the lock.
+@export("blood_esp_timer_insert")
+@overflow(wrap)
+pub fn insert(timer: u32, set_alarm: bool) {
+    provide { std.Unsafe, Data, Impl } {
+        if PROFILING { unlink(timer) }
+        let (m, at) = (method(timer), alarm(timer))
+        let head = armed_list(m)
+        let link = head
+        let it = idf.load(link)
+        while it != 0 && alarm(it) <= at {
+            link = it + NEXT
+            it = idf.load(link)
+        }
+        link_at(link, timer)
+        if set_alarm && link == head { Impl.set_alarm(at, m) }
+    }
+}
+
+/// C's `timer_remove`. The caller holds the lock; this takes it again, as C does.
+@export("blood_esp_timer_remove")
+pub fn remove(timer: u32) {
+    provide { std.Unsafe, Data, Impl, idf.Rtos } {
+        let m = method(timer)
+        lock(m)
+        let head = armed_list(m)
+        let was_first = idf.load(head) == timer
+        unlink(timer)
+        set_alarm(timer, 0)
+        set_period(timer, 0)
+        if was_first {
+            let first = idf.load(head)
+            Impl.set_alarm(if first != 0 { alarm(first) } else { NEVER }, m)
+        }
+        if PROFILING { link_at(idle_list(m), timer) }
+        unlock(m)
+    }
+}
+
+/// Sets the timer up for its next ring, or for none, and runs its callback without the lock. C calls the
+/// callback unchecked; Blood checks a pointer it calls, with a panic in flash, so 0 is passed over here.
+/// [[create]] refuses it.
+@export("blood_esp_timer_fire")
+@overflow(wrap)
+pub fn fire(timer: u32, m: u32, now: u64) {
+    provide { std.Unsafe, Data, Impl, Own, idf.Rtos } { provide { Callback } {
+        let each = period(timer)
+        if each > 0 {
+            let skipped = ((now - alarm(timer)) / each).to_i32()
+            if get(timer, PERIOD_HIGH) & FLAG_SKIP != 0 && skipped > 1 {
+                set_alarm(timer, now + each)
+                if PROFILING { add(timer, SKIPPED, skipped.to_u32()) }
+            } else {
+                set_alarm(timer, alarm(timer) + each)
+            }
+            Own.insert(timer, false)
+        } else {
+            set_alarm(timer, 0)
+            if PROFILING { link_at(idle_list(m), timer) }
+        }
+        let (callback, arg) = (get(timer, CALLBACK), get(timer, ARG))
+        unlock(m)
+        if callback != 0 { Callback.run(callback.to_u64(), arg) }
+        lock(m)
+        if PROFILING {
+            add(timer, TRIGGERED, 1)
+            idf.store_wide(timer + RUN_TIME, idf.load_wide(timer + RUN_TIME) + Impl.now() - now)
+        }
+    } }
+}
+
+/// Runs the callbacks of one list's timers whose time has come, and frees the deleted ones; those are only
+/// ever in the task's. Answers whether there were any.
+@export("timer_process_alarm")
+pub fn process_alarm(m: u32) -> bool {
+    provide { std.Unsafe, Data, Impl, Own, idf.Rtos, idf.Libc } {
+        lock(m)
+        let processed = false
+        let timer = idf.load(armed_list(m))
+        let now = Impl.now()
+        while timer != 0 && alarm(timer) <= now {
+            processed = true
+            unlink(timer)
+            if get(timer, CALLBACK) == DELETED { idf.Libc.free(timer) } else { Own.fire(timer, m, now) }
+            timer = idf.load(armed_list(m))
+            now = Impl.now()
+        }
+        if timer != 0 {
+            if m == TASK || processed { Impl.set_alarm(alarm(timer), m) }
+        } else if processed {
+            Impl.set_alarm(NEVER, m)
+        }
+        unlock(m)
+        processed
+    }
+}
+
+@export("timer_task")
+pub fn timer_task(_arg: u32) {
+    provide { Os, Own } {
+        while true {
+            let _ = Os.wait(0, idf.TRUE, FOREVER)
+            let _ = Own.process(TASK)
+        }
+    }
+}
+
+@export("esp_timer_isr_dispatch_need_yield")
+pub fn isr_dispatch_need_yield() {
+    provide { std.Unsafe, Data, Os, idf.Libc } {
+        idf.check(Os.in_isr() != 0, c"esp_timer.c", 468, c"esp_timer_isr_dispatch_need_yield", c"xPortInIsrContext()")
+        idf.reg_write(Data.need_yield().raw().to_u32(), 1)
+    }
+}
+
+/// What the interrupt calls: runs the interrupt's own callbacks, or wakes the task if there were none.
+@export("timer_alarm_handler")
+pub fn alarm_handler(_arg: u32) {
+    provide { std.Unsafe, Data, Impl, Own, Os } {
+        let woken: i32 = idf.FALSE
+        let processed = false
+        if ISR_METHOD {
+            Impl.next_alarm()
+            processed = Own.process(ISR)
+            woken = idf.reg_read(Data.need_yield().raw().to_u32()).to_i32()
+            idf.reg_write(Data.need_yield().raw().to_u32(), 0)
+        }
+        if !processed { Os.wake_from_isr(idf.load(Data.task().raw().to_u32()), 0, mut woken) }
+        if woken == idf.TRUE { Os.switch_after_isr() }
+    }
+}
+
+priv fn start_task() -> i32 needs { std.Unsafe, Data, Os, idf.Log, idf.Early } {
+    if started() {
+        idf.early_error(c"esp_timer", c"Task is already initialized")
+        return idf.INVALID_STATE
+    }
+    let made = Os.task_create(std.ffi.CFn.raw(Data.task_entry()).to_u32(), c"esp_timer", idf.load(Data.stack_bytes().raw().to_u32()), 0, PRIORITY,
+        Data.task().raw().to_u32(), sdkconfig.ESP_TIMER_TASK_AFFINITY)
+    if made != idf.TRUE {
+        idf.early_error(c"esp_timer", c"Not enough memory to create timer task")
+        return idf.NO_MEM
+    }
+    idf.OK
+}
+@inline
+priv fn stop_task() needs { std.Unsafe, Data, Os } {
+    if started() {
+        Os.task_delete(idf.load(Data.task().raw().to_u32()))
+        idf.store(Data.task().raw().to_u32(), 0)
+    }
+}
+
+/// Runs on every core when each has the interrupt, and then core 0 makes the task.
+@export("esp_timer_init")
+pub fn init() -> i32 {
+    provide { std.Unsafe, Data, Impl, Os, idf.Cpu, idf.Log, idf.Early } {
+        let e = if sdkconfig.ESP_TIMER_ISR_AFFINITY_NO_AFFINITY == 0 || idf.core_id() == 0 { start_task() } else { idf.OK }
+        if e != idf.OK { return e }
+        let e = Impl.init(std.ffi.CFn.raw(Data.alarm_handler()).to_u32())
+        if e != idf.OK {
+            idf.early_error(c"esp_timer", c"ISR init failed")
+            stop_task()
+        }
+        e
+    }
+}
+
+/// Start-up's call, on each core: only those that get the interrupt go on.
+@export("__esp_system_init_fn_esp_timer_init_os")
+pub fn init_os() -> i32 {
+    provide { idf.Cpu } {
+        let here = if sdkconfig.ESP_TIMER_ISR_AFFINITY_CPU1 != 0 { 1 } else { 0 }
+        if sdkconfig.ESP_TIMER_ISR_AFFINITY_NO_AFFINITY == 0 && idf.core_id() != here { return idf.OK }
+    }
+    init()
+}
+
+@export("esp_timer_deinit")
+pub fn deinit() -> i32 {
+    provide { std.Unsafe, Data, Impl, Os } {
+        if !started() { return idf.INVALID_STATE }
+        for m in 0..METHODS { if idf.load(armed_list(m)) != 0 { return idf.INVALID_STATE } }
+        // Timers that are neither armed nor deleted are known only to a build that profiles.
+        if PROFILING { for m in 0..METHODS { if idf.load(idle_list(m)) != 0 { return idf.INVALID_STATE } } }
+        Impl.deinit()
+        stop_task()
+        idf.OK
+    }
+}
+
+/// What [[dump]] allows for each timer's line.
+priv const LINE_BYTES: u32 = if PROFILING { 90 } else { 46 }
+
+@overflow(wrap)
+priv fn count(head: u32) -> u32 needs { std.Unsafe } {
+    let n: u32 = 0
+    let it = idf.load(head)
+    while it != 0 {
+        n += 1
+        it = get(it, NEXT)
+    }
+    n
+}
+
+/// Where the next text goes, and the bytes left there.
+@derive(Copy)
+priv struct Room { at: u32, bytes: u32 }
+
+/// Past a text `snprintf` says is `written` bytes long, or to the end if it was cut short. C goes on past the
+/// end there, since `snprintf` answers the length the whole text would have had.
+@inline @overflow(wrap)
+priv fn past(room: Room, written: i32) -> Room {
+    let n = if written.to_u32() < room.bytes { written.to_u32() } else { room.bytes }
+    Room { at: room.at + n, bytes: room.bytes - n }
+}
+
+@overflow(wrap)
+priv fn print_list(head: u32, to: Room) -> Room needs { std.Unsafe, Print } {
+    let room = to
+    let it = idf.load(head)
+    while it != 0 {
+        if PROFILING {
+            let name = get(it, NAME)
+            room = past(room, if name != 0 { Print.name(room.at, room.bytes, c"%-20.20s  ", name) } else { Print.name(room.at, room.bytes, c"timer@%-10p  ", it) })
+            room = past(room, Print.profile(room.at, room.bytes, c"%-10lld  %-12lld  %-12d  %-12d  %-12d  %-12lld\n", period(it), alarm(it), get(it, ARMED), get(it, TRIGGERED),
+                get(it, SKIPPED), idf.load_wide(it + RUN_TIME)))
+        } else {
+            room = past(room, Print.plain(room.at, room.bytes, c"timer@%-14p  %-10lld  %-12lld\n", it, period(it), alarm(it)))
+        }
+        it = get(it, NEXT)
+    }
+    room
+}
+
+/// Prints a line for each timer: to memory under the lock, then from there to the stream, which may itself
+/// need interrupts. The lock is off while the memory is allocated, so it has room for three more timers.
+@export("esp_timer_dump")
+@overflow(wrap)
+pub fn dump(stream: u32) -> i32 {
+    provide { std.Unsafe, Data, Print, idf.Rtos, idf.Libc } {
+        let timers: u32 = 0
+        for m in 0..METHODS {
+            lock(m)
+            timers += count(armed_list(m))
+            if PROFILING { timers += count(idle_list(m)) }
+            unlock(m)
+        }
+        let bytes = LINE_BYTES * (timers + 3)
+        let text = idf.Libc.calloc(1, bytes + 1, idf.CAP_DEFAULT)
+        if text == 0 { return idf.NO_MEM }
+        let room = Room { at: text, bytes }
+        for m in 0..METHODS {
+            lock(m)
+            room = print_list(armed_list(m), room)
+            if PROFILING { room = print_list(idle_list(m), room) }
+            unlock(m)
+        }
+        if stream != 0 {
+            let _ = Print.literal(if PROFILING {
+                c"Timer stats:\nName                  Period      Alarm         Times_armed   Times_trigg   Times_skip    Cb_exec_time\n"
+            } else {
+                c"Timer stats:\nName                  Period      Alarm       \n"
+            }, stream)
+            let _ = Print.text(text, stream)
+        }
+        idf.Libc.free(text)
+        idf.OK
+    }
+}
+
+@export("esp_timer_get_next_alarm")
+pub fn get_next_alarm() -> u64 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        let next = NO_TIMER
+        for m in 0..METHODS {
+            lock(m)
+            let first = idf.load(armed_list(m))
+            if first != 0 && next > alarm(first) { next = alarm(first) }
+            unlock(m)
+        }
+        next
+    }
+}
+
+/// Timers that skip what they missed don't wake the chip.
+@export("esp_timer_get_next_alarm_for_wake_up")
+pub fn get_next_alarm_for_wake_up() -> u64 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        let next = NO_TIMER
+        for m in 0..METHODS {
+            lock(m)
+            let it = idf.load(armed_list(m))
+            while it != 0 && get(it, PERIOD_HIGH) & FLAG_SKIP != 0 { it = get(it, NEXT) }
+            if it != 0 && next > alarm(it) { next = alarm(it) }
+            unlock(m)
+        }
+        next
+    }
+}
+
+@export("esp_timer_get_period")
+pub fn get_period(timer: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        if timer == 0 || out == 0 { return idf.INVALID_ARG }
+        let m = method(timer)
+        lock(m)
+        idf.store_wide(out, period(timer))
+        unlock(m)
+        idf.OK
+    }
+}
+
+@export("esp_timer_get_expiry_time")
+pub fn get_expiry_time(timer: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        if timer == 0 || out == 0 { return idf.INVALID_ARG }
+        if period(timer) != 0 { return idf.NOT_SUPPORTED }
+        let m = method(timer)
+        lock(m)
+        idf.store_wide(out, alarm(timer))
+        unlock(m)
+        idf.OK
+    }
+}
+
+@export("esp_timer_is_active")
+pub fn is_active(timer: u32) -> bool { provide { std.Unsafe } { timer != 0 && is_armed(timer) } }
+
+pub fn root() {}

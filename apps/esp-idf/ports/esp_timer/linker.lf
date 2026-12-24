@@ -1,0 +1,24 @@
+# The functions esp_timer.c marks IRAM_ATTR, with its helpers, which are functions of their own. esp_wifi's linker.lf places
+# timer_task and timer_process_alarm for Wi-Fi's sleep, by the names they have in C and here.
+[mapping:blood_esp_timer]
+archive: libesp_timer.a
+entries:
+    esp_timer: esp_timer_restart (noflash)
+    esp_timer: esp_timer_start_once (noflash)
+    esp_timer: esp_timer_start_periodic (noflash)
+    esp_timer: esp_timer_stop (noflash)
+    esp_timer: esp_timer_get_next_alarm (noflash)
+    esp_timer: esp_timer_get_next_alarm_for_wake_up (noflash)
+    esp_timer: esp_timer_get_period (noflash)
+    esp_timer: esp_timer_get_expiry_time (noflash)
+    esp_timer: esp_timer_is_active (noflash)
+    esp_timer: esp_timer_isr_dispatch_need_yield (noflash)
+    esp_timer: blood_esp_timer_arm (noflash)
+    esp_timer: blood_esp_timer_insert (noflash)
+    esp_timer: blood_esp_timer_remove (noflash)
+    esp_timer: timer_alarm_handler (noflash)
+    if ESP_TIMER_SUPPORTS_ISR_DISPATCH_METHOD = y:
+        esp_timer: timer_process_alarm (noflash)
+        esp_timer: blood_esp_timer_fire (noflash)
+    elif ESP_WIFI_SLP_IRAM_OPT = y:
+        esp_timer: blood_esp_timer_fire (noflash)
