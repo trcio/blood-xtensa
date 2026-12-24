@@ -1,0 +1,362 @@
+// SPDX-FileCopyrightText: 2022-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_rmt/src/rmt_encoder.c, with parts of
+// components/hal/include/hal/hal_utils.h.
+
+/// The encoders that turn a transmission's bytes into RMT symbols: every function
+/// `components/esp_driver_rmt/src/rmt_encoder.c` exports on the ESP32, and the methods it hands out.
+///
+/// An encode function runs in the transmit interrupt, while the hardware sends what the last call wrote, so
+/// each keeps its place in locals and writes it back once. The channel's memory takes only whole words, in
+/// or out: a symbol goes there by `idf.set_word`, one `s32i`, and the store that starts the channel, a
+/// `volatile` one, waits for them all. C's branches for a channel with DMA are left out, as the ESP32 has none.
+namespace rmt_encoder;
+
+/// `rmt_encoder_t`: its three methods.
+priv const ENCODE: u32 = 0
+priv const RESET: u32 = 4
+priv const DELETE: u32 = 8
+
+/// `rmt_bytes_encoder_t`: the place in the bytes, and the two symbols.
+priv const BIT_INDEX: u32 = 12
+priv const BYTE_INDEX: u32 = 16
+priv const BIT0: u32 = 20
+priv const BIT1: u32 = 24
+priv const FLAGS: u32 = 28
+priv const MSB_FIRST: u32 = 1
+priv const BYTES_ENCODER: u32 = 32
+
+/// `rmt_copy_encoder_t` and `rmt_simple_encoder_t` have the next symbol's number in the same place.
+priv const SYMBOL_INDEX: u32 = 12
+priv const COPY_ENCODER: u32 = 16
+
+priv const CALLBACK: u32 = 16
+priv const ARG: u32 = 20
+priv const SPILL: u32 = 24
+priv const SPILL_SIZE: u32 = 28
+priv const SPILL_FILLED: u32 = 32
+priv const SPILL_SENT: u32 = 36
+/// A `bool` in C, and a word here: nothing outside this file reads it.
+priv const CALLBACK_DONE: u32 = 40
+priv const SIMPLE_ENCODER: u32 = 44
+
+/// `rmt_tx_channel_t`, as far as an encoder reads it.
+priv const MEMORY: u32 = 44
+priv const OFFSET: u32 = 80 + 16 * sdkconfig.PM_ENABLE
+priv const END: u32 = OFFSET + 4
+priv const PING_PONG: u32 = OFFSET + 8
+
+/// `rmt_encode_state_t`.
+priv const COMPLETE: u32 = 1
+priv const MEM_FULL: u32 = 2
+
+/// `RMT_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.RMT_ISR_IRAM_SAFE != 0 || sdkconfig.RMT_RECV_FUNC_IN_IRAM != 0 { 0x804 } else { 0x1000 }
+
+priv extern service Methods {
+    @c_symbol("rmt_encode_bytes") fn encode_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_bytes_encoder_reset") fn reset_bytes() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_encode_copy") fn encode_copy() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_copy_encoder_reset") fn reset_copy() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_del_plain_encoder") fn delete_plain() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_encode_simple") fn encode_simple() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_simple_encoder_reset") fn reset_simple() -> std.ffi.CFn<u64>;
+    @c_symbol("rmt_del_simple_encoder") fn delete_simple() -> std.ffi.CFn<u64>;
+}
+
+/// The `bool` a simple encoder's callback sets, in the word's low byte.
+@repr(C) @derive(Copy)
+pub struct Done { value: u32 }
+
+priv extern service Callback {
+    @indirect fn method(method: u64, encoder: u32) -> i32;
+    @indirect fn fill(callback: u64, data: u32, bytes: u32, written: u32, room: u32, symbols: u32, mut done: Done, arg: u32) -> u32;
+}
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(c"rmt", func, line, text)
+    code
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// `hal_utils_bitwise_reverse8`, of the low byte.
+@inline(always) @overflow(wrap)
+priv fn reversed(byte: u32) -> u32 {
+    let n = (byte & 0xF0) >> 4 | (byte & 0x0F) << 4
+    n = (n & 0xCC) >> 2 | (n & 0x33) << 2
+    (n & 0xAA) >> 1 | (n & 0x55) << 1
+}
+
+/// Leaves the channel's write position where the next call starts: back at 0 after the last symbol.
+@inline(always) @overflow(wrap)
+priv fn leave_at(channel: u32, offset: u32) needs { std.Unsafe } { set(channel, OFFSET, if offset >= get(channel, PING_PONG) * 2 { 0 } else { offset }) }
+
+@export("rmt_encode_bytes")
+@overflow(wrap)
+pub fn encode_bytes(encoder: u32, channel: u32, data: u32, bytes: u32, state: u32) -> u32 {
+    provide { std.Unsafe, idf.Words } {
+        let (byte_index, bit_index) = (get(encoder, BYTE_INDEX), get(encoder, BIT_INDEX))
+        let offset = get(channel, OFFSET)
+        let want = (bytes - byte_index - 1) * 8 + (8 - bit_index)
+        let have = get(channel, END) - offset
+        let count = if want < have { want } else { have }
+        let (bit0, bit1) = (get(encoder, BIT0), get(encoder, BIT1))
+        let msb_first = get(encoder, FLAGS) & MSB_FIRST != 0
+        let to = get(channel, MEMORY) + 4 * offset
+        let left = count
+        while left > 0 {
+            let byte = idf.load_u8(data + byte_index)
+            if msb_first { byte = reversed(byte) }
+            byte = byte >> (bit_index & 31)
+            while left > 0 && bit_index < 8 {
+                idf.set_word(to, if byte & 1 != 0 { bit1 } else { bit0 })
+                to += 4
+                byte = byte >> 1
+                left -= 1
+                bit_index += 1
+            }
+            if bit_index >= 8 {
+                byte_index += 1
+                bit_index = 0
+            }
+        }
+        // Out of room before the end: the next call goes on from here.
+        let truncated = have < want
+        set(encoder, BIT_INDEX, if truncated { bit_index } else { 0 })
+        set(encoder, BYTE_INDEX, if truncated { byte_index } else { 0 })
+        leave_at(channel, offset + count)
+        idf.store(state, (if truncated { 0 } else { COMPLETE }) | (if have > want { 0 } else { MEM_FULL }))
+        count
+    }
+}
+
+@export("rmt_encode_copy")
+@overflow(wrap)
+pub fn encode_copy(encoder: u32, channel: u32, data: u32, bytes: u32, state: u32) -> u32 {
+    provide { std.Unsafe, idf.Words } {
+        let symbol = get(encoder, SYMBOL_INDEX)
+        let offset = get(channel, OFFSET)
+        let want = bytes / 4 - symbol
+        let have = get(channel, END) - offset
+        let count = if want < have { want } else { have }
+        let (from, to) = (data + 4 * symbol, get(channel, MEMORY) + 4 * offset)
+        for i in 0..count { idf.set_word(to + 4 * i, idf.word(from + 4 * i)) }
+        let truncated = have < want
+        set(encoder, SYMBOL_INDEX, if truncated { symbol + count } else { 0 })
+        leave_at(channel, offset + count)
+        idf.store(state, (if truncated { 0 } else { COMPLETE }) | (if have > want { 0 } else { MEM_FULL }))
+        count
+    }
+}
+
+/// Calls the user's callback until the room is full or it says it is done. Room too small for what the callback
+/// writes at once is filled through the encoder's own buffer: the callback writes there, and the rest of it
+/// starts the next call.
+///
+/// As in C, a callback that ends while it writes to that buffer ends the transmission even when the room runs
+/// out before the buffer does.
+@export("rmt_encode_simple")
+@overflow(wrap)
+pub fn encode_simple(encoder: u32, channel: u32, data: u32, bytes: u32, state: u32) -> u32 {
+    provide { std.Unsafe, idf.Words, idf.Log, idf.Early } { provide { Callback } {
+        let memory = get(channel, MEMORY)
+        let callback = get(encoder, CALLBACK).to_u64()
+        let done = Done { value: 0 }
+        let written: u32 = 0
+        while get(channel, OFFSET) < get(channel, END) {
+            let offset = get(channel, OFFSET)
+            let sent = get(encoder, SPILL_SENT)
+            if sent < get(encoder, SPILL_FILLED) {
+                idf.set_word(memory + 4 * offset, get(get(encoder, SPILL), 4 * sent))
+                set(encoder, SPILL_SENT, sent + 1)
+                set(channel, OFFSET, offset + 1)
+                written += 1
+                continue
+            }
+            if get(encoder, CALLBACK_DONE) != 0 {
+                done.value = 1
+                break
+            }
+            let n = Callback.fill(callback, data, bytes, get(encoder, SYMBOL_INDEX), get(channel, END) - offset, memory + 4 * offset, mut done, get(encoder, ARG))
+            written += n
+            set(channel, OFFSET, get(channel, OFFSET) + n)
+            set(encoder, SYMBOL_INDEX, get(encoder, SYMBOL_INDEX) + n)
+            if done.value & 0xFF != 0 { break }
+            if n != 0 { continue }
+            let spilled = Callback.fill(callback, data, bytes, get(encoder, SYMBOL_INDEX), get(encoder, SPILL_SIZE), get(encoder, SPILL), mut done, get(encoder, ARG))
+            set(encoder, SYMBOL_INDEX, get(encoder, SYMBOL_INDEX) + spilled)
+            set(encoder, SPILL_FILLED, spilled)
+            set(encoder, SPILL_SENT, 0)
+            if done.value & 0xFF != 0 {
+                set(encoder, CALLBACK_DONE, 1)
+            } else if spilled == 0 {
+                // The callback may not refuse a buffer of the size its user gave.
+                idf.early_error(c"rmt", c"rmt_encoder_simple: encoder callback returned 0 when fed a buffer of config::min_chunk_size!")
+                done.value = 1
+                break
+            }
+        }
+        let ended = done.value & 0xFF != 0
+        if ended { set(encoder, SYMBOL_INDEX, 0) }
+        leave_at(channel, get(channel, OFFSET))
+        idf.store(state, if ended { COMPLETE } else { MEM_FULL })
+        written
+    } }
+}
+
+@export("rmt_bytes_encoder_reset")
+pub fn reset_bytes(encoder: u32) -> i32 {
+    provide { std.Unsafe } {
+        set(encoder, BIT_INDEX, 0)
+        set(encoder, BYTE_INDEX, 0)
+        idf.OK
+    }
+}
+
+@export("rmt_copy_encoder_reset")
+pub fn reset_copy(encoder: u32) -> i32 {
+    provide { std.Unsafe } {
+        set(encoder, SYMBOL_INDEX, 0)
+        idf.OK
+    }
+}
+
+@export("rmt_simple_encoder_reset")
+pub fn reset_simple(encoder: u32) -> i32 {
+    provide { std.Unsafe } {
+        set(encoder, SYMBOL_INDEX, 0)
+        set(encoder, SPILL_FILLED, 0)
+        set(encoder, SPILL_SENT, 0)
+        set(encoder, CALLBACK_DONE, 0)
+        idf.OK
+    }
+}
+
+/// `rmt_del_bytes_encoder` and `rmt_del_copy_encoder`, the same function twice in C.
+@export("rmt_del_plain_encoder")
+pub fn delete_plain(encoder: u32) -> i32 {
+    provide { idf.Libc } {
+        idf.Libc.free(encoder)
+        idf.OK
+    }
+}
+
+@export("rmt_del_simple_encoder")
+pub fn delete_simple(encoder: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        idf.Libc.free(get(encoder, SPILL))
+        idf.Libc.free(encoder)
+        idf.OK
+    }
+}
+
+@inline
+priv fn method(function: std.ffi.CFn<u64>) -> u32 { std.ffi.CFn.raw(function).to_u32() }
+
+/// `ESP_LOGD(TAG, "new .. encoder @%p", encoder)`.
+@inline
+priv fn log_new(format: std.ffi.CStr, encoder: u32) needs { idf.Log } {
+    if sdkconfig.RMT_ENABLE_DEBUG_LOG != 0 { idf.Log.number(idf.DEBUG, c"rmt", format, idf.Log.timestamp(), c"rmt", encoder) }
+}
+
+/// The two symbols and the order of bits, from a `rmt_bytes_encoder_config_t`.
+priv fn configure_bytes(encoder: u32, config: u32) needs { std.Unsafe } {
+    set(encoder, BIT0, get(config, 0))
+    set(encoder, BIT1, get(config, 4))
+    set(encoder, FLAGS, get(config, 8) & MSB_FIRST)
+}
+
+@export("rmt_new_bytes_encoder")
+pub fn new_bytes_encoder(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Methods, idf.Libc, idf.Log } {
+        if config == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"rmt_new_bytes_encoder", 430, c"invalid argument") }
+        let encoder = idf.Libc.calloc(1, BYTES_ENCODER, CAPS)
+        if encoder == 0 { return refuse(idf.NO_MEM, c"rmt_new_bytes_encoder", 432, c"no mem for bytes encoder") }
+        set(encoder, ENCODE, method(Methods.encode_bytes()))
+        set(encoder, DELETE, method(Methods.delete_plain()))
+        set(encoder, RESET, method(Methods.reset_bytes()))
+        configure_bytes(encoder, config)
+        idf.store(out, encoder)
+        log_new(c"D (%lu) %s: new bytes encoder @%p\n", encoder)
+        idf.OK
+    }
+}
+
+@export("rmt_bytes_encoder_update_config")
+pub fn update_bytes_config(encoder: u32, config: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if encoder == 0 || config == 0 { return refuse(idf.INVALID_ARG, c"rmt_bytes_encoder_update_config", 448, c"invalid argument") }
+        configure_bytes(encoder, config)
+        idf.OK
+    }
+}
+
+@export("rmt_new_copy_encoder")
+pub fn new_copy_encoder(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Methods, idf.Libc, idf.Log } {
+        if config == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"rmt_new_copy_encoder", 459, c"invalid argument") }
+        let encoder = idf.Libc.calloc(1, COPY_ENCODER, CAPS)
+        if encoder == 0 { return refuse(idf.NO_MEM, c"rmt_new_copy_encoder", 461, c"no mem for copy encoder") }
+        set(encoder, ENCODE, method(Methods.encode_copy()))
+        set(encoder, DELETE, method(Methods.delete_plain()))
+        set(encoder, RESET, method(Methods.reset_copy()))
+        idf.store(out, encoder)
+        log_new(c"D (%lu) %s: new copy encoder @%p\n", encoder)
+        idf.OK
+    }
+}
+
+@export("rmt_new_simple_encoder")
+@overflow(wrap)
+pub fn new_simple_encoder(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Methods, idf.Libc, idf.Log } {
+        if config == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"rmt_new_simple_encoder", 476, c"invalid argument") }
+        let encoder = idf.Libc.calloc(1, SIMPLE_ENCODER, CAPS)
+        if encoder == 0 { return refuse(idf.NO_MEM, c"rmt_new_simple_encoder", 478, c"no mem for simple encoder") }
+        set(encoder, ENCODE, method(Methods.encode_simple()))
+        set(encoder, DELETE, method(Methods.delete_simple()))
+        set(encoder, RESET, method(Methods.reset_simple()))
+        set(encoder, CALLBACK, get(config, 0))
+        set(encoder, ARG, get(config, 4))
+        let least = if get(config, 8) == 0 { 64 } else { get(config, 8) }
+        let spill = idf.Libc.calloc(1, 4 * least, CAPS)
+        if spill == 0 {
+            let _ = refuse(idf.NO_MEM, c"rmt_new_simple_encoder", 490, c"no mem for simple encoder overflow buffer")
+            idf.Libc.free(encoder)
+            return idf.NO_MEM
+        }
+        set(encoder, SPILL, spill)
+        set(encoder, SPILL_SIZE, least)
+        idf.store(out, encoder)
+        log_new(c"D (%lu) %s: new simple encoder @%p\n", encoder)
+        idf.OK
+    }
+}
+
+@export("rmt_del_encoder")
+pub fn del_encoder(encoder: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Callback } {
+        if encoder == 0 { return refuse(idf.INVALID_ARG, c"rmt_del_encoder", 508, c"invalid argument") }
+        Callback.method(get(encoder, DELETE).to_u64(), encoder)
+    } }
+}
+
+@export("rmt_encoder_reset")
+pub fn encoder_reset(encoder: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Callback } {
+        if encoder == 0 { return refuse(idf.INVALID_ARG, c"rmt_encoder_reset", 514, c"invalid argument") }
+        Callback.method(get(encoder, RESET).to_u64(), encoder)
+    } }
+}
+
+@export("rmt_alloc_encoder_mem")
+pub fn alloc_encoder_mem(bytes: u32) -> u32 { provide { idf.Libc } { idf.Libc.calloc(1, bytes, CAPS) } }
+
+pub fn root() {}

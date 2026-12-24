@@ -1,0 +1,7 @@
+# The functions rmt_encoder.c marks IRAM_ATTR: the transmit interrupt calls them.
+[mapping:blood_rmt_encoder]
+archive: libesp_driver_rmt.a
+entries:
+    rmt_encoder: rmt_encode_bytes (noflash)
+    rmt_encoder: rmt_encode_copy (noflash)
+    rmt_encoder: rmt_encode_simple (noflash)
