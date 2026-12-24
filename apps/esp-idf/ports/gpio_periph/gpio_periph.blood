@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: 2018-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/soc/esp32/gpio_periph.c.
+
+/// What a pad's number leads to on the ESP32: the tables `components/soc/esp32/gpio_periph.c` exports, one entry
+/// for each of the 40 pads. Only C reads them. Pads 24 and 28 to 31 don't exist. `layout.c` holds C's compiler
+/// to the values.
+namespace gpio_periph;
+
+priv extern service Tables {
+    /// Each pad's `IO_MUX` register, `0` for a pad that doesn't exist.
+    @c_static("GPIO_PIN_MUX_REG", init: [
+        0x3FF49044, 0x3FF49088, 0x3FF49040, 0x3FF49084, 0x3FF49048, 0x3FF4906C, 0x3FF49060, 0x3FF49064,
+        0x3FF49068, 0x3FF49054, 0x3FF49058, 0x3FF4905C, 0x3FF49034, 0x3FF49038, 0x3FF49030, 0x3FF4903C,
+        0x3FF4904C, 0x3FF49050, 0x3FF49070, 0x3FF49074, 0x3FF49078, 0x3FF4907C, 0x3FF49080, 0x3FF4908C,
+        0, 0x3FF49024, 0x3FF49028, 0x3FF4902C, 0, 0, 0, 0,
+        0x3FF4901C, 0x3FF49020, 0x3FF49014, 0x3FF49018, 0x3FF49004, 0x3FF49008, 0x3FF4900C, 0x3FF49010,
+    ], const: true) fn mux_registers() -> std.ffi.Ptr<u32>;
+    /// The same registers as byte offsets into `IO_MUX`, `0xFF` for a pad that doesn't exist: bytes in C, so four
+    /// to a word here, the lowest pad in the low byte. C marks it `DRAM_ATTR`, and `linker.lf` keeps it in RAM.
+    @c_static("GPIO_PIN_MUX_REG_OFFSET", init: [
+        0x84408844, 0x64606C48, 0x5C585468, 0x3C303834, 0x7470504C,
+        0x8C807C78, 0x2C2824FF, 0xFFFFFFFF, 0x1814201C, 0x100C0804,
+    ], const: true) fn mux_offsets() -> std.ffi.Ptr<u8>;
+    /// Each pad's bit in `RTC_IO_DIG_PAD_HOLD_REG`, `0` for one held elsewhere.
+    @c_static("GPIO_HOLD_MASK", init: [
+        0, 0x2, 0, 0x1, 0, 0x100, 0x4, 0x8,
+        0x10, 0x20, 0x40, 0x80, 0, 0, 0, 0,
+        0x200, 0x400, 0x800, 0x1000, 0, 0x4000, 0x8000, 0x10000,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ], const: true) fn hold_masks() -> std.ffi.Ptr<u32>;
+}

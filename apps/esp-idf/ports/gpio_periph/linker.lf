@@ -1,0 +1,5 @@
+# gpio_periph.c marks this DRAM_ATTR: the GPIO driver reads it with the flash cache off.
+[mapping:blood_gpio_periph]
+archive: libsoc.a
+entries:
+    gpio_periph: GPIO_PIN_MUX_REG_OFFSET (noflash)

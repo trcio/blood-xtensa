@@ -1,0 +1,2 @@
+/// `components/soc/esp32/gpio_periph.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "gpio_periph", entry: "gpio_periph.root", ffi: Ffi { symbols: ["*", "@asm"] } }
