@@ -1,0 +1,5 @@
+# mcpwm_cmpr.c marks its handler IRAM_ATTR: with CONFIG_MCPWM_ISR_IRAM_SAFE it runs with the flash cache off.
+[mapping:blood_mcpwm_cmpr]
+archive: libesp_driver_mcpwm.a
+entries:
+    mcpwm_cmpr: mcpwm_comparator_default_isr (noflash)

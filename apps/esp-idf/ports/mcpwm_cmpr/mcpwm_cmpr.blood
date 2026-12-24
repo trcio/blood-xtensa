@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_mcpwm/src/mcpwm_cmpr.c, with parts of
+// components/hal/esp32/include/hal/mcpwm_ll.h.
+
+/// The motor-control PWM's comparators: every function `components/esp_driver_mcpwm/src/mcpwm_cmpr.c` exports
+/// on the ESP32, and its interrupt handler. A comparator marks a count of its operator's timer, where a
+/// generator can change its output. `mcpwm.blood` has what the driver's files share.
+///
+/// With `CONFIG_MCPWM_ISR_IRAM_SAFE` the handler runs while the flash cache is off. With
+/// `CONFIG_MCPWM_CTRL_FUNC_IN_IRAM` so does `mcpwm_comparator_set_compare_value`, which IDF's `linker.lf` places.
+namespace mcpwm_cmpr;
+
+/// The bits of a comparator in `gen_stmp_cfg`, 4 for each: when a new value may take effect.
+priv const UPDATE: u32 = 7
+priv const UPDATE_BITS: u32 = 4
+
+/// `mcpwm_comparator_config_t`: its flags are the timer at zero, at its peak and at a sync, as the register has
+/// them.
+@repr(C) @derive(Copy)
+pub struct Config { priority: u32, flags: u32 }
+
+priv extern service C { @c_symbol("mcpwm_comparator_default_isr") fn handler() -> std.ffi.CFn<u64>; }
+
+/// The comparator's one event.
+@inline(always) @overflow(wrap)
+priv fn reached(cmpr: u32, oper: u32) -> u32 needs { std.Unsafe } { mcpwm.event(mcpwm.EVENT_COMPARE, mcpwm.get(oper, mcpwm.OPER_ID) + 3 * mcpwm.get(cmpr, mcpwm.CMPR_ID)) }
+
+@overflow(wrap)
+priv fn destroy(cmpr: u32) -> i32 needs { std.Unsafe, mcpwm.Intr, idf.Rtos, idf.Libc, mcpwm.Say, idf.Log } {
+    let oper = mcpwm.get(cmpr, mcpwm.CMPR_OPER)
+    if oper != 0 { mcpwm.unclaim(oper + mcpwm.OPER_MUX, oper + mcpwm.OPER_COMPARATORS, mcpwm.get(cmpr, mcpwm.CMPR_ID)) }
+    if mcpwm.get(cmpr, mcpwm.CMPR_INTR) != 0 {
+        let e = mcpwm.Intr.free(mcpwm.get(cmpr, mcpwm.CMPR_INTR))
+        if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_comparator_destroy", 98, c"uninstall interrupt service failed") }
+    }
+    idf.Libc.free(cmpr)
+    idf.OK
+}
+
+@inline @overflow(wrap)
+priv fn set_up(cmpr: u32, oper: u32, c: Config) -> i32 needs { std.Unsafe, mcpwm.Group, mcpwm.Say, idf.Rtos, idf.Log } {
+    let group = mcpwm.get(oper, mcpwm.OPER_GROUP)
+    let id = mcpwm.claim(oper + mcpwm.OPER_MUX, oper + mcpwm.OPER_COMPARATORS, mcpwm.PER_OPERATOR, cmpr)
+    if id == mcpwm.PER_OPERATOR {
+        let full = mcpwm.refuse_two(idf.NOT_FOUND, c"mcpwm_comparator_register_to_operator", 63, c"%sE (%lu) %s: %s(%d): no free comparator in operator (%d,%d)%s\n", mcpwm.get(group, mcpwm.GROUP_ID), mcpwm.get(oper, mcpwm.OPER_ID))
+        return mcpwm.refuse(full, c"mcpwm_new_comparator", 128, c"register comparator failed")
+    }
+    mcpwm.set(cmpr, mcpwm.CMPR_ID, id)
+    mcpwm.set(cmpr, mcpwm.CMPR_OPER, oper)
+    let agreed = mcpwm.Group.check_priority(group, c.priority)
+    if agreed != idf.OK { return mcpwm.refuse(agreed, c"mcpwm_new_comparator", 136, c"set group interrupt priority failed") }
+    mcpwm.reg_put(mcpwm.oper_reg(oper, mcpwm.COMPARE_UPDATE), UPDATE, UPDATE_BITS * id, c.flags & UPDATE)
+    mcpwm.make_mux(cmpr + mcpwm.CMPR_MUX)
+    idf.OK
+}
+
+@export("mcpwm_new_comparator")
+pub fn new_comparator(oper: u32, config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Group, mcpwm.Intr, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_comparator", 118, c"invalid argument") }
+        if oper == 0 || out == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_new_comparator", 118, c"invalid argument") }
+        let c = given.read()
+        let ranked = mcpwm.check_priority(c.priority, c"mcpwm_new_comparator", 120)
+        if ranked != idf.OK { return ranked }
+        // Zeroed, its type is `MCPWM_OPERATOR_COMPARATOR`.
+        let cmpr = mcpwm.make(mcpwm.CMPR_BYTES)
+        if cmpr == 0 { return mcpwm.refuse(idf.NO_MEM, c"mcpwm_new_comparator", 125, c"no mem for comparator") }
+        let e = set_up(cmpr, oper, c)
+        if e != idf.OK {
+            let _ = destroy(cmpr)
+            return e
+        }
+        idf.store(out, cmpr)
+        mcpwm.debug(c"D (%lu) %s: new operator comparator (%d,%d,%d) at %p\n", mcpwm.get(mcpwm.get(oper, mcpwm.OPER_GROUP), mcpwm.GROUP_ID), mcpwm.get(oper, mcpwm.OPER_ID), mcpwm.get(cmpr, mcpwm.CMPR_ID), cmpr, 0, 0)
+        idf.OK
+    }
+}
+
+@export("mcpwm_del_comparator")
+pub fn del_comparator(cmpr: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Intr, mcpwm.Say, idf.Rtos, idf.Libc, idf.Log } {
+        if cmpr == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_del_comparator", 157, c"invalid argument") }
+        let oper = mcpwm.get(cmpr, mcpwm.CMPR_OPER)
+        let group = mcpwm.get(oper, mcpwm.OPER_GROUP)
+        mcpwm.drop_events(group, reached(cmpr, oper))
+        mcpwm.debug(c"D (%lu) %s: del comparator (%d,%d,%d)\n", mcpwm.get(group, mcpwm.GROUP_ID), mcpwm.get(oper, mcpwm.OPER_ID), mcpwm.get(cmpr, mcpwm.CMPR_ID), 0, 0, 0)
+        let e = destroy(cmpr)
+        if e != idf.OK { mcpwm.refuse(e, c"mcpwm_del_comparator", 177, c"destroy comparator failed") } else { idf.OK }
+    }
+}
+
+@export("mcpwm_comparator_set_compare_value")
+@overflow(wrap)
+pub fn set_compare_value(cmpr: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, mcpwm.Say, idf.Log } {
+        if cmpr == 0 { return mcpwm.refuse_early(idf.INVALID_ARG, c"mcpwm_comparator_set_compare_value", 209, c"invalid argument") }
+        let oper = mcpwm.get(cmpr, mcpwm.CMPR_OPER)
+        let timer = mcpwm.get(oper, mcpwm.OPER_TIMER)
+        if timer == 0 { return mcpwm.refuse_early(idf.INVALID_STATE, c"mcpwm_comparator_set_compare_value", 213, c"timer and operator are not connected") }
+        if ticks > mcpwm.get(timer, mcpwm.TIMER_PEAK) { return mcpwm.refuse_early(idf.INVALID_ARG, c"mcpwm_comparator_set_compare_value", 214, c"compare value out of range") }
+        idf.reg_field(mcpwm.oper_reg(oper, mcpwm.COMPARE_VALUE) + 4 * mcpwm.get(cmpr, mcpwm.CMPR_ID), 0xFFFF, ticks)
+        mcpwm.set(cmpr, mcpwm.CMPR_TICKS, ticks)
+        idf.OK
+    }
+}
+
+@export("mcpwm_comparator_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(cmpr: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, C, mcpwm.Group, mcpwm.Signals, mcpwm.Intr, idf.Rtos, mcpwm.Say, idf.Log } {
+        if cmpr == 0 || callbacks == 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_comparator_register_event_callbacks", 233, c"invalid argument") }
+        if mcpwm.get(cmpr, mcpwm.CMPR_TYPE) != 0 { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_comparator_register_event_callbacks", 234, c"only oper cmpr can register event callback") }
+        let on_reach = idf.load(callbacks)
+        if !mcpwm.callable(on_reach) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_comparator_register_event_callbacks", 244, c"on_reach callback not in IRAM") }
+        if !mcpwm.reachable(user) { return mcpwm.refuse(idf.INVALID_ARG, c"mcpwm_comparator_register_event_callbacks", 247, c"user context not in internal RAM") }
+        let oper = mcpwm.get(cmpr, mcpwm.CMPR_OPER)
+        let group = mcpwm.get(oper, mcpwm.OPER_GROUP)
+        if mcpwm.get(cmpr, mcpwm.CMPR_INTR) == 0 {
+            let e = mcpwm.install(group, 0, reached(cmpr, oper), C.handler(), cmpr, cmpr + mcpwm.CMPR_INTR)
+            if e != idf.OK { return mcpwm.refuse(e, c"mcpwm_comparator_register_event_callbacks", 257, c"install interrupt service for comparator failed") }
+        }
+        idf.enter(group + mcpwm.GROUP_MUX)
+        mcpwm.switch_events(group, reached(cmpr, oper), on_reach != 0)
+        idf.exit(group + mcpwm.GROUP_MUX)
+        mcpwm.set(cmpr, mcpwm.CMPR_ON_REACH, on_reach)
+        mcpwm.set(cmpr, mcpwm.CMPR_USER, user)
+        idf.OK
+    }
+}
+
+@export("mcpwm_comparator_default_isr")
+@overflow(wrap)
+pub fn default_isr(cmpr: u32) {
+    provide { std.Unsafe, mcpwm.Intr } { provide { mcpwm.Callback } {
+        let oper = mcpwm.get(cmpr, mcpwm.CMPR_OPER)
+        let bit = reached(cmpr, oper)
+        let due = mcpwm.take_events(mcpwm.get(oper, mcpwm.OPER_GROUP), bit)
+        let status = idf.reg_read(mcpwm.timer_reg(mcpwm.get(oper, mcpwm.OPER_TIMER), mcpwm.TIMER_STATUS))
+        let data = mcpwm.Event { value: mcpwm.get(cmpr, mcpwm.CMPR_TICKS), detail: status >> mcpwm.STATUS_DOWN_SHIFT & 1 }
+        if mcpwm.call_back(due, bit, mcpwm.get(cmpr, mcpwm.CMPR_ON_REACH), cmpr, mut data, mcpwm.get(cmpr, mcpwm.CMPR_USER)) { mcpwm.Intr.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}
