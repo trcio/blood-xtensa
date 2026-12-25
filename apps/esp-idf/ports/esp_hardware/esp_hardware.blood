@@ -1,0 +1,20 @@
+// SPDX-FileCopyrightText: 2019-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/esp_hardware.c.
+
+/// Randomness for mbedTLS from the chip's own generator: the one function `esp_hardware.c` exports.
+namespace esp_hardware;
+
+priv extern service Random { fn fill(out: u32, bytes: u32) = "esp_fill_random"; }
+
+@export("mbedtls_hardware_poll")
+pub fn poll(data: u32, out: u32, bytes: u32, filled: u32) -> i32 {
+    provide { std.Unsafe, Random } {
+        Random.fill(out, bytes)
+        idf.store(filled, bytes)
+        0
+    }
+}
+
+pub fn root() {}

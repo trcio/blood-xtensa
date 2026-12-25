@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/esp_hardware.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_hardware", entry: "esp_hardware.root", ffi: Ffi { symbols: ["*", "@asm"] } }
