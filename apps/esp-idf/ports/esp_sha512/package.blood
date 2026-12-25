@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/sha/parallel_engine/esp_sha512.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_sha512", entry: "esp_sha512.root", ffi: Ffi { symbols: ["*", "@asm"] } }

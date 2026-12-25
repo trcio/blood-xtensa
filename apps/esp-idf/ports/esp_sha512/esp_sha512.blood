@@ -1,0 +1,248 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/sha/parallel_engine/esp_sha512.c.
+
+/// SHA-512 and SHA-384, for mbedTLS: every function `esp_sha512.c` exports. They share an engine. `engine.blood` has what the hashes share.
+namespace esp_sha512;
+
+/// `mbedtls_sha512_context`, by byte offset: how many bytes there were, 128 bits, the eight 64-bit words of the hash, a block that isn't full yet, whether it
+/// is SHA-384, and where it is hashed.
+priv const TOTAL: u32 = 0
+priv const STATE: u32 = 16
+priv const BUFFER: u32 = 80
+priv const IS_384: u32 = 208
+priv const MODE: u32 = 212
+priv const CONTEXT_BYTES: u32 = 216
+priv const BLOCK: u32 = 128
+
+priv extern service Table {
+    /// `K`, 64 bits for each round, the low half first.
+    @c_static("blood_sha512_rounds", init: [
+        0xD728_AE22, 0x428A_2F98, 0x23EF_65CD, 0x7137_4491, 0xEC4D_3B2F, 0xB5C0_FBCF, 0x8189_DBBC, 0xE9B5_DBA5,
+        0xF348_B538, 0x3956_C25B, 0xB605_D019, 0x59F1_11F1, 0xAF19_4F9B, 0x923F_82A4, 0xDA6D_8118, 0xAB1C_5ED5,
+        0xA303_0242, 0xD807_AA98, 0x4570_6FBE, 0x1283_5B01, 0x4EE4_B28C, 0x2431_85BE, 0xD5FF_B4E2, 0x550C_7DC3,
+        0xF27B_896F, 0x72BE_5D74, 0x3B16_96B1, 0x80DE_B1FE, 0x25C7_1235, 0x9BDC_06A7, 0xCF69_2694, 0xC19B_F174,
+        0x9EF1_4AD2, 0xE49B_69C1, 0x384F_25E3, 0xEFBE_4786, 0x8B8C_D5B5, 0x0FC1_9DC6, 0x77AC_9C65, 0x240C_A1CC,
+        0x592B_0275, 0x2DE9_2C6F, 0x6EA6_E483, 0x4A74_84AA, 0xBD41_FBD4, 0x5CB0_A9DC, 0x8311_53B5, 0x76F9_88DA,
+        0xEE66_DFAB, 0x983E_5152, 0x2DB4_3210, 0xA831_C66D, 0x98FB_213F, 0xB003_27C8, 0xBEEF_0EE4, 0xBF59_7FC7,
+        0x3DA8_8FC2, 0xC6E0_0BF3, 0x930A_A725, 0xD5A7_9147, 0xE003_826F, 0x06CA_6351, 0x0A0E_6E70, 0x1429_2967,
+        0x46D2_2FFC, 0x27B7_0A85, 0x5C26_C926, 0x2E1B_2138, 0x5AC4_2AED, 0x4D2C_6DFC, 0x9D95_B3DF, 0x5338_0D13,
+        0x8BAF_63DE, 0x650A_7354, 0x3C77_B2A8, 0x766A_0ABB, 0x47ED_AEE6, 0x81C2_C92E, 0x1482_353B, 0x9272_2C85,
+        0x4CF1_0364, 0xA2BF_E8A1, 0xBC42_3001, 0xA81A_664B, 0xD0F8_9791, 0xC24B_8B70, 0x0654_BE30, 0xC76C_51A3,
+        0xD6EF_5218, 0xD192_E819, 0x5565_A910, 0xD699_0624, 0x5771_202A, 0xF40E_3585, 0x32BB_D1B8, 0x106A_A070,
+        0xB8D2_D0C8, 0x19A4_C116, 0x5141_AB53, 0x1E37_6C08, 0xDF8E_EB99, 0x2748_774C, 0xE19B_48A8, 0x34B0_BCB5,
+        0xC5C9_5A63, 0x391C_0CB3, 0xE341_8ACB, 0x4ED8_AA4A, 0x7763_E373, 0x5B9C_CA4F, 0xD6B2_B8A3, 0x682E_6FF3,
+        0x5DEF_B2FC, 0x748F_82EE, 0x4317_2F60, 0x78A5_636F, 0xA1F0_AB72, 0x84C8_7814, 0x1A64_39EC, 0x8CC7_0208,
+        0x2363_1E28, 0x90BE_FFFA, 0xDE82_BDE9, 0xA450_6CEB, 0xB2C6_7915, 0xBEF9_A3F7, 0xE372_532B, 0xC671_78F2,
+        0xEA26_619C, 0xCA27_3ECE, 0x21C0_C207, 0xD186_B8C7, 0xCDE0_EB1E, 0xEADA_7DD6, 0xEE6E_D178, 0xF57D_4F7F,
+        0x7217_6FBA, 0x06F0_67AA, 0xA2C8_98A6, 0x0A63_7DC5, 0xBEF9_0DAE, 0x113F_9804, 0x131C_471B, 0x1B71_0B35,
+        0x2304_7D84, 0x28DB_77F5, 0x40C7_2493, 0x32CA_AB7B, 0x15C9_BEBC, 0x3C9E_BE0A, 0x9C10_0D4C, 0x431D_67C4,
+        0xCB3E_42B6, 0x4CC5_D4BE, 0xFC65_7E2A, 0x597F_299C, 0x3AD6_FAEC, 0x5FCB_6FAB, 0x4A47_5817, 0x6C44_198C
+    ], const: true) fn rounds() -> std.ffi.Ptr<u32>;
+    /// The states SHA-512 and SHA-384 start with.
+    @c_static("blood_sha512_starts", init: [
+        0xF3BC_C908, 0x6A09_E667, 0x84CA_A73B, 0xBB67_AE85, 0xFE94_F82B, 0x3C6E_F372, 0x5F1D_36F1, 0xA54F_F53A,
+        0xADE6_82D1, 0x510E_527F, 0x2B3E_6C1F, 0x9B05_688C, 0xFB41_BD6B, 0x1F83_D9AB, 0x137E_2179, 0x5BE0_CD19,
+        0xC105_9ED8, 0xCBBB_9D5D, 0x367C_D507, 0x629A_292A, 0x3070_DD17, 0x9159_015A, 0xF70E_5939, 0x152F_ECD8,
+        0xFFC0_0B31, 0x6733_2667, 0x6858_1511, 0x8EB4_4A87, 0x64F9_8FA7, 0xDB0C_2E0D, 0xBEFA_4FA4, 0x47B5_481D
+    ], const: true) fn starts() -> std.ffi.Ptr<u32>;
+}
+
+/// `sha_type`.
+@inline(always)
+priv fn kind_of(context: u32) -> u32 needs { std.Unsafe } { if engine.get(context, IS_384) != 0 { engine.SHA384 } else { engine.SHA512 } }
+
+/// This file's own, by a C name. In [[update]] the answer is always 0, as in C.
+priv extern service Own {
+    fn renew(mut words: Words) = "blood_sha512_renew";
+    fn update(context: u32, input: u32, bytes: u32) -> i32 = "mbedtls_sha512_update";
+    fn update_with(context: u32, input: engine.Length, bytes: u32) -> i32 = "mbedtls_sha512_update";
+}
+
+@inline(always)
+priv fn mode(context: u32) -> u32 needs { std.Unsafe } { engine.get(context, MODE) }
+
+@export("mbedtls_sha512_init")
+@overflow(wrap)
+pub fn init(context: u32) { provide { idf.Libc } { let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES) } }
+
+@export("mbedtls_sha512_free")
+pub fn free(context: u32) {
+    provide { std.Unsafe, engine.Engine } {
+        if context == 0 { return }
+        if mode(context) == engine.HARDWARE { engine.Engine.unlock(kind_of(context)) }
+        engine.wipe(context, CONTEXT_BYTES)
+    }
+}
+
+/// A copy of a message as far as it has come. The engine stays with the original, so the copy goes on in software.
+@export("mbedtls_sha512_clone")
+@overflow(wrap)
+pub fn clone(to: u32, from: u32) {
+    provide { std.Unsafe, engine.Engine, idf.Libc } {
+        let _ = idf.Libc.copy(to, from, CONTEXT_BYTES)
+        if mode(from) == engine.HARDWARE {
+            engine.Engine.read(engine.SHA512, to + STATE)
+            engine.set(to, MODE, engine.SOFTWARE)
+        }
+    }
+}
+
+@export("mbedtls_sha512_starts")
+@overflow(wrap)
+pub fn start(context: u32, is_384: u32) -> i32 {
+    provide { std.Unsafe, Table, engine.Engine, idf.Libc } {
+        let _ = idf.Libc.fill(context + TOTAL, 0, 16)
+        let _ = idf.Libc.copy(context + STATE, Table.starts().raw().to_u32() + (if is_384 == 0 { 0 } else { 64 }), 64)
+        engine.set(context, IS_384, is_384)
+        // Both kinds have the same engine, so it doesn't matter which one had it.
+        if mode(context) == engine.HARDWARE { engine.Engine.unlock(kind_of(context)) }
+        engine.set(context, MODE, engine.UNUSED)
+        0
+    }
+}
+
+/// The last 16 words of the message's schedule. C keeps all 80, in 640 bytes of stack.
+@repr(C)
+priv struct Words { w: [u64; 16] }
+
+@inline(always) @overflow(wrap)
+priv fn right(n: u64, by: u64) -> u64 { n >> by | n << (64 - by) }
+/// One round, on eight words that change places instead of being moved.
+@inline(always) @overflow(wrap)
+priv fn round(a: u64, b: u64, c: u64, mut d: u64, e: u64, f: u64, g: u64, mut h: u64, x: u64) {
+    h += (right(e, 14) ^ right(e, 18) ^ right(e, 41)) + (g ^ e & (f ^ g)) + x
+    d += h
+    h += (right(a, 28) ^ right(a, 34) ^ right(a, 39)) + (a & b | c & (a | b))
+}
+/// Makes one word of the next 16 out of four before it.
+@inline(always) @overflow(wrap)
+priv fn renew_one(words: u32, i: u32) needs { std.Unsafe } {
+    let (x, y) = (idf.load_wide(words + 8 * (i + 1 & 15)), idf.load_wide(words + 8 * (i + 14 & 15)))
+    idf.store_wide(words + 8 * i, idf.load_wide(words + 8 * i) + idf.load_wide(words + 8 * (i + 9 & 15)) + (right(x, 1) ^ right(x, 8) ^ x >> 7) + (right(y, 19) ^ right(y, 61) ^ y >> 6))
+}
+/// Makes the next 16 words of the schedule in the place of the last. By address, and in a function of its own: LLVM takes an array it sees all of apart into 16
+/// numbers, and then moves them about on the stack.
+@export("blood_sha512_renew")
+@overflow(wrap)
+pub fn renew(words: u32) {
+    provide { std.Unsafe } {
+        for i in 0..16u32 { renew_one(words, i) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn state(context: u32, n: u32) -> u64 needs { std.Unsafe } { idf.load_wide(context + STATE + 8 * n) }
+@inline(always) @overflow(wrap)
+priv fn add(context: u32, n: u32, value: u64) needs { std.Unsafe } { idf.store_wide(context + STATE + 8 * n, state(context, n) + value) }
+
+/// `mbedtls_sha512_software_process`.
+@inline(never) @overflow(wrap)
+priv fn hash_in_software(context: u32, block: u32) needs { std.Unsafe, Own, Table } {
+    let words = Words { w: [0; 16] }
+    for i in 0..16u32 { words.w[(i & 15).to_u64()] = engine.get_big(block + 8 * i).to_u64() << 32 | engine.get_big(block + 8 * i + 4).to_u64() }
+    let rounds = Table.rounds().raw().to_u32()
+    let (a, b, c, d) = (state(context, 0), state(context, 1), state(context, 2), state(context, 3))
+    let (e, f, g, h) = (state(context, 4), state(context, 5), state(context, 6), state(context, 7))
+    let t: u32 = 0
+    while t < 80 {
+        let i = (t & 8).to_u64()
+        if i == 0 && t != 0 { Own.renew(mut words) }
+        let k = rounds + 8 * t
+        round(a, b, c, mut d, e, f, g, mut h, words.w[i] + idf.load_wide(k + 0))
+        round(h, a, b, mut c, d, e, f, mut g, words.w[i + 1] + idf.load_wide(k + 8))
+        round(g, h, a, mut b, c, d, e, mut f, words.w[i + 2] + idf.load_wide(k + 16))
+        round(f, g, h, mut a, b, c, d, mut e, words.w[i + 3] + idf.load_wide(k + 24))
+        round(e, f, g, mut h, a, b, c, mut d, words.w[i + 4] + idf.load_wide(k + 32))
+        round(d, e, f, mut g, h, a, b, mut c, words.w[i + 5] + idf.load_wide(k + 40))
+        round(c, d, e, mut f, g, h, a, mut b, words.w[i + 6] + idf.load_wide(k + 48))
+        round(b, c, d, mut e, f, g, h, mut a, words.w[i + 7] + idf.load_wide(k + 56))
+        t += 8
+    }
+    add(context, 0, a)
+    add(context, 1, b)
+    add(context, 2, c)
+    add(context, 3, d)
+    add(context, 4, e)
+    add(context, 5, f)
+    add(context, 6, g)
+    add(context, 7, h)
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_to_length(context: u32, bytes: u32) needs { std.Unsafe } {
+    let total = idf.load_wide(context + TOTAL) + bytes.to_u64()
+    idf.store_wide(context + TOTAL, total)
+    if total < bytes.to_u64() { idf.store_wide(context + TOTAL + 8, idf.load_wide(context + TOTAL + 8) + 1) }
+}
+
+/// `esp_internal_sha512_parallel_engine_process`: one block. The first one decides where the message is hashed.
+@inline(always) @overflow(wrap)
+priv fn hash(context: u32, block: u32, reads: bool) needs { std.Unsafe, Own, Table, engine.Engine } {
+    let is_first = mode(context) == engine.UNUSED
+    if is_first { engine.set(context, MODE, if engine.Engine.try_lock(kind_of(context)) { engine.HARDWARE } else { engine.SOFTWARE }) }
+    if mode(context) != engine.HARDWARE { return hash_in_software(context, block) }
+    engine.Engine.hash(kind_of(context), block, is_first)
+    if reads { engine.Engine.read(kind_of(context), context + STATE) }
+}
+@export("mbedtls_internal_sha512_process")
+pub fn hash_block(context: u32, block: u32) -> i32 {
+    provide { std.Unsafe, Own, Table, engine.Engine } {
+        hash(context, block, true)
+        0
+    }
+}
+
+@export("mbedtls_sha512_update")
+@overflow(wrap)
+pub fn update(context: u32, input: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Own, Table, engine.Engine, idf.Libc } {
+        if bytes == 0 { return 0 }
+        let held = engine.get(context, TOTAL) & (BLOCK - 1)
+        add_to_length(context, bytes)
+        let (next, left) = (input, bytes)
+        if held != 0 && left >= BLOCK - held {
+            let _ = idf.Libc.copy(context + BUFFER + held, next, BLOCK - held)
+            hash(context, context + BUFFER, false)
+            next += BLOCK - held
+            left -= BLOCK - held
+            held = 0
+        }
+        while left >= BLOCK {
+            hash(context, next, false)
+            next += BLOCK
+            left -= BLOCK
+        }
+        if mode(context) == engine.HARDWARE { engine.Engine.read(kind_of(context), context + STATE) }
+        if left > 0 { let _ = idf.Libc.copy(context + BUFFER + held, next, left) }
+        0
+    }
+}
+
+@export("mbedtls_sha512_finish")
+@overflow(wrap)
+pub fn finish(context: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Own, engine.Data, engine.Engine } {
+        let (low, high) = (idf.load_wide(context + TOTAL), idf.load_wide(context + TOTAL + 8))
+        let (bits, more) = (low << 3, low >> 61 | high << 3)
+        let length = engine.Length { a: (more >> 32).to_u32().swap_bytes(), b: more.to_u32().swap_bytes(), c: (bits >> 32).to_u32().swap_bytes(), d: bits.to_u32().swap_bytes() }
+        let held = engine.get(context, TOTAL) & (BLOCK - 1)
+        let _ = Own.update(context, engine.Data.padding().raw().to_u32(), (if held < BLOCK - 16 { BLOCK - 16 } else { 2 * BLOCK - 16 }) - held)
+        let _ = Own.update_with(context, length, 16)
+        if mode(context) == engine.HARDWARE { engine.Engine.read(kind_of(context), context + STATE) }
+        let words = if engine.get(context, IS_384) == 0 { 8u32 } else { 6u32 }
+        for i in 0..words {
+            engine.set_big(out + 8 * i, engine.get(context, STATE + 8 * i + 4))
+            engine.set_big(out + 8 * i + 4, engine.get(context, STATE + 8 * i))
+        }
+        if mode(context) == engine.HARDWARE {
+            engine.Engine.unlock(kind_of(context))
+            engine.set(context, MODE, engine.SOFTWARE)
+        }
+        0
+    }
+}
+
+pub fn root() {}
