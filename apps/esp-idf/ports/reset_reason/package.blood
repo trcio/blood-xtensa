@@ -1,0 +1,2 @@
+/// `components/esp_system/port/soc/esp32/reset_reason.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "reset_reason", entry: "reset_reason.root", ffi: Ffi { symbols: ["*", "@asm"] } }

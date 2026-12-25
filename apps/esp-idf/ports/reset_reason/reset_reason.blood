@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: 2018-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/soc/esp32/reset_reason.c.
+
+/// Why the chip last reset: every function `components/esp_system/port/soc/esp32/reset_reason.c` exports, and its
+/// constructor, which works the answer out before `app_main`.
+///
+/// The hardware knows only that software asked. A panic, a watchdog or the brownout detector leaves a hint in an RTC
+/// register first, from its handler, so [[set_hint]] is in IRAM. With `CONFIG_ESP_PANIC_HANDLER_IRAM` IDF's own
+/// `linker.lf` puts [[get_hint]] there too.
+namespace reset_reason;
+
+/// `RTC_RESET_CAUSE_REG`: a hint in its low half and again in the high one, under a top bit that says there is one.
+priv const HINT: u32 = 0x3FF4_80B8
+priv const HINT_THERE: u32 = 0x8000_0000
+priv const HINT_BITS: u32 = 0x7FFF
+
+/// `esp_reset_reason_t`.
+priv const UNKNOWN: u32 = 0
+priv const POWER_ON: u32 = 1
+priv const SOFTWARE: u32 = 3
+priv const PANIC: u32 = 4
+priv const INTERRUPT_WATCHDOG: u32 = 5
+priv const TASK_WATCHDOG: u32 = 6
+priv const OTHER_WATCHDOG: u32 = 7
+priv const DEEP_SLEEP: u32 = 8
+priv const BROWNOUT: u32 = 9
+priv const SDIO: u32 = 10
+
+priv extern service Data {
+    @c_static("blood_reset_reason", init: [0]) fn reason() -> std.ffi.MutPtr<u32>;
+    /// `__attribute__((constructor))`.
+    @c_static("blood_reset_reason_constructor", init: ["blood_reset_reason_init"], section: ".ctors") fn constructor() -> std.ffi.MutPtr<u32>;
+    fn of_core(core: i32) -> u32 = "esp_rom_get_reset_reason";
+}
+
+/// The reason, from the ROM's `soc_reset_reason_t` for core 0 and the hint.
+@inline
+priv fn work_out(code: u32, hint: u32) -> u32 {
+    if code == 1 { return POWER_ON }
+    // The chip or core 0, by software.
+    if code == 3 || code == 12 { return if hint == PANIC || hint == BROWNOUT || hint == TASK_WATCHDOG || hint == INTERRUPT_WATCHDOG { hint } else { SOFTWARE } }
+    if code == 5 { return DEEP_SLEEP }
+    if code == 6 { return SDIO }
+    // The watchdogs of the two timer groups; then the RTC's, and what they do to one core.
+    if code == 7 { return TASK_WATCHDOG }
+    if code == 8 { return INTERRUPT_WATCHDOG }
+    if code == 9 || code == 11 || code == 13 || code == 16 { return OTHER_WATCHDOG }
+    if code == 15 { return BROWNOUT }
+    UNKNOWN
+}
+
+/// The hint works once.
+@export("blood_reset_reason_init")
+pub fn init() {
+    provide { std.Unsafe, Data } {
+        let hint = get_hint()
+        idf.store(Data.reason().raw().to_u32(), work_out(Data.of_core(0), hint))
+        if hint != UNKNOWN { idf.reg_write(HINT, 0) }
+    }
+}
+
+@export("esp_reset_reason")
+pub fn reason() -> u32 { provide { std.Unsafe, Data } { idf.load(Data.reason().raw().to_u32()) } }
+
+@export("esp_reset_reason_set_hint")
+pub fn set_hint(hint: u32) {
+    provide { std.Unsafe, idf.Libc } {
+        idf.check(hint & ~HINT_BITS == 0, c"reset_reason.c", 92, c"esp_reset_reason_set_hint", c"(hint & (~RST_REASON_MASK)) == 0")
+        idf.reg_write(HINT, hint | hint << 16 | HINT_THERE)
+    }
+}
+
+@export("esp_reset_reason_get_hint")
+pub fn get_hint() -> u32 {
+    provide { std.Unsafe } {
+        let kept = idf.reg_read(HINT)
+        let low = kept & HINT_BITS
+        if kept & HINT_THERE == 0 || kept >> 16 & HINT_BITS != low { UNKNOWN } else { low }
+    }
+}
+
+pub fn root() {}

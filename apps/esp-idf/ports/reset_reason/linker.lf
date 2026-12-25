@@ -1,0 +1,5 @@
+# reset_reason.c marks this IRAM_ATTR.
+[mapping:blood_reset_reason]
+archive: libesp_system.a
+entries:
+    reset_reason: esp_reset_reason_set_hint (noflash)
