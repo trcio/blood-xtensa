@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/hw_random.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "hw_random", entry: "hw_random.root", ffi: Ffi { symbols: ["*", "@asm"] } }

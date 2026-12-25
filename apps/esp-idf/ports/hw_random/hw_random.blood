@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: 2016-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/hw_random.c.
+
+/// The hardware's random numbers: both functions `components/esp_hw_support/hw_random.c` exports. The first runs
+/// before the scheduler and with the flash cache off, so `linker.lf` puts it in IRAM.
+namespace hw_random;
+
+/// `WDEV_RND_REG`, by the address that reads it over the AHB bus.
+priv const RANDOM: u32 = 0x6003_5144
+
+priv extern service Chip {
+    /// The cycle count when the last word was read.
+    @c_static("blood_random_last", init: [0]) fn last() -> std.ffi.MutPtr<u32>;
+    fn cpu_hertz() -> i32 = "esp_clk_cpu_freq";
+    fn apb_hertz() -> i32 = "esp_clk_apb_freq";
+    @asm("rsr.ccount %0") fn cycles() -> u32;
+    /// C's `/`, which here leaves division by zero to the CPU.
+    @asm("quos %0, %1, %2") fn divide(a: i32, b: i32) -> u32;
+}
+
+/// The register gains two bits of entropy each APB cycle while a radio is on, so 16 of those pass between words.
+/// The reads made while waiting are mixed into the result.
+@export("esp_random")
+@overflow(wrap)
+pub fn random() -> u32 {
+    provide { std.Unsafe, Chip } {
+        let wait = 16 * Chip.divide(Chip.cpu_hertz(), Chip.apb_hertz())
+        let last = Chip.last().raw().to_u32()
+        let mixed: u32 = 0
+        let now: u32 = 0
+        while true {
+            now = Chip.cycles()
+            mixed ^= idf.reg_read(RANDOM)
+            if now - idf.load(last) >= wait { break }
+        }
+        idf.store(last, now)
+        mixed ^ idf.reg_read(RANDOM)
+    }
+}
+
+@export("esp_fill_random")
+@overflow(wrap)
+pub fn fill(buffer: u32, bytes: u32) {
+    provide { std.Unsafe, idf.Libc } {
+        idf.check(buffer != 0, c"hw_random.c", 92, c"esp_fill_random", c"buf != NULL")
+        let at = buffer
+        let end = buffer + bytes
+        while at != end {
+            let word = random()
+            let stop = if end - at < 4 { end } else { at + 4 }
+            while at != stop {
+                idf.store_u8(at, word & 0xFF)
+                word = word >> 8
+                at += 1
+            }
+        }
+    }
+}
+
+pub fn root() {}

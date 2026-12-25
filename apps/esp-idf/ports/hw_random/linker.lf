@@ -1,0 +1,5 @@
+# hw_random.c marks this IRAM_ATTR.
+[mapping:blood_hw_random]
+archive: libesp_hw_support.a
+entries:
+    hw_random: esp_random (noflash)
