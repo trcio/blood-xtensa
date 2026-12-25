@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/adc_share_hw_ctrl.c.
+
+/// Who has each ADC, among the drivers, Wi-Fi and the PHY: every function
+/// `components/esp_hw_support/adc_share_hw_ctrl.c` exports on the ESP32, which has no calibration of its own to share.
+namespace adc_share_hw_ctrl;
+
+priv const FIRST: u32 = 0
+priv const SECOND: u32 = 1
+priv const TIMEOUT: i32 = 0x107
+
+priv extern service Data {
+    /// A `_lock_t` for each unit, which newlib makes a mutex of when it is first taken.
+    @c_static("blood_adc_locks", init: [0, 0]) fn locks() -> std.ffi.MutPtr<u32>;
+    /// The spinlock, then how many use the ADC as a peripheral of the bus.
+    @c_static("blood_adc_users", init: [0xB33FFFFF, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Lock {
+    fn acquire(lock: u32) = "_lock_acquire";
+    fn try_acquire(lock: u32) -> i32 = "_lock_try_acquire";
+    fn release(lock: u32) = "_lock_release";
+}
+
+@inline @overflow(wrap)
+priv fn lock_of(unit: u32) -> u32 needs { Data } { Data.locks().raw().to_u32() + 4 * unit }
+@inline
+priv fn mux() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn users() -> u32 needs { Data } { mux() + 8 }
+
+/// `ESP_RETURN_ON_FALSE` and `ESP_LOGE`.
+/// In line at each place, as gcc has it: the texts are literals then, and no check for a null brings in Blood's panic.
+@inline(always)
+priv fn refused(line: i32, text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.check(idf.ERROR, c"adc_share_hw_ctrl", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"adc_share_hw_ctrl", c"adc_lock_release", line, text)
+    }
+}
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.text(idf.ERROR, c"adc_share_hw_ctrl", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"adc_share_hw_ctrl", text)
+    }
+}
+
+@export("adc_lock_acquire")
+pub fn acquire(unit: u32) -> i32 {
+    provide { Data, Lock } { if unit <= SECOND { Lock.acquire(lock_of(unit)) } }
+    idf.OK
+}
+
+@export("adc_lock_release")
+pub fn release(unit: u32) -> i32 {
+    provide { std.Unsafe, Data, Lock, idf.Log } {
+        if unit > SECOND { return idf.OK }
+        if idf.load(lock_of(unit)) == 0 {
+            if unit == SECOND { refused(147, c"adc2 lock release without acquiring") } else { refused(152, c"adc1 lock release without acquiring") }
+            return idf.INVALID_STATE
+        }
+        Lock.release(lock_of(unit))
+        idf.OK
+    }
+}
+
+@export("adc_lock_try_acquire")
+pub fn try_acquire(unit: u32) -> i32 {
+    provide { Data, Lock } { if unit <= SECOND && Lock.try_acquire(lock_of(unit)) == -1 { TIMEOUT } else { idf.OK } }
+}
+
+/// Wi-Fi takes the second unit for as long as it needs it.
+@export("adc2_wifi_acquire")
+pub fn wifi_acquire() -> i32 {
+    provide { idf.Log } {
+        let _ = acquire(SECOND)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+            idf.Log.text(idf.DEBUG, c"adc_share_hw_ctrl", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"adc_share_hw_ctrl", c"Wi-Fi takes adc2 lock.")
+        }
+        idf.OK
+    }
+}
+@export("adc2_wifi_release")
+pub fn wifi_release() -> i32 { release(SECOND) }
+
+/// The ESP32's ADC has no clock to turn on or registers to reset, so what is left of C here is the count.
+@export("adc_apb_periph_claim")
+@overflow(wrap)
+pub fn claim() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter_from_task(mux())
+        idf.store_i32(users(), idf.load_i32(users()) + 1)
+        idf.exit_from_task(mux())
+    }
+}
+@export("adc_apb_periph_free")
+@overflow(wrap)
+pub fn free() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } {
+        idf.enter_from_task(mux())
+        let left = idf.load_i32(users()) - 1
+        idf.store_i32(users(), left)
+        idf.exit_from_task(mux())
+        if left < 0 {
+            error(c"adc_apb_periph_free called, but `s_adc_digi_ctrlr_cnt == 0`")
+            idf.Libc.abort()
+        }
+    }
+}
+
+pub fn root() {}
