@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2015-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/esp32/adc_cali_line_fitting.c.
+
+/// ADC readings to millivolts by a line, `coefficient_a * reading + coefficient_b`, and past reading 2880 at
+/// 12 dB by a table: every function `components/esp_adc/esp32/adc_cali_line_fitting.c` exports. The line comes
+/// from what the factory burned into this chip's eFuses, two measured points or its reference voltage, or
+/// else from the reference voltage the caller gives.
+namespace adc_cali_line_fitting;
+
+/// `adc_cali_scheme_t`.
+priv const CONVERT: u32 = 0
+priv const CONTEXT: u32 = 4
+priv const SCHEME_BYTES: u32 = 8
+
+/// The context, this file's own.
+priv const UNIT: u32 = 0
+priv const ATTENUATION: u32 = 4
+priv const BITS: u32 = 8
+priv const COEFFICIENT_A: u32 = 12
+priv const COEFFICIENT_B: u32 = 16
+priv const REFERENCE: u32 = 20
+priv const CONTEXT_BYTES: u32 = 24
+
+/// `adc_cali_line_fitting_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { unit: u32, attenuation: u32, bits: u32, reference: u32 }
+
+/// `adc_cali_line_fitting_efuse_val_t`.
+priv const BY_REFERENCE: u32 = 0
+priv const BY_TWO_POINTS: u32 = 1
+priv const BY_DEFAULT: u32 = 2
+
+/// The eFuses' words: the flag that block 3 holds calibration values, the reference voltage at bits 8 to 12,
+/// and the two points of both units, ADC1's in the low half.
+priv const BLOCK0_WORD3: u32 = 0x3FF5_A00C
+priv const BLOCK0_WORD4: u32 = 0x3FF5_A010
+priv const BLOCK3_WORD3: u32 = 0x3FF5_A084
+priv const BLOCK3_CALIBRATED: u32 = 1 << 14
+
+priv const UNITS: u32 = 2
+priv const ATTENUATIONS: u32 = 4
+priv const DB_12: u32 = 3
+/// The most a 12-bit reading can be.
+priv const FULL_SCALE: i32 = 4095
+
+/// The table has a point every 64 readings from 2880 on, at a reference of 1000 mV and one of 1200.
+priv const TABLE_START: i32 = 2880
+priv const TABLE_STEP: i32 = 64
+priv const TABLE_POINTS: u32 = 20
+priv const LOW_REFERENCE: i32 = 1000
+priv const HIGH_REFERENCE: i32 = 1200
+
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
+priv const CAPS: u32 = 0x804
+
+/// Each has ADC1's row, then ADC2's.
+priv extern service Data {
+    /// By attenuation: the scale of the line when it comes from two points, and what is added to it.
+    @c_static("blood_adc_points_scale", init: [65504, 86975, 120389, 224310, 65467, 86861, 120416, 224708], const: true) fn points_scale() -> std.ffi.Ptr<u32>;
+    @c_static("blood_adc_points_offset", init: [0, 1, 27, 54, 0, 9, 26, 66], const: true) fn points_offset() -> std.ffi.Ptr<u32>;
+    /// The same when it comes from the reference voltage.
+    @c_static("blood_adc_reference_scale", init: [57431, 76236, 105481, 196602, 57236, 76175, 105678, 197170], const: true) fn reference_scale() -> std.ffi.Ptr<u32>;
+    @c_static("blood_adc_reference_offset", init: [75, 78, 107, 142, 63, 66, 89, 128], const: true) fn reference_offset() -> std.ffi.Ptr<u32>;
+    /// Millivolts at each point of the table, at the low reference and at the high.
+    @c_static("blood_adc_low_curves", init: [
+        2240, 2297, 2352, 2405, 2457, 2512, 2564, 2616, 2664, 2709, 2754, 2795, 2832, 2868, 2903, 2937, 2969, 3000, 3030, 3060,
+        2238, 2293, 2347, 2399, 2451, 2507, 2561, 2613, 2662, 2710, 2754, 2792, 2831, 2869, 2904, 2937, 2968, 2999, 3029, 3059], const: true) fn low_curves() -> std.ffi.Ptr<u32>;
+    @c_static("blood_adc_high_curves", init: [
+        2667, 2706, 2745, 2780, 2813, 2844, 2873, 2901, 2928, 2956, 2982, 3006, 3032, 3059, 3084, 3110, 3135, 3160, 3184, 3209,
+        2657, 2698, 2738, 2774, 2807, 2838, 2867, 2894, 2921, 2946, 2971, 2996, 3020, 3043, 3067, 3092, 3116, 3139, 3162, 3185], const: true) fn high_curves() -> std.ffi.Ptr<u32>;
+    @c_symbol("adc_cali_line_fitting_convert") fn convert() -> std.ffi.CFn<u64>;
+}
+
+priv const TAG: std.ffi.CStr = c"adc_cali"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always) @overflow(wrap)
+priv fn entry(table: std.ffi.Ptr<u32>, index: u32) -> u32 needs { std.Unsafe } { idf.load(table.raw().to_u32() + 4 * index) }
+
+/// The two-point values of a unit, both of them, as the eFuses hold them: 7 bits for the reading at 150 mV
+/// and the 9 above for the one at 850 mV.
+@inline(always) @overflow(wrap)
+priv fn points(unit: u32) -> u32 needs { std.Unsafe } { idf.reg_read(BLOCK3_WORD3) >> 16 * unit & 0xFFFF }
+@inline(always)
+priv fn low_point(points: u32) -> u32 { points & 127 }
+@inline(always)
+priv fn high_point(points: u32) -> u32 { points >> 7 & 511 }
+
+/// Whether the eFuses hold the two points: the flag says so, and none of the four is 0.
+@overflow(wrap)
+priv fn has_points() -> bool needs { std.Unsafe } {
+    if idf.reg_read(BLOCK0_WORD3) & BLOCK3_CALIBRATED == 0 { return false }
+    let (one, two) = (points(0), points(1))
+    low_point(one) != 0 && low_point(two) != 0 && high_point(one) != 0 && high_point(two) != 0
+}
+
+/// How far the chip's reference voltage is from 1100 mV, in steps of 7 mV: a sign, then four bits. 0 is none
+/// burned.
+@inline(always)
+priv fn reference_bits() -> u32 needs { std.Unsafe } { idf.reg_read(BLOCK0_WORD4) >> 8 & 31 }
+@overflow(wrap)
+priv fn burned_reference() -> u32 needs { std.Unsafe } {
+    let bits = reference_bits()
+    let steps = bits & 15
+    1100 + 7 * (if bits & 16 != 0 { 0 - steps } else { steps })
+}
+
+/// The deviation a two-point value stands for, in two's complement, `sign` being its top bit. The lowest one
+/// comes out as 0, as in C.
+@inline(always) @overflow(wrap)
+priv fn deviation(bits: u32, sign: u32) -> u32 { if bits & sign != 0 { 0 - (~bits + 1 & sign - 1) } else { bits } }
+
+/// The line through the readings at 150 and 850 mV.
+@overflow(wrap)
+priv fn fit_points(context: u32, unit: u32, attenuation: u32) needs { std.Unsafe, Data } {
+    let bits = points(unit)
+    let high = (if unit == 0 { 3265 } else { 3406 }) + 4 * deviation(high_point(bits), 256)
+    let low = (if unit == 0 { 278 } else { 421 }) + 4 * deviation(low_point(bits), 64)
+    let run = high - low
+    let row = ATTENUATIONS * unit + attenuation
+    set(context, COEFFICIENT_A, (700 * entry(Data.points_scale(), row) + run / 2) / run)
+    set(context, COEFFICIENT_B, 850 - (700 * high + run / 2) / run + entry(Data.points_offset(), row))
+}
+
+/// The typical line, scaled by the reference voltage.
+@overflow(wrap)
+priv fn fit_reference(context: u32, unit: u32, attenuation: u32, reference: u32) needs { std.Unsafe, Data } {
+    let row = ATTENUATIONS * unit + attenuation
+    set(context, REFERENCE, reference)
+    set(context, COEFFICIENT_A, reference * entry(Data.reference_scale(), row) / 4096)
+    set(context, COEFFICIENT_B, entry(Data.reference_offset(), row))
+}
+
+/// As in C, a chip with nothing burned and no reference given leaves the context's memory taken.
+@export("adc_cali_create_scheme_line_fitting")
+@overflow(wrap)
+pub fn create(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"adc_cali_create_scheme_line_fitting", 157, c"invalid argument: null pointer") }
+        let c = given.read()
+        if c.unit >= UNITS { return refuse(idf.INVALID_ARG, c"adc_cali_create_scheme_line_fitting", 158, c"invalid ADC unit") }
+        if c.attenuation >= ATTENUATIONS { return refuse(idf.INVALID_ARG, c"adc_cali_create_scheme_line_fitting", 159, c"invalid ADC attenuation") }
+        if c.bits != 0 && (c.bits < 9 || c.bits > 12) { return refuse(idf.INVALID_ARG, c"adc_cali_create_scheme_line_fitting", 160, c"invalid bitwidth") }
+        let scheme = idf.Libc.calloc(1, SCHEME_BYTES, CAPS)
+        if scheme == 0 { return refuse(idf.NO_MEM, c"adc_cali_create_scheme_line_fitting", 163, c"no mem for adc calibration scheme") }
+        let context = idf.Libc.calloc(1, CONTEXT_BYTES, CAPS)
+        if context == 0 {
+            let e = refuse(idf.NO_MEM, c"adc_cali_create_scheme_line_fitting", 166, c"no memory for the calibration characteristics")
+            idf.Libc.free(scheme)
+            return e
+        }
+        if sdkconfig.ADC_CALI_EFUSE_TP_ENABLE != 0 && has_points() {
+            fit_points(context, c.unit, c.attenuation)
+        } else if sdkconfig.ADC_CALI_EFUSE_VREF_ENABLE != 0 && reference_bits() != 0 {
+            fit_reference(context, c.unit, c.attenuation, burned_reference())
+        } else if c.reference != 0 {
+            fit_reference(context, c.unit, c.attenuation, c.reference)
+        } else {
+            let e = refuse(idf.INVALID_ARG, c"adc_cali_create_scheme_line_fitting", 184, c"default vref didn't set")
+            idf.Libc.free(scheme)
+            return e
+        }
+        set(context, UNIT, c.unit)
+        set(context, ATTENUATION, c.attenuation)
+        set(context, BITS, if c.bits == 0 { 12 } else { c.bits })
+        set(scheme, CONVERT, std.ffi.CFn.raw(Data.convert()).to_u32())
+        set(scheme, CONTEXT, context)
+        idf.store(out, scheme)
+        idf.OK
+    }
+}
+
+@export("adc_cali_scheme_line_fitting_check_efuse")
+pub fn check_efuse(out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if out == 0 { return refuse(idf.INVALID_ARG, c"adc_cali_scheme_line_fitting_check_efuse", 215, c"invalid argument: null pointer") }
+        idf.store(out, if has_points() { BY_TWO_POINTS } else if reference_bits() != 0 { BY_REFERENCE } else { BY_DEFAULT })
+        idf.OK
+    }
+}
+
+@export("adc_cali_delete_scheme_line_fitting")
+pub fn delete(scheme: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, idf.Log } {
+        if scheme == 0 { return refuse(idf.INVALID_ARG, c"adc_cali_delete_scheme_line_fitting", 230, c"invalid argument: null pointer") }
+        idf.Libc.free(get(scheme, CONTEXT))
+        set(scheme, CONTEXT, 0)
+        idf.Libc.free(scheme)
+        idf.OK
+    }
+}
+
+@inline @overflow(wrap)
+priv fn on_line(context: u32, reading: i32) -> i32 needs { std.Unsafe } {
+    ((get(context, COEFFICIENT_A) * reading.to_u32() + 32768) / 65536 + get(context, COEFFICIENT_B)).to_i32()
+}
+
+/// Between the table's four points around a reading and a reference voltage, by both distances at once.
+@overflow(wrap)
+priv fn in_table(context: u32, reading: i32) -> i32 needs { std.Unsafe, Data } {
+    let past = reading - TABLE_START
+    let point = past / TABLE_STEP
+    let row = TABLE_POINTS * get(context, UNIT) + point.to_u32()
+    let reference = get(context, REFERENCE).to_i32()
+    let (to_high, from_low) = (HIGH_REFERENCE - reference, reference - LOW_REFERENCE)
+    let from_point = past - TABLE_STEP * point
+    let to_next = TABLE_STEP - from_point
+    let here = entry(Data.low_curves(), row).to_i32() * to_high + entry(Data.high_curves(), row).to_i32() * from_low
+    let next = entry(Data.low_curves(), row + 1).to_i32() * to_high + entry(Data.high_curves(), row + 1).to_i32() * from_low
+    let area = (HIGH_REFERENCE - LOW_REFERENCE) * TABLE_STEP
+    (here * to_next + next * from_point + area / 2) / area
+}
+
+/// The scheme's `raw_to_voltage`, whose caller has checked the pointers.
+@export("adc_cali_line_fitting_convert")
+@overflow(wrap)
+pub fn convert(context: u32, raw: i32, voltage: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        let reading = raw << (12 - get(context, BITS) & 31).to_i32()
+        if reading > FULL_SCALE { reading = FULL_SCALE }
+        if sdkconfig.ADC_CALI_LUT_ENABLE == 0 || get(context, ATTENUATION) != DB_12 || reading < TABLE_START {
+            idf.store_i32(voltage, on_line(context, reading))
+            return idf.OK
+        }
+        let millivolts = in_table(context, reading)
+        // Over the table's first step the answer moves from the line to the table.
+        let past = reading - TABLE_START
+        if past <= TABLE_STEP {
+            let line = on_line(context, reading)
+            millivolts = ((line * TABLE_STEP + millivolts * past - line * past + TABLE_STEP / 2).to_u32() / TABLE_STEP.to_u32()).to_i32()
+        }
+        idf.store_i32(voltage, millivolts)
+        idf.OK
+    }
+}
+
+pub fn root() {}

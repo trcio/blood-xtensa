@@ -1,0 +1,2 @@
+blood_replace(COMPONENT esp_adc OBJECT adc_cali_line_fitting SOURCES adc_cali_line_fitting.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG ADC_CALI_EFUSE_TP_ENABLE ADC_CALI_EFUSE_VREF_ENABLE ADC_CALI_LUT_ENABLE)
