@@ -1,0 +1,2 @@
+/// `components/esp_system/port/soc/esp32/cache_err_int.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "cache_err_int", entry: "cache_err_int.root", ffi: Ffi { symbols: ["*", "@asm"] } }

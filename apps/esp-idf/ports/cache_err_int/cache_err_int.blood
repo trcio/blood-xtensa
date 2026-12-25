@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/soc/esp32/cache_err_int.c.
+
+/// The interrupt for a read of flash or external RAM while the cache is off: both functions
+/// `components/esp_system/port/soc/esp32/cache_err_int.c` exports. The interrupt's level is above what C can take, so
+/// `xtensa_vectors.S` goes straight to the panic handler, which asks [[core]] who did it.
+///
+/// With `CONFIG_ESP_PANIC_HANDLER_IRAM` IDF's own `linker.lf` keeps this file in IRAM.
+namespace cache_err_int;
+
+/// `ETS_MEMACCESS_ERR_INUM`, which follows the level the options choose, and `ETS_CACHE_IA_INTR_SOURCE`.
+priv const NUMBER: u32 = if sdkconfig.ESP_SYSTEM_CHECK_INT_LEVEL_5 != 0 { 26 } else { 25 }
+priv const SOURCE: u32 = 68
+
+/// `DPORT_CACHE_IA_INT_EN_REG`: six kinds of access for each core.
+priv const ENABLE: u32 = 0x3FF0_05A0
+priv const OF_CORE_0: u32 = 0xF_C000
+priv const OF_CORE_1: u32 = 0x3F
+
+/// `DPORT_PRO_DCACHE_DBUG3_REG` and `DPORT_APP_DCACHE_DBUG3_REG`, where six bits say what a core did.
+priv const STATUS_0: u32 = 0x3FF0_03FC
+priv const STATUS_1: u32 = 0x3FF0_0424
+priv const FAULTS: u32 = 0x7E00
+
+priv extern service Os {
+    fn intr_on(number: u32) = "esp_intr_enable_source";
+    fn intr_off(number: u32) = "esp_intr_disable_source";
+    fn route(core: u32, source: u32, number: u32) = "esp_rom_route_intr_matrix";
+}
+
+/// On each core. The interrupt goes to the core that calls this, whichever core's access raises it.
+@export("esp_cache_err_int_init")
+pub fn init() {
+    provide { std.Unsafe, Os, idf.Cpu, idf.Dport } {
+        let core = idf.core_id()
+        Os.intr_off(NUMBER)
+        Os.route(core, SOURCE, NUMBER)
+        idf.dport_set(ENABLE, if core == 0 { OF_CORE_0 } else { OF_CORE_1 })
+        Os.intr_on(NUMBER)
+    }
+}
+
+/// The core whose access it was, or -1.
+@export("esp_cache_err_get_cpuid")
+pub fn core() -> i32 {
+    provide { std.Unsafe, idf.Dport } { if idf.dport_read(STATUS_0) & FAULTS != 0 { 0 } else if idf.dport_read(STATUS_1) & FAULTS != 0 { 1 } else { -1 } }
+}
+
+pub fn root() {}
