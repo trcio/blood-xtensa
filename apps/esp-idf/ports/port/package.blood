@@ -1,0 +1,2 @@
+/// `components/freertos/FreeRTOS-Kernel/portable/xtensa/port.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "port", entry: "port.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

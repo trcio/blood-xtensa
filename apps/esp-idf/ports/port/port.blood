@@ -1,0 +1,389 @@
+// FreeRTOS Kernel V10.5.1
+// Copyright (C) 2015-2019 Cadence Design Systems, Inc.
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2015-2019 Cadence Design Systems, Inc
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023-2024 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/portable/xtensa/port.c.
+
+/// What FreeRTOS needs of the ESP32's cores, beside `portasm.S`: critical sections, a new task's first context,
+/// and what a core keeps about itself, which the assembly reads and writes too. Every function and variable
+/// `components/freertos/FreeRTOS-Kernel/portable/xtensa/port.c` exports is here or, where the configuration sets its
+/// size or value, in `layout.c`.
+///
+/// A critical section masks interrupts up to level 3 on this core and takes a spinlock against the other. It
+/// may be entered again inside itself, on the same lock or on others; interrupts come back with the last exit.
+namespace port;
+
+/// Offsets in a saved context, `XtExcFrame`: where it returns to, the program counter, the processor status and
+/// four registers. Behind the frame's registers is the thread pointer. A new task gets a frame of its own.
+priv const F_EXIT: u32 = 0
+priv const F_PC: u32 = 4
+priv const F_PS: u32 = 8
+priv const F_SP: u32 = 16
+priv const F_ARG_1: u32 = 36
+priv const F_ARG_2: u32 = 40
+priv const F_THREAD: u32 = 112
+priv const FRAME_BYTES: u32 = 192
+/// `PS_UM | PS_EXCM | PS_WOE | PS_CALLINC(1)`: as if the task had been called with `call4`.
+priv const FIRST_PS: u32 = 0x5_0030
+/// `XT_CP_SIZE`: where a task's floating-point registers are saved, at the top of its stack.
+priv const COPROCESSOR_BYTES: u32 = 96
+
+priv const NAME_BYTES: u32 = sdkconfig.FREERTOS_MAX_TASK_NAME_LEN
+priv const POINTERS: u32 = sdkconfig.FREERTOS_THREAD_LOCAL_STORAGE_POINTERS
+/// A spinlock counts how often it was taken, up to this.
+priv const COUNT_MAX: u32 = 0xFF
+priv const LOCKS: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0
+
+/// For each core. The assembly uses the first, second and fifth by name.
+priv extern service Data {
+    /// Whether the scheduler has started, and how many interrupts deep the core is.
+    @c_static("port_xSchedulerRunning", init: [0, 0]) fn running() -> std.ffi.MutPtr<u32>;
+    @c_static("port_interruptNesting", init: [0, 0]) fn nesting() -> std.ffi.MutPtr<u32>;
+    /// How many critical sections deep, and the interrupt level before the first.
+    @c_static("port_uxCriticalNesting", init: [0, 0]) fn depth() -> std.ffi.MutPtr<u32>;
+    @c_static("port_uxOldInterruptState", init: [0, 0]) fn old_level() -> std.ffi.MutPtr<u32>;
+    /// Whether to switch tasks when the last interrupt ends.
+    @c_static("port_switch_flag", init: [0, 0]) fn switch_flag() -> std.ffi.MutPtr<u32>;
+    /// Offsets into a control block, from `layout.c`.
+    @c_symbol("offset_pxEndOfStack") fn stack_end() -> std.ffi.Ptr<u32>;
+    @c_symbol("offset_xCoreID") fn core() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_port_pointers") fn pointers() -> std.ffi.Ptr<u32>;
+    /// The initial thread-local variables, and what the linker script knows of where they are.
+    @c_symbol("_thread_local_start") fn tls_start() -> std.ffi.Ptr<u32>;
+    @c_symbol("_thread_local_end") fn tls_end() -> std.ffi.Ptr<u32>;
+    @c_symbol("_flash_rodata_start") fn rodata_start() -> std.ffi.Ptr<u32>;
+    @c_symbol("_flash_rodata_align") fn rodata_align() -> std.ffi.Ptr<u8>;
+    @c_symbol("_xt_user_exit") fn user_exit() -> std.ffi.CFn<u64>;
+    @c_symbol("vPortTaskWrapper") fn wrapper() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Os {
+    fn coprocessors_init() = "_xt_coproc_init";
+    fn setup_timer() = "vPortSetupTimer";
+    fn spill_windows() = "xthal_window_spill";
+    fn compare_and_set(at: u32, expected: u32, new: u32) -> bool = "esp_cpu_compare_and_set";
+    fn print(text: std.ffi.CStr) -> i32 = "esp_rom_printf";
+    fn print_pointer(text: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, index: u32, callback: u32) -> i32 = "esp_rom_printf";
+    fn log_name(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, name: u32) = "esp_log_write";
+    fn task_name(task: u32) -> u32 = "pcTaskGetName";
+    fn abort_with(mut text: Text) = "esp_system_abort";
+    fn write_text(mut out: Text, room: u32, format: std.ffi.CStr, ...name: u32) -> i32 = "snprintf";
+    fn set_watchpoint(number: i32, at: u32, bytes: u32, kind: u32) -> i32 = "esp_cpu_set_watchpoint";
+    fn is_executable(at: u32) -> bool = "esp_ptr_executable";
+    fn release_coprocessors(area: u32, core: u32) = "_xt_coproc_release";
+    fn before_delete(tcb: u32) = "vTaskPreDeletionHook";
+}
+
+/// This file's own, by their C names, so that each is in the image once.
+priv extern service Own {
+    fn enter(mux: u32, timeout: i32) -> i32 = "xPortEnterCriticalTimeout";
+    fn exit(mux: u32) = "vPortExitCritical";
+    fn in_isr() -> i32 = "xPortInIsrContext";
+}
+
+priv extern service Callback {
+    @indirect fn task(code: u64, arg: u32);
+    @indirect fn deleted(callback: u64, index: u32, value: u32);
+}
+
+priv extern service Interrupts {
+    @asm("rsil %0, 3") fn mask() -> u32;
+    @asm("rsr.ps %0") fn status() -> u32;
+    @asm("wsr.ps %0 ; rsync") fn set_status(status: u32);
+    @asm("rsr.ccount %0") fn cycles() -> u32;
+    /// `call0 _frxt_dispatch`, which loads the first task's context and never returns.
+    @asm("movi %0, _frxt_dispatch ; callx0 %0") fn dispatch() -> u32;
+}
+
+/// A line that names a task of up to 16 characters, the default: C's `buf`, of 75.
+@repr(C)
+pub struct Text { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64 }
+
+/// `XTOS_RESTORE_JUST_INTLEVEL`: the interrupt level of an earlier processor status, and the rest as it is.
+@inline(always)
+priv fn restore_level(old: u32) needs { Interrupts } { Interrupts.set_status(Interrupts.status() & ~15u32 | old & 15) }
+@inline(always) @overflow(wrap)
+priv fn of(cores: std.ffi.MutPtr<u32>) -> u32 needs { idf.Cpu } { cores.raw().to_u32() + 4 * idf.core_id() }
+
+/// `assert(ok)` on a line of `spinlock.h`, whose functions C takes in line here.
+@inline(always)
+priv fn check_lock(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"spinlock.h", line, func, expr) }
+
+/// `esp_cpu_compare_and_set`, in line but where a lock may be in external memory, which has no such instruction.
+@inline(always)
+priv fn take(mux: u32, me: u32) -> bool needs { Os, idf.Cpu } { if sdkconfig.SPIRAM != 0 { Os.compare_and_set(mux, idf.MUX_FREE, me) } else { idf.exchange(mux, idf.MUX_FREE, me) } }
+
+/// `spinlock_acquire`, with interrupts masked. The owner is written as the core's own ID register, and `timeout` is in
+/// cycles, 0 for one try and -1 for as long as it takes.
+@inline(always) @overflow(wrap)
+priv fn acquire(mux: u32, timeout: i32) -> bool needs { Os, Interrupts, idf.Cpu, idf.Words, idf.Libc } {
+    check_lock(mux != 0, 84, c"spinlock_acquire", c"lock")
+    let me = idf.Cpu.prid()
+    if idf.word_at(mux, 0) == me {
+        let count = idf.word_at(mux, 4)
+        check_lock(count > 0 && count < COUNT_MAX, 105, c"spinlock_acquire", c"lock->count > 0 && lock->count < 0xFF")
+        idf.set_word_at(mux, 4, count + 1)
+        return true
+    }
+    if !take(mux, me) {
+        if timeout == 0 { return false }
+        let start = Interrupts.cycles()
+        while !take(mux, me) { if timeout != -1 && Interrupts.cycles() - start > timeout.to_u32() { return false } }
+    }
+    check_lock(idf.word_at(mux, 4) == 0, 153, c"spinlock_acquire", c"lock->count == 0")
+    idf.set_word_at(mux, 4, 1)
+    true
+}
+/// `spinlock_release`. The count is 0 before the owner goes: the other core may take the lock at once.
+@inline(always) @overflow(wrap)
+priv fn release(mux: u32) needs { idf.Cpu, idf.Words, idf.Libc } {
+    check_lock(mux != 0, 180, c"spinlock_release", c"lock")
+    check_lock(idf.word_at(mux, 0) == idf.Cpu.prid(), 190, c"spinlock_release", c"core_owner_id == lock->owner")
+    let count = idf.word_at(mux, 4) - 1
+    idf.set_word_at(mux, 4, count)
+    if count == 0 { idf.set_word_at(mux, 0, idf.MUX_FREE) } else { check_lock(count < 0x100, 196, c"spinlock_release", c"lock->count < 0x100") }
+}
+
+/// Enters a critical section, or gives up after `timeout` cycles.
+@export("xPortEnterCriticalTimeout")
+@overflow(wrap)
+pub fn enter(mux: u32, timeout: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Interrupts, idf.Cpu, idf.Words, idf.Libc } {
+        let old = Interrupts.mask()
+        if LOCKS && !acquire(mux, timeout) {
+            restore_level(old)
+            return idf.FALSE
+        }
+        let depth_at = of(Data.depth())
+        let depth = idf.load(depth_at) + 1
+        idf.store(depth_at, depth)
+        if depth == 1 { idf.store(of(Data.old_level()), old) }
+        idf.TRUE
+    }
+}
+
+@export("vPortExitCritical")
+@overflow(wrap)
+pub fn exit(mux: u32) {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu, idf.Words, idf.Libc, kernel.Port } {
+        if LOCKS { release(mux) }
+        let depth_at = of(Data.depth())
+        let depth = idf.load_i32(depth_at)
+        kernel.check(depth > 0, c"port.blood", c"vPortExitCritical", c"nesting > 0")
+        if depth <= 0 { return }
+        idf.store_i32(depth_at, depth - 1)
+        if depth == 1 { restore_level(idf.load(of(Data.old_level()))) }
+    }
+}
+
+/// With `CONFIG_FREERTOS_CHECK_PORT_CRITICAL_COMPLIANCE`, what tasks' critical sections call.
+@export("xPortEnterCriticalTimeoutCompliance")
+pub fn enter_compliant(mux: u32, timeout: i32) -> i32 { provide { Os, Own, idf.Libc } { if refuses() { idf.FALSE } else { Own.enter(mux, timeout) } } }
+@export("vPortExitCriticalCompliance")
+pub fn exit_compliant(mux: u32) { provide { Os, Own, idf.Libc } { if !refuses() { Own.exit(mux) } } }
+@inline(never)
+priv fn refuses() -> bool needs { Os, Own, idf.Libc } {
+    if Own.in_isr() == idf.FALSE { return false }
+    let _ = Os.print(c"port*_CRITICAL called from ISR context. Aborting!\n")
+    idf.Libc.abort()
+    true
+}
+
+/// Whether this runs in an interrupt. A task could move to the other core between finding out which one this is and
+/// reading what it keeps.
+@export("xPortInIsrContext")
+pub fn in_isr() -> i32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu } {
+        let old = Interrupts.mask()
+        let deep = idf.load(of(Data.nesting()))
+        Interrupts.set_status(old)
+        if deep != 0 { idf.TRUE } else { idf.FALSE }
+    }
+}
+@export("vPortAssertIfInISR")
+pub fn assert_not_in_isr() { provide { Own, idf.Libc, kernel.Port } { kernel.check(Own.in_isr() == 0, c"port.blood", c"vPortAssertIfInISR", c"xPortInIsrContext() == 0") } }
+/// The same for an interrupt of a level that nothing masks, in which [[in_isr]] must not lower it.
+@export("xPortInterruptedFromISRContext")
+pub fn interrupted_isr() -> i32 { provide { std.Unsafe, Data, idf.Cpu } { if idf.reg_read(of(Data.nesting())) != 0 { idf.TRUE } else { idf.FALSE } } }
+
+@export("vPortYieldOtherCore")
+pub fn yield_other(core: u32) { provide { idf.Rtos } { idf.Rtos.yield_core(core) } }
+
+// The scheduler's start.
+
+/// Starts the scheduler on this core, with the task `tasks.c` chose for it.
+@export("xPortStartScheduler")
+pub fn start() -> i32 {
+    provide { std.Unsafe, Data, Os, Interrupts, idf.Cpu } {
+        let _ = Interrupts.mask()
+        Os.coprocessors_init()
+        Os.setup_timer()
+        idf.store(of(Data.running()), 1)
+        // The registers of this function's callers go to their stack, which nothing returns to.
+        Os.spill_windows()
+        let _ = Interrupts.dispatch()
+        idf.TRUE
+    }
+}
+@export("vPortEndScheduler")
+pub fn end() { provide { idf.Libc } { idf.Libc.abort() } }
+
+/// With `CONFIG_FREERTOS_TASK_FUNCTION_WRAPPER`, which debuggers show under every task: calls the task's function, which
+/// must not return.
+@export("vPortTaskWrapper")
+pub fn wrapper(code: u32, arg: u32) {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        if code != 0 { provide { Callback } { Callback.task(code.to_u64(), arg) } }
+        returned()
+    }
+}
+/// Apart from [[wrapper]], whose frame every task has on its stack for good.
+@inline(never)
+priv fn returned() needs { Os, idf.Libc, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Os.log_name(idf.ERROR, c"FreeRTOS", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: FreeRTOS Task \"%s\" should not return, Aborting now!\u{1b}[0m\n" } else { c"E (%lu) %s: FreeRTOS Task \"%s\" should not return, Aborting now!\n" },
+            idf.Log.timestamp(), c"FreeRTOS", Os.task_name(0))
+    }
+    idf.Libc.abort()
+}
+
+/// Builds a new task's stack, from the highest address down: room for floating-point registers, the task's own copy of
+/// the thread-local variables, and a context to switch to that starts `code(arg)`. The saved stack pointer.
+@export("pxPortInitialiseStack")
+@overflow(wrap)
+pub fn build_stack(top: u32, code: u32, arg: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Libc, kernel.Port } {
+        kernel.check(top & 15 == 0, c"port.blood", c"pxPortInitialiseStack", c"(uxStackPointer & portBYTE_ALIGNMENT_MASK) == 0")
+        let area = top - COPROCESSOR_BYTES & ~15u32
+        // Nothing saved, nothing to load, and where the registers would be.
+        idf.store(area, 0)
+        idf.store(area + 4, 0)
+        idf.store(area + 8, area + 12)
+
+        let start = Data.tls_start().raw().to_u32()
+        let tls_bytes = Data.tls_end().raw().to_u32() - start + 15 & ~15u32
+        let tls = area - tls_bytes & ~15u32
+        let _ = idf.Libc.copy(tls, start, tls_bytes)
+        // Code finds a variable at the thread pointer plus its offset in the flash image's read-only data, plus the 8 bytes
+        // the ABI keeps free there, rounded up to the section's alignment.
+        let align = Data.rodata_align().raw().to_u32()
+        let thread = tls - (start - Data.rodata_start().raw().to_u32()) - (8 + align - 1 & ~(align - 1))
+
+        let frame = tls - FRAME_BYTES & ~15u32
+        let _ = idf.Libc.fill(frame, 0, tls - frame)
+        idf.store(frame + F_SP, frame + FRAME_BYTES)
+        idf.store(frame + F_EXIT, Data.user_exit().raw().to_u32())
+        idf.store(frame + F_PS, FIRST_PS)
+        if sdkconfig.FREERTOS_TASK_FUNCTION_WRAPPER != 0 {
+            idf.store(frame + F_PC, Data.wrapper().raw().to_u32())
+            idf.store(frame + F_ARG_1, code)
+            idf.store(frame + F_ARG_2, arg)
+        } else {
+            idf.store(frame + F_PC, code)
+            idf.store(frame + F_ARG_1, arg)
+        }
+        idf.store(frame + F_THREAD, thread)
+        frame
+    }
+}
+
+@export("xPortGetTickRateHz")
+pub fn tick_rate() -> u32 { sdkconfig.FREERTOS_HZ }
+
+/// Watches the last 32 bytes of a stack for writes, with the core's second watchpoint.
+@export("vPortSetStackWatchpoint")
+@overflow(wrap)
+pub fn watch_stack(stack: u32) { provide { Os } { let _ = Os.set_watchpoint(1, stack + 31 & ~31u32, 32, 1) } }
+
+/// A task ran over its stack. An app may have a function of its own for it.
+@export("vApplicationStackOverflowHook", weak: true)
+pub fn stack_overflowed(_task: u32, name: u32) {
+    provide { Os, idf.Libc } {
+        if NAME_BYTES <= 16 {
+            let text = Text { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 0, j: 0 }
+            let _ = Os.write_text(mut text, 80, c"***ERROR*** A stack overflow in task %s has been detected.", name)
+            Os.abort_with(mut text)
+        }
+        // A longer name would need more of a stack that has none left.
+        let _ = Os.print(c"***ERROR*** A stack overflow in a task has been detected.\n")
+        idf.Libc.abort()
+    }
+}
+
+// A task's end.
+
+/// `vPortTLSPointersDelCb`: gives each thread-local storage pointer to its callback.
+@export("vPortTLSPointersDelCb")
+@overflow(wrap)
+pub fn pointers_deleted(tcb: u32) {
+    provide { std.Unsafe, Data, Os, idf.Libc, idf.Log, idf.Early } {
+        if sdkconfig.FREERTOS_TLSP_DELETION_CALLBACKS == 0 { return }
+        let pointers = tcb + Data.pointers().read_unchecked()
+        for i in 0..POINTERS {
+            let callback = idf.load(pointers + 4 * (POINTERS + i))
+            if callback == 0 { continue }
+            if !Os.is_executable(callback) {
+                if idf.early_on() {
+                    let _ = Os.print_pointer(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Fatal error: TLSP deletion callback at index %d overwritten with non-excutable pointer %p\u{1b}[0m\n" } else { c"E (%lu) %s: Fatal error: TLSP deletion callback at index %d overwritten with non-excutable pointer %p\n" },
+                        idf.Log.timestamp(), c"FreeRTOS", i, callback)
+                }
+                idf.Libc.abort()
+            }
+            provide { Callback } { Callback.deleted(callback.to_u64(), i, idf.load(pointers + 4 * i)) }
+        }
+    }
+}
+
+/// `vPortCleanUpCoprocArea`: the core forgets that this task's floating-point registers are in it, or are to be saved.
+@export("vPortCleanUpCoprocArea")
+@overflow(wrap)
+pub fn coprocessors_deleted(tcb: u32) {
+    provide { std.Unsafe, Data, Os } {
+        let area = idf.load(tcb + Data.stack_end().read_unchecked()) - COPROCESSOR_BYTES & ~15u32
+        Os.release_coprocessors(area, if kernel.ONE_CORE { 0 } else { idf.load(tcb + Data.core().read_unchecked()) })
+    }
+}
+
+/// `tasks.c` calls this before it frees a task.
+@export("vPortTCBPreDeleteHook")
+pub fn before_delete(tcb: u32) {
+    provide { Os, Deleted } {
+        if sdkconfig.FREERTOS_TASK_PRE_DELETION_HOOK != 0 { Os.before_delete(tcb) }
+        if sdkconfig.FREERTOS_TLSP_DELETION_CALLBACKS != 0 { Deleted.pointers(tcb) }
+        Deleted.coprocessors(tcb)
+    }
+}
+priv extern service Deleted {
+    fn pointers(tcb: u32) = "vPortTLSPointersDelCb";
+    fn coprocessors(tcb: u32) = "vPortCleanUpCoprocArea";
+}
+
+pub fn root() {}
