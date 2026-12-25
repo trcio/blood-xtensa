@@ -18,11 +18,12 @@ foreach(var BLOOD_COMPILER BLOOD_ESP_CLANG BLOOD_STD BLOOD_PORTS)
     endif()
 endforeach()
 
-# blood_replace(COMPONENT <name> OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
+# blood_replace(COMPONENT <name> [TARGET <cmake target>] OBJECT <basename> [SOURCES <C file name>...] PACKAGE <dir>
 #               [SHARED <module or file>...] [CONFIG <sdkconfig option>...] [WITHOUT <export>...] [ALIASES <name>=<export>...]
 #               [RENAME <exported name>=<C name>...])
 #
-# Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. layout.c beside the
+# Takes SOURCES out of COMPONENT and puts PACKAGE's object in, as <OBJECT>.blood.o. TARGET names the library when the
+# component builds C files into another one than its own, as mbedtls does with mbedcrypto. layout.c beside the
 # package, when there is one, is compiled in with them: it holds the C types to the offsets the Blood
 # uses. Each SHARED one goes in beside idf.blood: a module of idf/ by its name, or another port's .blood
 # file by its path, as C files share a private header. Each CONFIG option reaches
@@ -32,11 +33,14 @@ endforeach()
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
 # RENAME gives a symbol the C name Blood's compiler does not let a file export.
 function(blood_replace)
-    cmake_parse_arguments(arg "" "COMPONENT;OBJECT;PACKAGE" "SOURCES;SHARED;CONFIG;WITHOUT;ALIASES;RENAME" ${ARGN})
+    cmake_parse_arguments(arg "" "COMPONENT;TARGET;OBJECT;PACKAGE" "SOURCES;SHARED;CONFIG;WITHOUT;ALIASES;RENAME" ${ARGN})
     idf_component_get_property(lib ${arg_COMPONENT} COMPONENT_LIB)
     if(NOT TARGET ${lib})
         message(STATUS "Blood: ${arg_COMPONENT} is not in this app, so ${arg_OBJECT} stays out")
         return()
+    endif()
+    if(arg_TARGET)
+        set(lib ${arg_TARGET})
     endif()
     get_target_property(sources ${lib} SOURCES)
     foreach(source ${arg_SOURCES})
