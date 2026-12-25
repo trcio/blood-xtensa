@@ -1,0 +1,350 @@
+// SPDX-FileCopyrightText: 2006-2015 ARM Limited
+// SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/aes/block/esp_aes.c.
+
+/// AES on the ESP32's hardware, for mbedTLS: every function `aes/block/esp_aes.c` exports. The hardware does one block at a time, and the modes
+/// that chain blocks are done here.
+///
+/// A spinlock keeps the hardware for one caller, for a whole buffer, with interrupts off on this core. That is about 1.5 µs for each
+/// block of 16 bytes: a caller that can't have interrupts late has to pass short buffers.
+namespace esp_aes;
+
+/// `esp_aes_context`: the key's length in bytes, how much of it the hardware has, and the key.
+priv const KEY_BYTES: u32 = 0
+priv const IN_HARDWARE: u32 = 1
+priv const KEY: u32 = 2
+
+/// `ESP_AES_ENCRYPT` and `ESP_AES_DECRYPT`.
+priv const ENCRYPT: i32 = 1
+priv const DECRYPT: i32 = 0
+/// `MBEDTLS_ERR_AES_*`.
+priv const INVALID_KEY_LENGTH: i32 = -0x20
+priv const BAD_INPUT: i32 = -0x21
+priv const INVALID_LENGTH: i32 = -0x22
+
+@repr(C) @derive(Copy)
+pub struct Block { a: u32, b: u32, c: u32, d: u32 }
+
+priv extern service Data { @c_static("blood_aes_mux", init: [0xB33F_FFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>; }
+/// `aes_hal.c`, and mbedTLS's way to clear memory for good.
+priv extern service Hardware {
+    fn set_key(key: u32, bytes: u32, mode: i32) -> u8 = "aes_hal_setkey";
+    fn transform(input: u32, out: u32) = "aes_hal_transform_block";
+    fn wipe(at: u32, bytes: u32) = "mbedtls_platform_zeroize";
+}
+/// This file's own, and `esp_aes_common.c`'s.
+priv extern service Own {
+    fn acquire() = "esp_aes_acquire_hardware";
+    fn release() = "esp_aes_release_hardware";
+    fn has_key(context: u32) -> bool = "valid_key_length";
+    fn encrypt(context: u32, input: u32, out: u32) -> i32 = "esp_internal_aes_encrypt";
+    fn decrypt(context: u32, input: u32, out: u32) -> i32 = "esp_internal_aes_decrypt";
+}
+
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"esp-aes", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-aes", text) }
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { idf.Log.text(idf.DEBUG, c"esp-aes", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-aes", text) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn byte(at: u32, n: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + n) }
+@inline(always) @overflow(wrap)
+priv fn set_byte(at: u32, n: u32, value: u32) needs { std.Unsafe } { idf.store_u8(at + n, value) }
+@inline(always)
+priv fn block_at(at: u32) -> Block needs { std.Unsafe } { Block { a: get(at, 0), b: get(at, 4), c: get(at, 8), d: get(at, 12) } }
+@inline(always)
+priv fn set_block(at: u32, value: Block) needs { std.Unsafe } {
+    set(at, 0, value.a)
+    set(at, 4, value.b)
+    set(at, 8, value.c)
+    set(at, 12, value.d)
+}
+@inline(always)
+priv fn xor(a: Block, b: Block) -> Block { Block { a: a.a ^ b.a, b: a.b ^ b.b, c: a.c ^ b.c, d: a.d ^ b.d } }
+
+// The hardware.
+
+@export("esp_aes_acquire_hardware")
+pub fn acquire() {
+    provide { std.Unsafe, Data, crypto_clock.Shared, idf.Rtos } {
+        idf.enter_from_task(Data.mux().raw().to_u32())
+        crypto_clock.start(crypto_clock.AES, crypto_clock.SIGNATURE | crypto_clock.SECURE_BOOT)
+    }
+}
+@export("esp_aes_release_hardware")
+pub fn release() {
+    provide { std.Unsafe, Data, crypto_clock.Shared, idf.Rtos } {
+        crypto_clock.stop(crypto_clock.AES)
+        idf.exit_from_task(Data.mux().raw().to_u32())
+    }
+}
+
+/// How much of the key the hardware has: read and written each time, so that a fault that skips a step leaves a trace.
+@inline(always) @overflow(wrap)
+priv fn in_hardware(context: u32) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { std.ffi.MutPtr<u8>.from_raw((context + IN_HARDWARE).to_u64()) }
+/// Takes the hardware and gives it the key.
+@inline(never) @overflow(wrap)
+priv fn begin(context: u32, mode: i32) needs { std.Unsafe, Hardware, Own } {
+    Own.acquire()
+    std.ffi.volatile_store_u8(in_hardware(context), 0)
+    std.ffi.volatile_store_u8(in_hardware(context), Hardware.set_key(context + KEY, byte(context, KEY_BYTES), mode))
+}
+
+/// `esp_aes_block`: one block, between [[begin]] and the release. Nothing of the input ever comes out as it went in: without the key in the hardware the
+/// output is zeros and the answer an error, and a block that didn't change, as when a fault skipped the hardware, ends the program.
+@inline(never)
+priv fn transform(context: u32, input: u32, out: u32) -> i32 needs { std.Unsafe, Hardware, idf.Libc } {
+    if std.ffi.volatile_load_u8(std.ffi.Ptr<u8>.from_raw(in_hardware(context).raw())).to_u32() != byte(context, KEY_BYTES) {
+        Hardware.wipe(out, 16)
+        return INVALID_LENGTH
+    }
+    let before = block_at(input)
+    Hardware.transform(input, out)
+    if get(out, 0) == before.a && get(out, 4) == before.b && get(out, 8) == before.c && get(out, 12) == before.d {
+        let _ = idf.Libc.fill(out, 0, 16)
+        Hardware.wipe(out, 16)
+        idf.Libc.abort()
+    }
+    0
+}
+
+/// `esp_aes_validate_input` and `valid_key_length`: 0, or the error for what is missing.
+@inline(always)
+priv fn problem(context: u32, input: u32, out: u32) -> i32 needs { idf.Log } {
+    if context == 0 { debug(c"No AES context supplied") } else if input == 0 { debug(c"No input supplied") } else if out == 0 { debug(c"No output supplied") } else { return 0 }
+    BAD_INPUT
+}
+
+// The modes.
+
+/// One block by itself.
+@inline(never)
+priv fn one(context: u32, mode: i32, input: u32, out: u32) -> i32 needs { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    if problem(context, input, out) != 0 { return BAD_INPUT }
+    if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+    begin(context, mode)
+    let code = transform(context, input, out)
+    Own.release()
+    code
+}
+@export("esp_internal_aes_encrypt")
+pub fn encrypt(context: u32, input: u32, out: u32) -> i32 { provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } { one(context, ENCRYPT, input, out) } }
+@export("esp_internal_aes_decrypt")
+pub fn decrypt(context: u32, input: u32, out: u32) -> i32 { provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } { one(context, DECRYPT, input, out) } }
+@export("esp_aes_encrypt")
+pub fn encrypt_quietly(context: u32, input: u32, out: u32) { provide { Own } { let _ = Own.encrypt(context, input, out) } }
+@export("esp_aes_decrypt")
+pub fn decrypt_quietly(context: u32, input: u32, out: u32) { provide { Own } { let _ = Own.decrypt(context, input, out) } }
+@export("esp_aes_crypt_ecb")
+pub fn ecb(context: u32, mode: i32, input: u32, out: u32) -> i32 { provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } { one(context, mode, input, out) } }
+
+/// Each block is XORed with the encrypted one before it. `iv` stands before the first, and is left as the last.
+@export("esp_aes_crypt_cbc")
+@overflow(wrap)
+pub fn cbc(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+        if problem(context, input, out) != 0 { return BAD_INPUT }
+        if iv == 0 {
+            debug(c"No IV supplied")
+            return BAD_INPUT
+        }
+        if bytes & 15 != 0 { return INVALID_LENGTH }
+        if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+        begin(context, mode)
+        let (from, to, code) = (input, out, 0i32)
+        while from != input + bytes && code == 0 {
+            if mode == DECRYPT {
+                // The input may be where the output goes.
+                let sealed = block_at(from)
+                code = transform(context, from, to)
+                if code == 0 {
+                    set_block(to, xor(block_at(to), block_at(iv)))
+                    set_block(iv, sealed)
+                }
+            } else {
+                set_block(to, xor(block_at(from), block_at(iv)))
+                code = transform(context, to, to)
+                if code == 0 { set_block(iv, block_at(to)) }
+            }
+            from += 16
+            to += 16
+        }
+        Own.release()
+        code
+    }
+}
+
+/// What the modes that make a stream of bytes need: it, and the place in it, which goes from one call to the next.
+@inline(always)
+priv fn stream_problem(context: u32, input: u32, out: u32, iv: u32, offset: u32) -> i32 needs { idf.Log } {
+    if problem(context, input, out) != 0 { return BAD_INPUT }
+    if iv == 0 {
+        error(c"No IV supplied")
+        return BAD_INPUT
+    }
+    if offset == 0 {
+        error(c"No IV offset supplied")
+        return BAD_INPUT
+    }
+    0
+}
+
+/// The stream is each encrypted block, encrypted again.
+@export("esp_aes_crypt_cfb128")
+@overflow(wrap)
+pub fn cfb128(context: u32, mode: i32, bytes: u32, offset: u32, iv: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+        if stream_problem(context, input, out, iv, offset) != 0 { return BAD_INPUT }
+        if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+        let n = idf.load(offset)
+        begin(context, ENCRYPT)
+        for i in 0..bytes {
+            if n == 0 {
+                let code = transform(context, iv, iv)
+                if code != 0 {
+                    Own.release()
+                    return code
+                }
+            }
+            let (c, s) = (byte(input, i), byte(iv, n))
+            set_byte(out, i, c ^ s)
+            set_byte(iv, n, if mode == DECRYPT { c } else { c ^ s })
+            n = n + 1 & 15
+        }
+        idf.store(offset, n)
+        Own.release()
+        0
+    }
+}
+
+/// The same a byte at a time: a block of work for each.
+@export("esp_aes_crypt_cfb8")
+@overflow(wrap)
+pub fn cfb8(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+        if problem(context, input, out) != 0 { return BAD_INPUT }
+        if iv == 0 {
+            error(c"No IV supplied")
+            return BAD_INPUT
+        }
+        if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+        begin(context, ENCRYPT)
+        for i in 0..bytes {
+            let before = block_at(iv)
+            let code = transform(context, iv, iv)
+            if code != 0 {
+                Own.release()
+                return code
+            }
+            let c = byte(input, i)
+            let o = c ^ byte(iv, 0)
+            set_byte(out, i, o)
+            // The encrypted byte goes in at the end, and the first one out.
+            let last = if mode == DECRYPT { c } else { o }
+            set_block(iv, Block { a: before.a >> 8 | before.b << 24, b: before.b >> 8 | before.c << 24, c: before.c >> 8 | before.d << 24, d: before.d >> 8 | last << 24 })
+        }
+        Own.release()
+        0
+    }
+}
+
+/// XORs what is left of a block's stream, from byte `n` on, with up to `bytes` of input, and says with how many. Whole blocks go a word at a time, where C goes by
+/// bytes, so that interrupts are off for less time.
+@inline(never) @overflow(wrap)
+priv fn mix(stream: u32, n: u32, input: u32, out: u32, bytes: u32) -> u32 needs { std.Unsafe } {
+    let count = if bytes < 16 - n { bytes } else { 16 - n }
+    if count == 16 && (input | out | stream) & 3 == 0 {
+        set_block(out, xor(block_at(input), block_at(stream)))
+        return 16
+    }
+    for i in 0..count { set_byte(out, i, byte(input, i) ^ byte(stream, n + i)) }
+    count
+}
+
+/// Adds 1 to 16 bytes, the last one first.
+@inline(never) @overflow(wrap)
+priv fn count_up(counter: u32) needs { std.Unsafe } {
+    let i: u32 = 15
+    while true {
+        set_byte(counter, i, byte(counter, i) + 1)
+        if byte(counter, i) != 0 || i == 0 { return }
+        i -= 1
+    }
+}
+/// The stream is a counter, encrypted. The same for both ways.
+@export("esp_aes_crypt_ctr")
+@overflow(wrap)
+pub fn ctr(context: u32, bytes: u32, offset: u32, counter: u32, stream: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+        if problem(context, input, out) != 0 { return BAD_INPUT }
+        if stream == 0 {
+            error(c"No stream supplied")
+            return BAD_INPUT
+        }
+        if counter == 0 {
+            error(c"No nonce supplied")
+            return BAD_INPUT
+        }
+        if offset == 0 {
+            error(c"No nonce offset supplied")
+            return BAD_INPUT
+        }
+        if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+        begin(context, ENCRYPT)
+        let done: u32 = 0
+        while done != bytes {
+            if idf.load(offset) == 0 {
+                let code = transform(context, counter, stream)
+                if code != 0 {
+                    Own.release()
+                    return code
+                }
+                count_up(counter)
+            }
+            let count = mix(stream, idf.load(offset), input + done, out + done, bytes - done)
+            done += count
+            idf.store(offset, idf.load(offset) + count & 15)
+        }
+        Own.release()
+        0
+    }
+}
+
+/// The stream is the start, encrypted again and again.
+@export("esp_aes_crypt_ofb")
+@overflow(wrap)
+pub fn ofb(context: u32, bytes: u32, offset: u32, iv: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+        if stream_problem(context, input, out, iv, offset) != 0 { return BAD_INPUT }
+        if idf.load(offset) > 15 { return BAD_INPUT }
+        if !Own.has_key(context) { return INVALID_KEY_LENGTH }
+        begin(context, ENCRYPT)
+        let done: u32 = 0
+        while done != bytes {
+            if idf.load(offset) == 0 {
+                let code = transform(context, iv, iv)
+                if code != 0 {
+                    Own.release()
+                    return code
+                }
+            }
+            let count = mix(iv, idf.load(offset), input + done, out + done, bytes - done)
+            done += count
+            idf.store(offset, idf.load(offset) + count & 15)
+        }
+        Own.release()
+        0
+    }
+}
+
+pub fn root() {}

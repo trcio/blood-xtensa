@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/aes/block/esp_aes.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_aes", entry: "esp_aes.root", ffi: Ffi { symbols: ["*", "@asm"] } }
