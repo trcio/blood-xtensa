@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp_clk_tree_common.c, with parts of
+// components/hal/esp32/include/hal/clk_tree_ll.h.
+
+/// The slow clocks' frequencies, nominal or measured against the crystal: every function
+/// `components/esp_hw_support/port/esp_clk_tree_common.c` exports.
+namespace esp_clk_tree_common;
+
+/// `esp_clk_tree_src_freq_precision_t`: the last measurement, the nominal frequency, or a new measurement.
+priv const CACHED: u32 = 0
+priv const NOMINAL: u32 = 1
+priv const EXACT: u32 = 2
+
+priv const RC_FAST_HZ: u32 = 8_500_000
+priv const RC_FAST_D256_HZ: u32 = 33_203
+priv const XTAL32K_HZ: u32 = 32_768
+priv const MHZ: u32 = 1_000_000
+
+/// What `rtc_clk_cal` measures, and over how many of its cycles.
+priv const RTC_MUX: u32 = 0
+priv const D256: u32 = 1
+priv const XTAL32K: u32 = 2
+priv const CYCLES: u32 = 100
+priv const RTC_CYCLES: u32 = sdkconfig.RTC_CLK_CAL_CYCLES
+
+/// `RTC_CNTL_CLK_CONF_REG`: bit 29 runs the fast clock from the RC oscillator, over the divider in bits 12 to 14.
+priv const CLOCK_CONFIG: u32 = 0x3FF4_8070
+/// `RTC_SLOW_CLK_CAL_REG`.
+priv const PERIOD: u32 = 0x3FF4_8050
+/// A second in microseconds, with the 19 bits of fraction a period has.
+priv const SECOND: u64 = 1_000_000 << 19
+
+priv extern service Clocks {
+    /// What was measured last: the RC oscillator over 256, then the crystal of 32 kHz. 0 before.
+    @c_static("blood_clk_tree_measured", init: [0, 0]) fn measured() -> std.ffi.MutPtr<u32>;
+    fn period(clock: u32, cycles: u32) -> u32 = "rtc_clk_cal";
+    fn frequency(period: u32) -> u32 = "rtc_clk_freq_cal";
+    fn rtc_slow_nominal() -> u32 = "clk_hal_lp_slow_get_freq_hz";
+    fn crystal_mhz() -> u32 = "clk_hal_xtal_get_freq_mhz";
+    fn set_period(period: u32) = "esp_clk_slowclk_cal_set";
+}
+
+/// One of the two clocks whose measurement is kept, at `kept`.
+priv fn get(clock: u32, kept: u32, nominal: u32, precision: u32) -> u32 needs { std.Unsafe, Clocks } {
+    if precision == NOMINAL { return nominal }
+    if precision > EXACT { return 0 }
+    if precision == EXACT || idf.load(kept) == 0 { idf.store(kept, Clocks.frequency(Clocks.period(clock, CYCLES))) }
+    idf.load(kept)
+}
+
+@export("esp_clk_tree_rc_fast_d256_get_freq_hz")
+pub fn rc_fast_d256(precision: u32) -> u32 {
+    provide { std.Unsafe, Clocks } { get(D256, Clocks.measured().raw().to_u32(), RC_FAST_D256_HZ, precision) }
+}
+
+@export("esp_clk_tree_xtal32k_get_freq_hz")
+@overflow(wrap)
+pub fn xtal32k(precision: u32) -> u32 {
+    provide { std.Unsafe, Clocks } { get(XTAL32K, Clocks.measured().raw().to_u32() + 4, XTAL32K_HZ, precision) }
+}
+
+/// Measures the RTC's slow clock and keeps the period where the system time reads it. Told to count no cycles, it
+/// takes the nominal frequency's period. 0 when the clock doesn't run.
+@inline
+priv fn measure_rtc_slow() -> u32 needs { std.Unsafe, Clocks, idf.Libc, idf.Log, idf.Early } {
+    let period: u32 = 0
+    if RTC_CYCLES > 0 {
+        period = Clocks.period(RTC_MUX, RTC_CYCLES)
+    } else {
+        let nominal = Clocks.rtc_slow_nominal()
+        idf.check(nominal != 0, c"esp_clk_tree_common.c", 66, c"clk_tree_rtc_slow_calibration", c"source_approx_freq")
+        if nominal != 0 { period = (SECOND / nominal.to_u64()).to_u32() }
+    }
+    if period != 0 {
+        if idf.early_on_at(idf.DEBUG) {
+            idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: RTC_SLOW_CLK calibration value: %lu\u{1b}[0m\n" } else { c"D (%lu) %s: RTC_SLOW_CLK calibration value: %lu\n" }, idf.Log.timestamp(), c"esp_clk_tree_common", period)
+        }
+        Clocks.set_period(period)
+    }
+    period
+}
+
+@export("esp_clk_tree_lp_slow_get_freq_hz")
+pub fn rtc_slow(precision: u32) -> u32 {
+    provide { std.Unsafe, Clocks, idf.Libc, idf.Log, idf.Early } {
+        if precision == CACHED { return Clocks.frequency(idf.reg_read(PERIOD)) }
+        if precision == NOMINAL { return Clocks.rtc_slow_nominal() }
+        if precision == EXACT { return Clocks.frequency(measure_rtc_slow()) }
+        0
+    }
+}
+
+@export("esp_clk_tree_rc_fast_get_freq_hz")
+@overflow(wrap)
+pub fn rc_fast(precision: u32) -> u32 {
+    if precision == NOMINAL { return RC_FAST_HZ }
+    rc_fast_d256(precision) << 8
+}
+
+@export("esp_clk_tree_lp_fast_get_freq_hz")
+@overflow(wrap)
+pub fn rtc_fast(precision: u32) -> u32 {
+    provide { std.Unsafe, Clocks } {
+        if idf.reg_read(CLOCK_CONFIG) >> 29 & 1 == 0 { return Clocks.crystal_mhz() * MHZ >> 2 }
+        let hertz = rc_fast(precision)
+        hertz / ((idf.reg_read(CLOCK_CONFIG) >> 12 & 7) + 1)
+    }
+}
+
+pub fn root() {}

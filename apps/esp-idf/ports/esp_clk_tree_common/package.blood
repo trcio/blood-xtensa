@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/port/esp_clk_tree_common.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_clk_tree_common", entry: "esp_clk_tree_common.root", ffi: Ffi { symbols: ["*", "@asm"] } }
