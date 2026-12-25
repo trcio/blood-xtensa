@@ -1,0 +1,505 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/tcp_transport/transport_ssl.c.
+
+/// The TLS transport and the plain TCP one, over esp-tls: every function
+/// `components/tcp_transport/transport_ssl.c` exports. They differ in how they connect, read and write.
+/// `item.blood` has what the transports share, `config.blood` esp-tls's settings.
+///
+/// Nothing here checks a peer: it hands on what the app set, and whether esp-tls accepted. A TLS connection counts
+/// only once esp-tls answers 1.
+namespace transport_ssl;
+
+/// `transport_esp_tls_t`, by byte offset: the connection, its settings in full, whether [[open_tls]] made it, how far a
+/// connection in steps has come, the socket, and a session to take up again.
+priv const TLS: u32 = 0
+priv const SETTINGS: u32 = 4
+priv const IS_TLS: u32 = SETTINGS + config.BYTES
+priv const STATE: u32 = IS_TLS + 4
+priv const SOCKET: u32 = IS_TLS + 8
+priv const TICKET: u32 = IS_TLS + 12
+priv const HAS_TICKETS: bool = sdkconfig.ESP_TLS_CLIENT_SESSION_TICKETS != 0
+priv const CONNECTION_BYTES: u32 = IS_TLS + 12 + 4 * sdkconfig.ESP_TLS_CLIENT_SESSION_TICKETS
+
+/// `transport_ssl_conn_state_t`.
+priv const NEW: u32 = 0
+priv const CONNECTING: u32 = 1
+
+/// `esp_transport_session_ticket_operation_t`.
+priv const SAVE_TICKET: u32 = 1
+priv const USE_TICKET: u32 = 2
+priv const FREE_TICKET: u32 = 3
+
+priv extern service Tls {
+    fn new() -> u32 = "esp_tls_init";
+    fn connect(host: u32, host_bytes: u32, port: i32, settings: u32, tls: u32) -> i32 = "esp_tls_conn_new_sync";
+    fn connect_async(host: u32, host_bytes: u32, port: i32, settings: u32, tls: u32) -> i32 = "esp_tls_conn_new_async";
+    fn connect_plain(host: u32, host_bytes: u32, port: i32, settings: u32, errors: u32, socket: u32) -> i32 = "esp_tls_plain_tcp_connect";
+    fn socket(tls: u32, out: u32) -> i32 = "esp_tls_get_conn_sockfd";
+    fn errors(tls: u32, mut out: u32) -> i32 = "esp_tls_get_error_handle";
+    fn available(tls: u32) -> i32 = "esp_tls_get_bytes_avail";
+    fn read(tls: u32, buffer: u32, bytes: i32) -> i32 = "esp_tls_conn_read";
+    fn write(tls: u32, buffer: u32, bytes: i32) -> i32 = "esp_tls_conn_write";
+    fn destroy(tls: u32) -> i32 = "esp_tls_conn_destroy";
+}
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS`.
+priv extern service Session {
+    fn save(tls: u32) -> u32 = "esp_tls_get_client_session";
+    fn free(session: u32) = "esp_tls_free_client_session";
+}
+
+priv extern service Os { fn length(s: u32) -> u32 = "strlen"; }
+
+/// `transport_internal.c`, and this file's own by C's names.
+priv extern service Foundation {
+    fn new() -> u32 = "esp_transport_init_foundation_transport";
+    fn destroy(foundation: u32) = "esp_transport_destroy_foundation_transport";
+    fn free(connection: u32) = "esp_transport_esp_tls_destroy";
+}
+
+/// The transports' functions, by address.
+priv extern service Fn {
+    @c_symbol("blood_tls_connect") fn connect() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tls_connect_async") fn connect_async() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tls_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tls_write") fn write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tcp_connect") fn plain_connect() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tcp_connect_async") fn plain_connect_async() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tcp_read") fn plain_read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tcp_write") fn plain_write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_base_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_base_poll_read") fn poll_read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_base_poll_write") fn poll_write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_base_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_base_socket") fn socket() -> std.ffi.CFn<u64>;
+}
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"transport_base", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"transport_base", text) }
+}
+/// A line that ends in what `errno` is.
+@inline(always)
+priv fn error_errno(format: std.ffi.CStr, colored: std.ffi.CStr) needs { std.Unsafe, idf.Log, idf.Errno, item.Out, sockets.Socket } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { item.Out.one(idf.ERROR, c"transport_base", if COLORS { colored } else { format }, idf.Log.timestamp(), c"transport_base", sockets.Socket.error_text(errno())) }
+}
+
+@inline(always)
+priv fn errno() -> i32 needs { std.Unsafe, idf.Errno } { idf.load_i32(idf.Errno.location()) }
+
+/// `ssl_get_context_data`.
+@inline(always)
+priv fn connection(t: u32) -> u32 needs { std.Unsafe } { if t == 0 { 0 } else { item.get(t, item.DATA) } }
+@inline(always) @overflow(wrap)
+priv fn socket_at(c: u32) -> u32 { c + SOCKET }
+@inline(always)
+priv fn socket_of(c: u32) -> i32 needs { std.Unsafe } { idf.load_i32(socket_at(c)) }
+@inline(always)
+priv fn forget_socket(c: u32) needs { std.Unsafe } { idf.store_i32(socket_at(c), sockets.NO_SOCKET) }
+@inline(always) @overflow(wrap)
+priv fn settings(c: u32) -> u32 { c + SETTINGS }
+@inline(always) @overflow(wrap)
+priv fn set_byte(c: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store_u8(c + field, value) }
+@inline(always) @overflow(wrap)
+priv fn set_limit(c: u32, ms: i32) needs { std.Unsafe } { idf.store_i32(settings(c) + config.TIMEOUT, ms) }
+
+/// Copies esp-tls's errors to the transport.
+@inline(never)
+priv fn take_errors(t: u32, tls: u32) needs { Tls, idf.Log, item.Transport } {
+    let errors: u32 = 0
+    if Tls.errors(tls, mut errors) == idf.OK { item.Transport.set_errors(t, errors) } else { error(c"Error in obtaining the error handle") }
+}
+
+/// `esp_tls_connect_async`: a step of a connection. 1 once it is there, 0 while it isn't, -1 when it failed.
+@inline(always)
+priv fn step(t: u32, host: u32, port: i32, ms: i32, is_plain: u32) -> i32 needs { std.Unsafe, Os, Tls, idf.Log } {
+    let c = connection(t)
+    if item.get(c, STATE) == NEW {
+        set_limit(c, ms)
+        set_byte(c, SETTINGS + config.PLAIN_TCP, is_plain)
+        set_byte(c, SETTINGS + config.NON_BLOCK, 1)
+        set_byte(c, IS_TLS, 1)
+        let tls = Tls.new()
+        item.set(c, TLS, tls)
+        if tls == 0 { return -1 }
+        item.set(c, STATE, CONNECTING)
+        forget_socket(c)
+    }
+    if item.get(c, STATE) != CONNECTING { return 0 }
+    let progress = Tls.connect_async(host, Os.length(host), port, settings(c), item.get(c, TLS))
+    if progress >= 0 && Tls.socket(item.get(c, TLS), socket_at(c)) != idf.OK {
+        error(c"Error in obtaining socket fd for the session")
+        let _ = Tls.destroy(item.get(c, TLS))
+        return -1
+    }
+    progress
+}
+@export("blood_tls_connect_async")
+pub fn connect_async(t: u32, host: u32, port: i32, ms: i32) -> i32 { provide { std.Unsafe, Os, Tls, idf.Log } { step(t, host, port, ms, 0) } }
+@export("blood_tcp_connect_async")
+pub fn plain_connect_async(t: u32, host: u32, port: i32, ms: i32) -> i32 { provide { std.Unsafe, Os, Tls, idf.Log } { step(t, host, port, ms, 1) } }
+
+/// `ssl_connect`: 0 once esp-tls has accepted the peer, and -1 for anything else.
+@export("blood_tls_connect")
+pub fn open_tls(t: u32, host: u32, port: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, Tls, idf.Log, item.Transport } {
+        let c = connection(t)
+        set_limit(c, ms)
+        set_byte(c, IS_TLS, 1)
+        let tls = Tls.new()
+        item.set(c, TLS, tls)
+        if tls == 0 {
+            error(c"Failed to initialize new connection object")
+            item.Transport.capture(t, item.OUT_OF_MEMORY)
+            return -1
+        }
+        if Tls.connect(host, Os.length(host), port, settings(c), tls) <= 0 {
+            error(c"Failed to open a new connection")
+            take_errors(t, item.get(c, TLS))
+        } else if Tls.socket(item.get(c, TLS), socket_at(c)) != idf.OK { error(c"Error in obtaining socket fd for the session") } else { return 0 }
+        let _ = Tls.destroy(item.get(c, TLS))
+        item.set(c, TLS, 0)
+        forget_socket(c)
+        -1
+    }
+}
+
+/// `tcp_connect`.
+@export("blood_tcp_connect")
+pub fn open_plain(t: u32, host: u32, port: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, Tls, idf.Log, item.Transport, item.Out } {
+        let c = connection(t)
+        let errors = item.Transport.errors(t)
+        set_limit(c, ms)
+        let code = Tls.connect_plain(host, Os.length(host), port, settings(c), errors, socket_at(c))
+        if code == idf.OK { return 0 }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { item.Out.number(idf.ERROR, c"transport_base", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Failed to open a new connection: %d\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to open a new connection: %d\n" }, idf.Log.timestamp(), c"transport_base", code) }
+        idf.store_i32(errors, code)
+        forget_socket(c)
+        -1
+    }
+}
+
+/// `base_poll_read`: 1 or more when there is something to read, 0 when there isn't in time, and -1 for an error. What
+/// esp-tls has decrypted already counts, and `select` knows nothing of that.
+@export("blood_base_poll_read")
+pub fn poll_read(t: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Tls, idf.Log, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        if item.get(c, TLS) != 0 {
+            let available = Tls.available(item.get(c, TLS))
+            if available > 0 {
+                if DEBUG { idf.Log.text(idf.DEBUG, c"transport_base", c"D (%lu) %s: remain data in cache, need to read again%s\n", idf.Log.timestamp(), c"transport_base", if COLORS { c"\u{1b}[0m" } else { c"" }) }
+                return available
+            }
+        }
+        let fd = socket_of(c)
+        let (read, failed) = (sockets.only(fd), sockets.only(fd))
+        let ready = sockets.wait_read(fd, ms, mut read, mut failed)
+        // With both set `select` answers 2, and what came in is read before the error is looked at.
+        if ready == 1 && sockets.has(failed, socket_of(c)) {
+            let code = sockets.pending(socket_of(c))
+            item.Transport.capture_errno(t, code)
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { item.Out.error(idf.ERROR, c"transport_base", if COLORS { c"\u{1b}[0;31mE (%lu) %s: poll_read select error %d, errno = %s, fd = %d\u{1b}[0m\n" } else { c"E (%lu) %s: poll_read select error %d, errno = %s, fd = %d\n" }, idf.Log.timestamp(), c"transport_base", code, sockets.Socket.error_text(code), socket_of(c)) }
+            return -1
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE && ready == 0 { idf.Log.text(idf.VERBOSE, c"transport_base", c"V (%lu) %s: poll_read: select - Timeout before any socket was ready!%s\n", idf.Log.timestamp(), c"transport_base", if COLORS { c"\u{1b}[0m" } else { c"" }) }
+        ready
+    }
+}
+
+/// `base_poll_write`.
+@export("blood_base_poll_write")
+pub fn poll_write(t: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, idf.Log, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        let fd = socket_of(c)
+        let (write, failed) = (sockets.only(fd), sockets.only(fd))
+        let ready = sockets.wait_write(fd, ms, mut write, mut failed)
+        if ready > 0 && sockets.has(failed, socket_of(c)) {
+            let code = sockets.pending(socket_of(c))
+            item.Transport.capture_errno(t, code)
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { item.Out.error(idf.ERROR, c"transport_base", if COLORS { c"\u{1b}[0;31mE (%lu) %s: poll_write select error %d, errno = %s, fd = %d\u{1b}[0m\n" } else { c"E (%lu) %s: poll_write select error %d, errno = %s, fd = %d\n" }, idf.Log.timestamp(), c"transport_base", code, sockets.Socket.error_text(code), socket_of(c)) }
+            return -1
+        }
+        if DEBUG && ready == 0 { idf.Log.text(idf.DEBUG, c"transport_base", c"D (%lu) %s: poll_write: select - Timeout before any socket was ready!%s\n", idf.Log.timestamp(), c"transport_base", if COLORS { c"\u{1b}[0m" } else { c"" }) }
+        ready
+    }
+}
+
+/// Waits for room to write, and says so in the log when there is none.
+@inline(always)
+priv fn writable(t: u32, c: u32, ms: i32) -> i32 needs { std.Unsafe, idf.Log, idf.Errno, item.Out, sockets.Socket, item.Transport } {
+    let ready = item.Transport.poll_write(t, ms)
+    if ready <= 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+        item.Out.named(idf.WARN, c"transport_base", if COLORS { c"\u{1b}[0;33mW (%lu) %s: Poll timeout or error, errno=%s, fd=%d, timeout_ms=%d\u{1b}[0m\n" } else { c"W (%lu) %s: Poll timeout or error, errno=%s, fd=%d, timeout_ms=%d\n" }, idf.Log.timestamp(), c"transport_base", sockets.Socket.error_text(errno()), socket_of(c), ms)
+    }
+    ready
+}
+
+/// `ssl_write` and `tcp_write`.
+@export("blood_tls_write")
+pub fn write(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Tls, idf.Log, idf.Errno, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        let ready = writable(t, c, ms)
+        if ready <= 0 { return ready }
+        let written = Tls.write(item.get(c, TLS), buffer, bytes)
+        if written < 0 {
+            error_errno(c"E (%lu) %s: esp_tls_conn_write error, errno=%s\n", c"\u{1b}[0;31mE (%lu) %s: esp_tls_conn_write error, errno=%s\u{1b}[0m\n")
+            take_errors(t, item.get(c, TLS))
+        }
+        written
+    }
+}
+@export("blood_tcp_write")
+pub fn plain_write(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, idf.Log, idf.Errno, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        let ready = writable(t, c, ms)
+        if ready <= 0 { return ready }
+        let written = sockets.Socket.send(socket_of(c), buffer, bytes, 0)
+        if written < 0 {
+            error_errno(c"E (%lu) %s: tcp_write error, errno=%s\n", c"\u{1b}[0;31mE (%lu) %s: tcp_write error, errno=%s\u{1b}[0m\n")
+            item.Transport.capture_errno(t, errno())
+        }
+        written
+    }
+}
+
+/// What a read of 0 bytes from a socket with something to read means: the peer closed it, in order.
+@inline(always)
+priv fn closed(t: u32, ready: i32) -> i32 needs { item.Transport } {
+    if ready > 0 { item.Transport.capture(t, item.CLOSED_BY_FIN) }
+    item.CLOSED_BY_FIN
+}
+
+/// `ssl_read` and `tcp_read`: how many bytes, or an `esp_tcp_transport_err_t`, or esp-tls's own negative error.
+@export("blood_tls_read")
+pub fn read(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Tls, idf.Log, idf.Errno, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        let ready = item.Transport.poll_read(t, ms)
+        if ready == -1 { return item.CONNECTION_FAILED }
+        if ready == 0 { return item.TIMED_OUT }
+        let got = Tls.read(item.get(c, TLS), buffer, bytes)
+        if got == 0 { return closed(t, ready) }
+        if got > 0 { return got }
+        error_errno(c"E (%lu) %s: esp_tls_conn_read error, errno=%s\n", c"\u{1b}[0;31mE (%lu) %s: esp_tls_conn_read error, errno=%s\u{1b}[0m\n")
+        take_errors(t, item.get(c, TLS))
+        if got == config.WANT_READ || got == config.TIMED_OUT { item.TIMED_OUT } else { got }
+    }
+}
+@export("blood_tcp_read")
+pub fn plain_read(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, idf.Log, idf.Errno, item.Out, sockets.Socket, item.Transport } {
+        let c = connection(t)
+        let ready = item.Transport.poll_read(t, ms)
+        if ready == -1 { return item.CONNECTION_FAILED }
+        if ready == 0 { return item.TIMED_OUT }
+        let got = sockets.Socket.receive(socket_of(c), buffer, bytes, 0)
+        if got == 0 { return closed(t, ready) }
+        if got > 0 { return got }
+        error_errno(c"E (%lu) %s: tcp_read error, errno=%s\n", c"\u{1b}[0;31mE (%lu) %s: tcp_read error, errno=%s\u{1b}[0m\n")
+        item.Transport.capture_errno(t, errno())
+        if errno() == idf.EAGAIN { item.TIMED_OUT } else { item.CONNECTION_FAILED }
+    }
+}
+
+/// `base_close`.
+@export("blood_base_close")
+pub fn close(t: u32) -> i32 {
+    provide { std.Unsafe, Tls, sockets.Socket } {
+        let c = connection(t)
+        if c == 0 { return -1 }
+        let answer: i32 = -1
+        if idf.load_u8(is_tls_at(c)) != 0 {
+            answer = Tls.destroy(item.get(c, TLS))
+            item.set(c, TLS, 0)
+            item.set(c, STATE, NEW)
+            set_byte(c, IS_TLS, 0)
+        } else if socket_of(c) >= 0 { answer = sockets.Socket.close(socket_of(c)) } else { return -1 }
+        forget_socket(c)
+        answer
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn is_tls_at(c: u32) -> u32 { c + IS_TLS }
+
+/// `base_destroy`.
+@export("blood_base_destroy")
+pub fn destroy(t: u32) -> i32 {
+    provide { std.Unsafe, Foundation, item.Transport } {
+        if connection(t) != 0 {
+            let _ = item.Transport.close(t)
+            Foundation.destroy(item.get(t, item.FOUNDATION))
+            Foundation.free(item.get(t, item.DATA))
+        }
+        0
+    }
+}
+
+/// `base_get_socket`.
+@export("blood_base_socket")
+pub fn socket(t: u32) -> i32 {
+    provide { std.Unsafe } {
+        let c = connection(t)
+        if c == 0 { sockets.NO_SOCKET } else { socket_of(c) }
+    }
+}
+
+// Settings. A transport without a connection, or none at all, takes none.
+
+@inline(always)
+priv fn put(t: u32, field: u32, value: u32) needs { std.Unsafe } {
+    let c = connection(t)
+    if c != 0 { item.set(settings(c), field, value) }
+}
+@inline(always)
+priv fn turn_on(t: u32, field: u32) needs { std.Unsafe } {
+    let c = connection(t)
+    if c != 0 { set_byte(settings(c), field, 1) }
+}
+/// A buffer and its length, which are neighbours.
+@inline(always)
+priv fn put_two(t: u32, field: u32, data: u32, bytes: u32) needs { std.Unsafe } {
+    let c = connection(t)
+    if c != 0 {
+        item.set(settings(c), field, data)
+        item.set(settings(c), field + 4, bytes)
+    }
+}
+
+@export("esp_transport_ssl_enable_global_ca_store")
+pub fn use_global_ca(t: u32) { provide { std.Unsafe } { turn_on(t, config.USE_GLOBAL_CA) } }
+@export("esp_transport_ssl_set_tls_version")
+pub fn set_version(t: u32, version: u32) { provide { std.Unsafe } { put(t, config.VERSION, version) } }
+/// `CONFIG_ESP_TLS_PSK_VERIFICATION`.
+@export("esp_transport_ssl_set_psk_key_hint")
+pub fn set_psk(t: u32, psk: u32) { provide { std.Unsafe } { put(t, config.PSK, psk) } }
+/// PEM's length counts the 0 at its end.
+@export("esp_transport_ssl_set_cert_data")
+@overflow(wrap)
+pub fn set_ca(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.CA, data, bytes + 1) } }
+@export("esp_transport_ssl_set_cert_data_der")
+pub fn set_ca_der(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.CA, data, bytes) } }
+@export("esp_transport_ssl_set_client_cert_data")
+@overflow(wrap)
+pub fn set_cert(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.CERT, data, bytes + 1) } }
+@export("esp_transport_ssl_set_client_cert_data_der")
+pub fn set_cert_der(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.CERT, data, bytes) } }
+@export("esp_transport_ssl_set_client_key_data")
+@overflow(wrap)
+pub fn set_key(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.KEY, data, bytes + 1) } }
+@export("esp_transport_ssl_set_client_key_data_der")
+pub fn set_key_der(t: u32, data: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.KEY, data, bytes) } }
+@export("esp_transport_ssl_set_client_key_password")
+pub fn set_key_password(t: u32, password: u32, bytes: u32) { provide { std.Unsafe } { put_two(t, config.PASSWORD, password, bytes) } }
+@export("esp_transport_ssl_set_addr_family")
+pub fn set_family(t: u32, family: u32) { provide { std.Unsafe } { put(t, config.FAMILY, family) } }
+/// `CONFIG_MBEDTLS_SSL_ALPN`.
+@export("esp_transport_ssl_set_alpn_protocol")
+pub fn set_alpn(t: u32, protocols: u32) { provide { std.Unsafe } { put(t, config.ALPN, protocols) } }
+@export("esp_transport_ssl_skip_common_name_check")
+pub fn skip_common_name(t: u32) { provide { std.Unsafe } { turn_on(t, config.SKIP_COMMON_NAME) } }
+@export("esp_transport_ssl_set_common_name")
+pub fn set_common_name(t: u32, name: u32) { provide { std.Unsafe } { put(t, config.COMMON_NAME, name) } }
+/// `CONFIG_ESP_TLS_USE_SECURE_ELEMENT`.
+@export("esp_transport_ssl_use_secure_element")
+pub fn use_secure_element(t: u32) { provide { std.Unsafe } { turn_on(t, config.USE_SECURE_ELEMENT) } }
+/// `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE`.
+@export("esp_transport_ssl_crt_bundle_attach")
+pub fn set_bundle(t: u32, attach: u32) { provide { std.Unsafe } { put(t, config.BUNDLE_ATTACH, attach) } }
+@export("esp_transport_ssl_set_keep_alive")
+pub fn set_keep_alive(t: u32, keep_alive: u32) { provide { std.Unsafe } { put(t, config.KEEP_ALIVE, keep_alive) } }
+@export("esp_transport_tcp_set_keep_alive")
+pub fn set_plain_keep_alive(t: u32, keep_alive: u32) { provide { std.Unsafe } { put(t, config.KEEP_ALIVE, keep_alive) } }
+@export("esp_transport_ssl_set_interface_name")
+pub fn set_interface(t: u32, name: u32) { provide { std.Unsafe } { put(t, config.INTERFACE, name) } }
+@export("esp_transport_tcp_set_interface_name")
+pub fn set_plain_interface(t: u32, name: u32) { provide { std.Unsafe } { put(t, config.INTERFACE, name) } }
+
+/// `esp_transport_base_init`.
+@inline(never)
+priv fn base() -> u32 needs { std.Unsafe, Foundation, idf.Libc, idf.Log, item.Out, item.Transport } {
+    let t = item.Transport.new()
+    if t == 0 { return 0 }
+    let foundation = Foundation.new()
+    item.set(t, item.FOUNDATION, foundation)
+    if foundation == 0 { item.exhausted(c"transport_base", c"esp_transport_base_init", 525) } else {
+        let c = idf.Libc.calloc_r(0, 1, CONNECTION_BYTES)
+        item.set(t, item.DATA, c)
+        if c != 0 {
+            forget_socket(c)
+            return t
+        }
+        item.exhausted(c"transport_base", c"esp_transport_base_init", 530)
+        // As in C, what the foundation points at is lost.
+        idf.Libc.free(foundation)
+    }
+    idf.Libc.free(t)
+    0
+}
+
+@inline(always)
+priv fn ready(t: u32, is_plain: u32, connect_async: u32) -> u32 needs { std.Unsafe, Fn, item.Transport } {
+    set_byte(item.get(t, item.DATA), SETTINGS + config.PLAIN_TCP, is_plain)
+    let _ = item.Transport.set_connect_async(t, connect_async)
+    item.set(t, item.GET_SOCKET, Fn.socket().raw().to_u32())
+    t
+}
+
+@export("esp_transport_ssl_init")
+pub fn new() -> u32 {
+    provide { std.Unsafe, Fn, Foundation, idf.Libc, idf.Log, item.Out, item.Transport } {
+        let t = base()
+        if t == 0 { return 0 }
+        let _ = item.Transport.set_functions(t, Fn.connect().raw().to_u32(), Fn.read().raw().to_u32(), Fn.write().raw().to_u32(), Fn.close().raw().to_u32(), Fn.poll_read().raw().to_u32(), Fn.poll_write().raw().to_u32(), Fn.destroy().raw().to_u32())
+        ready(t, 0, Fn.connect_async().raw().to_u32())
+    }
+}
+@export("esp_transport_tcp_init")
+pub fn new_plain() -> u32 {
+    provide { std.Unsafe, Fn, Foundation, idf.Libc, idf.Log, item.Out, item.Transport } {
+        let t = base()
+        if t == 0 { return 0 }
+        let _ = item.Transport.set_functions(t, Fn.plain_connect().raw().to_u32(), Fn.plain_read().raw().to_u32(), Fn.plain_write().raw().to_u32(), Fn.close().raw().to_u32(), Fn.poll_read().raw().to_u32(), Fn.poll_write().raw().to_u32(), Fn.destroy().raw().to_u32())
+        ready(t, 1, Fn.plain_connect_async().raw().to_u32())
+    }
+}
+
+/// `esp_transport_esp_tls_destroy`, no `static` in C.
+@export("esp_transport_esp_tls_destroy")
+pub fn free(c: u32) {
+    provide { std.Unsafe, Session, idf.Libc } {
+        if HAS_TICKETS { Session.free(item.get(c, TICKET)) }
+        idf.Libc.free(c)
+    }
+}
+
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS`: saves the session, uses the saved one for the next connection, or frees it.
+@export("esp_transport_ssl_session_ticket_operation")
+pub fn ticket(t: u32, operation: u32) -> i32 {
+    provide { std.Unsafe, Session } {
+        let c = connection(t)
+        if c == 0 { return -1 }
+        if !HAS_TICKETS { return idf.OK }
+        if operation == SAVE_TICKET {
+            Session.free(item.get(c, TICKET))
+            item.set(c, TICKET, Session.save(item.get(c, TLS)))
+        } else if operation == USE_TICKET {
+            if item.get(c, TICKET) == 0 { return idf.INVALID_STATE }
+            item.set(settings(c), config.SESSION, item.get(c, TICKET))
+        } else if operation == FREE_TICKET {
+            Session.free(item.get(c, TICKET))
+            item.set(c, TICKET, 0)
+        }
+        idf.OK
+    }
+}
+
+pub fn root() {}

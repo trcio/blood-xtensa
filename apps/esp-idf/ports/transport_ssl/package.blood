@@ -1,0 +1,2 @@
+/// `components/tcp_transport/transport_ssl.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "transport_ssl", entry: "transport_ssl.root", ffi: Ffi { symbols: ["*", "@asm"] } }
