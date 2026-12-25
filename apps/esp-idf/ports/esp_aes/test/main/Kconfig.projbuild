@@ -1,0 +1,7 @@
+menu "Blood's crypto test"
+    config BLOOD_AES_MOST_BLOCKS
+        int "How many AES blocks go under one lock, 0 for all of them"
+        default 0
+        help
+            What the app defines blood_aes_most_blocks as, for the port in Blood. The C knows nothing of it.
+endmenu

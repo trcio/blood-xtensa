@@ -8,6 +8,7 @@
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "driver/gptimer.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -472,6 +473,62 @@ static void sealed(void)
         NOTE("%-44s %10lu cycles", name, (unsigned long)least); \
     } while (0)
 
+/* How long interrupts are off for: the longest time between two of a timer's, less its period, on the core that does the work. */
+static volatile uint32_t last_tick, longest;
+static bool IRAM_ATTR on_tick(gptimer_handle_t timer, const gptimer_alarm_event_data_t *event, void *context)
+{
+    uint32_t now = esp_cpu_get_cycle_count();
+    if (now - last_tick > longest) longest = now - last_tick;
+    last_tick = now;
+    return false;
+}
+static void lateness(void)
+{
+    enum { LENGTH = 16384, PERIOD = 20 };
+    gptimer_handle_t timer;
+    gptimer_config_t config = { .clk_src = GPTIMER_CLK_SRC_DEFAULT, .direction = GPTIMER_COUNT_UP, .resolution_hz = 1000000, .intr_priority = 3 };
+    gptimer_alarm_config_t alarm = { .alarm_count = PERIOD, .flags.auto_reload_on_alarm = true };
+    gptimer_event_callbacks_t calls = { .on_alarm = on_tick };
+    uint8_t *a = malloc(LENGTH), *tag = malloc(16), iv[16];
+    memset(a, 7, LENGTH);
+    gptimer_new_timer(&config, &timer); gptimer_set_alarm_action(timer, &alarm); gptimer_register_event_callbacks(timer, &calls, NULL); gptimer_enable(timer); gptimer_start(timer);
+    esp_aes_context c;
+    esp_aes_init(&c); esp_aes_setkey(&c, in, 128);
+    mbedtls_gcm_context g;
+    mbedtls_gcm_init(&g); mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, in, 128);
+    static const char *names[] = { "nothing", "CTR", "CBC in", "CBC out", "GCM" };
+    for (int which = 0; which < 5; which++) {
+        for (int ticks = 0; ticks < 2; ticks++) {
+            uint32_t least = ~0u, off = 0;
+            if (ticks) gptimer_start(timer); else gptimer_stop(timer);
+            for (int run = 0; run < 4; run++) {
+                size_t offset = 0;
+                uint8_t stream[16];
+                memcpy(iv, in + 50, 16);
+                longest = 0;
+                uint32_t start = esp_cpu_get_cycle_count();
+                last_tick = start;
+                if (which == 0) esp_rom_delay_us(1000);
+                else if (which == 1) esp_aes_crypt_ctr(&c, LENGTH, &offset, iv, stream, a, a);
+                else if (which < 4) esp_aes_crypt_cbc(&c, which == 2 ? ESP_AES_ENCRYPT : ESP_AES_DECRYPT, LENGTH, iv, a, a);
+                else mbedtls_gcm_crypt_and_tag(&g, 1, LENGTH, iv, 12, NULL, 0, a, a, 16, tag);
+                uint32_t spent = esp_cpu_get_cycle_count() - start;
+                if (spent < least) least = spent;
+                if (ticks) esp_rom_delay_us(PERIOD); /* the one that waits still comes */
+                if (longest > off) off = longest;
+            }
+            if (ticks) NOTE("AES-128 %s, 16 KB: %lu cycles between two interrupts %d us apart, %lu with them", names[which], (unsigned long)off, PERIOD, (unsigned long)least);
+            else NOTE("AES-128 %s, 16 KB: %lu cycles without interrupts", names[which], (unsigned long)least);
+        }
+    }
+    gptimer_stop(timer); gptimer_disable(timer); gptimer_del_timer(timer);
+    say("16 KB: %08lx %08lx", (long)crc(0, a, LENGTH), (long)crc(0, tag, 16));
+    mbedtls_gcm_free(&g); free(a); free(tag);
+}
+#if CONFIG_BLOOD_AES_MOST_BLOCKS
+const uint32_t blood_aes_most_blocks = CONFIG_BLOOD_AES_MOST_BLOCKS;
+#endif
+
 static void costs(void)
 {
     uint8_t o[80], iv[16] = { 0 }, stream[16], tag[16];
@@ -545,6 +602,7 @@ void app_main(void)
     timers();
     sealed();
     costs();
+    lateness();
     NOTE("%u bytes of main's stack never used", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     printf("all cases done\n");
 }

@@ -7,8 +7,12 @@
 /// AES on the ESP32's hardware, for mbedTLS: every function `aes/block/esp_aes.c` exports. The hardware does one block at a time, and the modes
 /// that chain blocks are done here.
 ///
-/// A spinlock keeps the hardware for one caller, for a whole buffer, with interrupts off on this core. That is about 1.5 µs for each
-/// block of 16 bytes: a caller that can't have interrupts late has to pass short buffers.
+/// A spinlock keeps the hardware for one caller, for a whole buffer, with interrupts off on this core. In counter mode that is 1.5 µs for each block
+/// of 16 bytes, or 2.8 when the buffers aren't on a word: up to 2.9 ms for a TLS record of 16 KB. An app that can't have interrupts that late defines
+///
+///     const uint32_t blood_aes_most_blocks = 16;
+///
+/// and the lock is let go for a moment after that many blocks. The default is 0, C's way: not before the end.
 namespace esp_aes;
 
 /// `esp_aes_context`: the key's length in bytes, how much of it the hardware has, and the key.
@@ -27,7 +31,13 @@ priv const INVALID_LENGTH: i32 = -0x22
 @repr(C) @derive(Copy)
 pub struct Block { a: u32, b: u32, c: u32, d: u32 }
 
-priv extern service Data { @c_static("blood_aes_mux", init: [0xB33F_FFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>; }
+priv extern service Data {
+    @c_static("blood_aes_mux", init: [0xB33F_FFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    /// How many times the hardware has been taken: whoever let go of the lock for a moment sees by it whether the hardware still has their key.
+    @c_static("blood_aes_taken", init: [0]) fn taken() -> std.ffi.MutPtr<u32>;
+    /// How many blocks go under one lock, or 0 for all of them. C's definition replaces this one.
+    @c_static("blood_aes_most_blocks", init: [0], const: true) fn most_blocks() -> std.ffi.Ptr<u32>;
+}
 /// `aes_hal.c`, and mbedTLS's way to clear memory for good.
 priv extern service Hardware {
     fn set_key(key: u32, bytes: u32, mode: i32) -> u8 = "aes_hal_setkey";
@@ -74,11 +84,17 @@ priv fn xor(a: Block, b: Block) -> Block { Block { a: a.a ^ b.a, b: a.b ^ b.b, c
 
 // The hardware.
 
+@inline(always) @overflow(wrap)
+priv fn set_up() needs { std.Unsafe, Data, crypto_clock.Shared } {
+    let taken = Data.taken().raw().to_u32()
+    idf.store(taken, idf.load(taken) + 1)
+    crypto_clock.start(crypto_clock.AES, crypto_clock.SIGNATURE | crypto_clock.SECURE_BOOT)
+}
 @export("esp_aes_acquire_hardware")
 pub fn acquire() {
     provide { std.Unsafe, Data, crypto_clock.Shared, idf.Rtos } {
         idf.enter_from_task(Data.mux().raw().to_u32())
-        crypto_clock.start(crypto_clock.AES, crypto_clock.SIGNATURE | crypto_clock.SECURE_BOOT)
+        set_up()
     }
 }
 @export("esp_aes_release_hardware")
@@ -96,8 +112,41 @@ priv fn in_hardware(context: u32) -> std.ffi.MutPtr<u8> needs { std.Unsafe } { s
 @inline(never) @overflow(wrap)
 priv fn begin(context: u32, mode: i32) needs { std.Unsafe, Hardware, Own } {
     Own.acquire()
+    give_key(context, mode)
+}
+@inline(always) @overflow(wrap)
+priv fn give_key(context: u32, mode: i32) needs { std.Unsafe, Hardware } {
     std.ffi.volatile_store_u8(in_hardware(context), 0)
     std.ffi.volatile_store_u8(in_hardware(context), Hardware.set_key(context + KEY, byte(context, KEY_BYTES), mode))
+}
+
+/// How many blocks may go under one lock.
+@inline(always)
+priv fn limit() -> u32 needs { std.Unsafe, Data } {
+    let most = idf.load(Data.most_blocks().raw().to_u32())
+    if most == 0 { 0xFFFF_FFFF } else { most }
+}
+/// Lets go of the lock, so that the interrupts that wait can come, and takes it again. If somebody else has had the hardware by then, it gets the key again.
+@inline(never) @overflow(wrap)
+priv fn pause(context: u32, mode: i32) needs { std.Unsafe, Data, Hardware, crypto_clock.Shared, idf.Rtos } {
+    let (mux, taken) = (Data.mux().raw().to_u32(), Data.taken().raw().to_u32())
+    let mine = idf.load(taken)
+    idf.exit_from_task(mux)
+    idf.enter_from_task(mux)
+    if idf.load(taken) != mine {
+        set_up()
+        give_key(context, mode)
+    }
+}
+/// [[transform]] for a block of many, of which `left` more may go under this lock.
+@inline(always) @overflow(wrap)
+priv fn next_block(context: u32, mode: i32, input: u32, out: u32, mut left: u32) -> i32 needs { std.Unsafe, Data, Hardware, crypto_clock.Shared, idf.Libc, idf.Rtos } {
+    if left == 0 {
+        pause(context, mode)
+        left = limit()
+    }
+    left -= 1
+    transform(context, input, out)
 }
 
 /// `esp_aes_block`: one block, between [[begin]] and the release. Nothing of the input ever comes out as it went in: without the key in the hardware the
@@ -152,7 +201,7 @@ pub fn ecb(context: u32, mode: i32, input: u32, out: u32) -> i32 { provide { std
 @export("esp_aes_crypt_cbc")
 @overflow(wrap)
 pub fn cbc(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) -> i32 {
-    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    provide { std.Unsafe, Data, Hardware, Own, crypto_clock.Shared, idf.Libc, idf.Log, idf.Rtos } {
         if problem(context, input, out) != 0 { return BAD_INPUT }
         if iv == 0 {
             debug(c"No IV supplied")
@@ -161,19 +210,20 @@ pub fn cbc(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) -
         if bytes & 15 != 0 { return INVALID_LENGTH }
         if !Own.has_key(context) { return INVALID_KEY_LENGTH }
         begin(context, mode)
+        let left = limit()
         let (from, to, code) = (input, out, 0i32)
         while from != input + bytes && code == 0 {
             if mode == DECRYPT {
                 // The input may be where the output goes.
                 let sealed = block_at(from)
-                code = transform(context, from, to)
+                code = next_block(context, mode, from, to, mut left)
                 if code == 0 {
                     set_block(to, xor(block_at(to), block_at(iv)))
                     set_block(iv, sealed)
                 }
             } else {
                 set_block(to, xor(block_at(from), block_at(iv)))
-                code = transform(context, to, to)
+                code = next_block(context, mode, to, to, mut left)
                 if code == 0 { set_block(iv, block_at(to)) }
             }
             from += 16
@@ -203,14 +253,15 @@ priv fn stream_problem(context: u32, input: u32, out: u32, iv: u32, offset: u32)
 @export("esp_aes_crypt_cfb128")
 @overflow(wrap)
 pub fn cfb128(context: u32, mode: i32, bytes: u32, offset: u32, iv: u32, input: u32, out: u32) -> i32 {
-    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    provide { std.Unsafe, Data, Hardware, Own, crypto_clock.Shared, idf.Libc, idf.Log, idf.Rtos } {
         if stream_problem(context, input, out, iv, offset) != 0 { return BAD_INPUT }
         if !Own.has_key(context) { return INVALID_KEY_LENGTH }
         let n = idf.load(offset)
         begin(context, ENCRYPT)
+        let left = limit()
         for i in 0..bytes {
             if n == 0 {
-                let code = transform(context, iv, iv)
+                let code = next_block(context, ENCRYPT, iv, iv, mut left)
                 if code != 0 {
                     Own.release()
                     return code
@@ -231,7 +282,7 @@ pub fn cfb128(context: u32, mode: i32, bytes: u32, offset: u32, iv: u32, input: 
 @export("esp_aes_crypt_cfb8")
 @overflow(wrap)
 pub fn cfb8(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) -> i32 {
-    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    provide { std.Unsafe, Data, Hardware, Own, crypto_clock.Shared, idf.Libc, idf.Log, idf.Rtos } {
         if problem(context, input, out) != 0 { return BAD_INPUT }
         if iv == 0 {
             error(c"No IV supplied")
@@ -239,9 +290,10 @@ pub fn cfb8(context: u32, mode: i32, bytes: u32, iv: u32, input: u32, out: u32) 
         }
         if !Own.has_key(context) { return INVALID_KEY_LENGTH }
         begin(context, ENCRYPT)
+        let left = limit()
         for i in 0..bytes {
             let before = block_at(iv)
-            let code = transform(context, iv, iv)
+            let code = next_block(context, ENCRYPT, iv, iv, mut left)
             if code != 0 {
                 Own.release()
                 return code
@@ -285,7 +337,7 @@ priv fn count_up(counter: u32) needs { std.Unsafe } {
 @export("esp_aes_crypt_ctr")
 @overflow(wrap)
 pub fn ctr(context: u32, bytes: u32, offset: u32, counter: u32, stream: u32, input: u32, out: u32) -> i32 {
-    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    provide { std.Unsafe, Data, Hardware, Own, crypto_clock.Shared, idf.Libc, idf.Log, idf.Rtos } {
         if problem(context, input, out) != 0 { return BAD_INPUT }
         if stream == 0 {
             error(c"No stream supplied")
@@ -301,10 +353,11 @@ pub fn ctr(context: u32, bytes: u32, offset: u32, counter: u32, stream: u32, inp
         }
         if !Own.has_key(context) { return INVALID_KEY_LENGTH }
         begin(context, ENCRYPT)
+        let left = limit()
         let done: u32 = 0
         while done != bytes {
             if idf.load(offset) == 0 {
-                let code = transform(context, counter, stream)
+                let code = next_block(context, ENCRYPT, counter, stream, mut left)
                 if code != 0 {
                     Own.release()
                     return code
@@ -324,15 +377,16 @@ pub fn ctr(context: u32, bytes: u32, offset: u32, counter: u32, stream: u32, inp
 @export("esp_aes_crypt_ofb")
 @overflow(wrap)
 pub fn ofb(context: u32, bytes: u32, offset: u32, iv: u32, input: u32, out: u32) -> i32 {
-    provide { std.Unsafe, Hardware, Own, idf.Libc, idf.Log } {
+    provide { std.Unsafe, Data, Hardware, Own, crypto_clock.Shared, idf.Libc, idf.Log, idf.Rtos } {
         if stream_problem(context, input, out, iv, offset) != 0 { return BAD_INPUT }
         if idf.load(offset) > 15 { return BAD_INPUT }
         if !Own.has_key(context) { return INVALID_KEY_LENGTH }
         begin(context, ENCRYPT)
+        let left = limit()
         let done: u32 = 0
         while done != bytes {
             if idf.load(offset) == 0 {
-                let code = transform(context, iv, iv)
+                let code = next_block(context, ENCRYPT, iv, iv, mut left)
                 if code != 0 {
                     Own.release()
                     return code
