@@ -1,0 +1,44 @@
+// SPDX-FileCopyrightText: 2010-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/esp_memory_utils.c.
+
+/// What kind of memory an address is in: every function `components/esp_hw_support/esp_memory_utils.c` exports. The
+/// panic handler asks, and code without the flash cache; IDF's own `linker.lf` puts the whole file in IRAM.
+namespace esp_memory_utils;
+
+priv const PSRAM: bool = sdkconfig.SPIRAM != 0
+
+priv extern service External { fn has(p: u32) -> bool = "esp_psram_check_ptr_addr"; }
+
+@inline
+priv fn within(p: u32, low: u32, high: u32) -> bool { p >= low && p < high }
+
+/// The ESP32's DMA doesn't reach external RAM, and C answers so without looking.
+@export("esp_ptr_dma_ext_capable")
+pub fn dma_capable_external(p: u32) -> bool {
+    let _ = p
+    false
+}
+
+@export("esp_ptr_external_ram")
+pub fn external(p: u32) -> bool { provide { External } { PSRAM && External.has(p) } }
+
+/// Flash, IRAM, the ROM, RTC fast memory, and external RAM where there is some. A build for one core also has the
+/// other's cache as IRAM.
+@export("esp_ptr_executable")
+pub fn executable(p: u32) -> bool {
+    within(p, 0x400D_0000, 0x4040_0000) || within(p, 0x4008_0000, 0x400A_A000) || within(p, 0x4000_0000, 0x4007_0000) || external(p) || sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 && within(p, 0x4007_8000, 0x4008_0000) || within(p, 0x400C_0000, 0x400C_2000)
+}
+
+@export("esp_ptr_byte_accessible")
+pub fn byte_accessible(p: u32) -> bool {
+    within(p, 0x3FF9_0000, 0x4000_0000) || sdkconfig.ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP != 0 && within(p, 0x3FF8_0000, 0x3FF8_2000) || external(p)
+}
+
+/// Whether a stack pointer is in external RAM, and on 16 bytes.
+@export("esp_stack_ptr_in_extram")
+pub fn stack_in_external(p: u32) -> bool { external(p) && p & 15 == 0 }
+
+pub fn root() {}

@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/esp_memory_utils.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_memory_utils", entry: "esp_memory_utils.root", ffi: Ffi { symbols: ["*", "@asm"] } }
