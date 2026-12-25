@@ -1,0 +1,17 @@
+# The flags in the tables are literals, right for these options only: see esp_netif_defaults.blood.
+if(NOT CONFIG_LWIP_IPV4 OR NOT CONFIG_LWIP_ESP_GRATUITOUS_ARP OR NOT CONFIG_LWIP_ESP_MLDV6_REPORT OR CONFIG_LWIP_IPV6_AUTOCONFIG)
+    message(STATUS "Blood: esp_netif_defaults has no flags for these lwIP options, so it stays out")
+    return()
+endif()
+set(BLOOD_NETIF_WITHOUT)
+if(NOT CONFIG_ESP_WIFI_SOFTAP_SUPPORT)
+    list(APPEND BLOOD_NETIF_WITHOUT _g_esp_netif_soft_ap_ip _g_esp_netif_inherent_ap_config blood_netif_key_ap blood_netif_name_ap)
+endif()
+if(NOT CONFIG_ESP_WIFI_NAN_ENABLE)
+    list(APPEND BLOOD_NETIF_WITHOUT _g_esp_netif_inherent_nan_config blood_netif_key_nan blood_netif_name_nan)
+endif()
+if(NOT CONFIG_PPP_SUPPORT)
+    list(APPEND BLOOD_NETIF_WITHOUT _g_esp_netif_inherent_ppp_config blood_netif_key_ppp blood_netif_name_ppp)
+endif()
+blood_replace(COMPONENT esp_netif OBJECT esp_netif_defaults SOURCES esp_netif_defaults.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              WITHOUT ${BLOOD_NETIF_WITHOUT})

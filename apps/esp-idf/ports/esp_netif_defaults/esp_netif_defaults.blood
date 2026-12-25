@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_netif/esp_netif_defaults.c.
+
+/// What each kind of network interface is made with by default: the tables
+/// `components/esp_netif/esp_netif_defaults.c` defines, and nothing else. `layout.c` checks every value.
+///
+/// Each is an `esp_netif_inherent_config_t` of ten words: the flags, a MAC address of six bytes, where its IP
+/// address is, the events for getting and losing one, its key and its description, how much it is preferred
+/// as the default route, and a bridge's settings.
+///
+/// The flags depend on four of lwIP's options. A static's words are literals, so these are the ones for the
+/// options' defaults, and `port.cmake` leaves C's file in where they are otherwise.
+namespace esp_netif_defaults;
+
+pub extern service Configs {
+    /// A Wi-Fi station: `ESP_NETIF_DHCP_CLIENT`, `ESP_NETIF_FLAG_GARP`, `ESP_NETIF_FLAG_EVENT_IP_MODIFIED` and
+    /// `ESP_NETIF_FLAG_MLDV6_REPORT`.
+    @c_static("_g_esp_netif_inherent_sta_config", init: [0x99, 0, 0, 0, 0, 1, "blood_netif_key_sta", "blood_netif_name_sta", 100, 0], const: true)
+    fn sta() -> std.ffi.Ptr<u32>;
+    /// An access point: `ESP_NETIF_DHCP_SERVER` and `ESP_NETIF_FLAG_AUTOUP`.
+    @c_static("_g_esp_netif_inherent_ap_config", init: [0x06, 0, 0, "_g_esp_netif_soft_ap_ip", 0, 0, "blood_netif_key_ap", "blood_netif_name_ap", 10, 0], const: true)
+    fn ap() -> std.ffi.Ptr<u32>;
+    /// Wi-Fi Aware.
+    @c_static("_g_esp_netif_inherent_nan_config", init: [0, 0, 0, 0, 0, 0, "blood_netif_key_nan", "blood_netif_name_nan", 10, 0], const: true)
+    fn nan() -> std.ffi.Ptr<u32>;
+    /// Ethernet: the station's, without the last.
+    @c_static("_g_esp_netif_inherent_eth_config", init: [0x19, 0, 0, 0, 4, 5, "blood_netif_key_eth", "blood_netif_name_eth", 50, 0], const: true)
+    fn eth() -> std.ffi.Ptr<u32>;
+    /// PPP: `ESP_NETIF_FLAG_IS_PPP`.
+    @c_static("_g_esp_netif_inherent_ppp_config", init: [0x20, 0, 0, 0, 6, 7, "blood_netif_key_ppp", "blood_netif_name_ppp", 20, 0], const: true)
+    fn ppp() -> std.ffi.Ptr<u32>;
+    /// 192.168.4.1, the same as gateway, and 255.255.255.0, in network order.
+    @c_static("_g_esp_netif_soft_ap_ip", init: [0x0104_A8C0, 0x00FF_FFFF, 0x0104_A8C0], const: true) fn ap_address() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_key_sta", init: [0x4946_4957, 0x4154_535F, 0x4645_445F, 0x0000_0000], const: true) fn key_sta() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_name_sta", init: [0x0061_7473], const: true) fn name_sta() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_key_ap", init: [0x4946_4957, 0x5F50_415F, 0x0046_4544], const: true) fn key_ap() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_name_ap", init: [0x0000_7061], const: true) fn name_ap() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_key_nan", init: [0x4946_4957, 0x4E41_4E5F, 0x4645_445F, 0x0000_0000], const: true) fn key_nan() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_name_nan", init: [0x006E_616E], const: true) fn name_nan() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_key_eth", init: [0x5F48_5445, 0x0046_4544], const: true) fn key_eth() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_name_eth", init: [0x0068_7465], const: true) fn name_eth() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_key_ppp", init: [0x5F50_5050, 0x0046_4544], const: true) fn key_ppp() -> std.ffi.Ptr<u32>;
+    @c_static("blood_netif_name_ppp", init: [0x0070_7070], const: true) fn name_ppp() -> std.ffi.Ptr<u32>;
+}
+
+pub fn root() {}

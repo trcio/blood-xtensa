@@ -1,0 +1,2 @@
+/// `components/esp_netif/esp_netif_defaults.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_netif_defaults", entry: "esp_netif_defaults.root", ffi: Ffi { symbols: ["*", "@asm"] } }
