@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: 2006-2015 ARM Limited
+// SPDX-FileCopyrightText: 2016-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/aes/esp_aes_common.c.
+
+/// AES keys, which all of the AES driver shares: every function `esp_aes_common.c` exports on the ESP32.
+namespace esp_aes_common;
+
+/// `esp_aes_context`: the key's length in bytes, how much of it the hardware has, and the key.
+priv const KEY_BYTES: u32 = 0
+priv const IN_HARDWARE: u32 = 1
+priv const KEY: u32 = 2
+priv const CONTEXT_BYTES: u32 = 34
+/// `MBEDTLS_ERR_AES_INVALID_KEY_LENGTH`.
+priv const INVALID_KEY_LENGTH: i32 = -0x20
+
+@export("valid_key_length")
+@overflow(wrap)
+pub fn has_key(context: u32) -> bool {
+    provide { std.Unsafe } {
+        let bytes = idf.load_u8(context + KEY_BYTES)
+        bytes == 16 || bytes == 24 || bytes == 32
+    }
+}
+@export("esp_aes_init")
+@overflow(wrap)
+pub fn init(context: u32) { provide { idf.Libc } { let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES) } }
+@export("esp_aes_free")
+@overflow(wrap)
+pub fn free(context: u32) { provide { idf.Libc } { if context != 0 { let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES) } } }
+
+@export("esp_aes_setkey")
+@overflow(wrap)
+pub fn set_key(context: u32, key: u32, bits: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        if bits != 128 && bits != 192 && bits != 256 { return INVALID_KEY_LENGTH }
+        idf.store_u8(context + KEY_BYTES, bits / 8)
+        let _ = idf.Libc.copy(context + KEY, key, bits / 8)
+        std.ffi.volatile_store_u8(std.ffi.MutPtr<u8>.from_raw((context + IN_HARDWARE).to_u64()), 0)
+        0
+    }
+}
+
+pub fn root() {}
