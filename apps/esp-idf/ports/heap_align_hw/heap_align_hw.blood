@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_mm/heap_align_hw.c.
+
+/// What the hardware asks of an allocation: the one function `components/esp_mm/heap_align_hw.c` exports. Every aligned
+/// allocation comes through it, in an interrupt too, so it is in IRAM unless the heap itself is in flash.
+namespace heap_align_hw;
+
+/// `MALLOC_CAP_DMA` and the two for descriptors, `_SPIRAM`, `_CACHE_ALIGNED`, `_SIMD` and `_INVALID`.
+priv const DMA: u32 = 1 << 3
+priv const DESCRIPTORS: u32 = 1 << 17 | 1 << 18
+priv const EXTERNAL: u32 = 1 << 10
+priv const CACHE_ALIGNED: u32 = 1 << 19
+priv const SIMD: u32 = 1 << 20
+priv const INVALID: u32 = 1 << 31
+
+priv extern service Cache { fn alignment(caps: u32, mut bytes: u32) -> i32 = "esp_cache_get_alignment"; }
+
+/// Rounds the alignment and size at `alignment_at` and `size_at` up to the cache's lines, and turns the capabilities at
+/// `caps_at` into those the heap knows. The alignments are powers of two.
+@export("esp_heap_adjust_alignment_to_hw")
+@overflow(wrap)
+pub fn adjust(alignment_at: u32, size_at: u32, caps_at: u32) {
+    provide { std.Unsafe, Cache } {
+        let caps = idf.load(caps_at)
+        if caps & (DMA | DESCRIPTORS | CACHE_ALIGNED | SIMD) == 0 { return }
+        if sdkconfig.APP_BUILD_TYPE_PURE_RAM_APP != 0 {
+            // The cache's functions aren't in such an app, and only external RAM needs them.
+            if caps & EXTERNAL != 0 { idf.store(caps_at, caps | INVALID) }
+            return
+        }
+        let line: u32 = 0
+        if Cache.alignment(caps, mut line) != idf.OK {
+            idf.store(caps_at, idf.load(caps_at) | INVALID)
+            return
+        }
+        let alignment = idf.load(alignment_at)
+        if line > alignment { alignment = line }
+        let size = idf.load(size_at) + alignment - 1 & ~(alignment - 1)
+        // The heap's regions are marked for DMA alone, and external ones not even for that.
+        if caps & DESCRIPTORS != 0 { caps = caps & ~DESCRIPTORS | DMA }
+        if caps & EXTERNAL != 0 { caps = caps & ~DMA }
+        idf.store(size_at, size)
+        idf.store(alignment_at, alignment)
+        idf.store(caps_at, caps & ~CACHE_ALIGNED)
+    }
+}
+
+pub fn root() {}

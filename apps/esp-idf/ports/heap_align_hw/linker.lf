@@ -1,0 +1,6 @@
+# heap_align_hw.c marks this IRAM_ATTR, unless the heap is in flash.
+[mapping:blood_heap_align_hw]
+archive: libesp_mm.a
+entries:
+    if HEAP_PLACE_FUNCTION_INTO_FLASH = n:
+        heap_align_hw: esp_heap_adjust_alignment_to_hw (noflash)
