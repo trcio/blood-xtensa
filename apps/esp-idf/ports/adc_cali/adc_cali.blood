@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2020-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/adc_cali.c.
+
+/// What ADC calibration schemes share: every function `components/esp_adc/adc_cali.c` exports. A scheme is
+/// `adc_cali_scheme_t`, a function and its context.
+namespace adc_cali;
+
+priv const CONVERT: u32 = 0
+priv const CONTEXT: u32 = 4
+
+/// `ADC_CALI_SCHEME_VER_LINE_FITTING`, the ESP32's one scheme.
+priv const LINE_FITTING: u32 = 1
+
+priv extern service Scheme { @indirect fn convert(function: u64, context: u32, raw: i32, voltage: u32) -> i32; }
+
+priv const TAG: std.ffi.CStr = c"adc_cali"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@export("adc_cali_check_scheme")
+pub fn check_scheme(mask: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if mask == 0 { return refuse(idf.INVALID_ARG, c"adc_cali_check_scheme", 24, c"invalid argument: null pointer") }
+        idf.store(mask, LINE_FITTING)
+        idf.OK
+    }
+}
+
+@export("adc_cali_raw_to_voltage")
+@overflow(wrap)
+pub fn raw_to_voltage(scheme: u32, raw: i32, voltage: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } { provide { Scheme } {
+        if scheme == 0 || voltage == 0 { return refuse(idf.INVALID_ARG, c"adc_cali_raw_to_voltage", 41, c"invalid argument: null pointer") }
+        let context = idf.load(scheme + CONTEXT)
+        if context == 0 { return refuse(idf.INVALID_STATE, c"adc_cali_raw_to_voltage", 42, c"no calibration scheme, create a scheme first") }
+        // C calls whatever is there. Testing it keeps Blood's own check, and its panic, out.
+        let convert = idf.load(scheme + CONVERT)
+        if convert == 0 { idf.INVALID_STATE } else { Scheme.convert(convert.to_u64(), context, raw, voltage) }
+    } }
+}
+
+pub fn root() {}
