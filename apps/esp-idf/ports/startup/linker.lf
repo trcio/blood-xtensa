@@ -1,0 +1,6 @@
+# startup.c marks this IRAM_ATTR.
+[mapping:blood_startup]
+archive: libesp_system.a
+entries:
+    if ESP_SYSTEM_SINGLE_CORE_MODE = n:
+        startup: start_cpu_other_cores (noflash)

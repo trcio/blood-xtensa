@@ -1,0 +1,15 @@
+if(CONFIG_ESP_SYSTEM_SINGLE_CORE_MODE)
+    set(entries one)
+    set(without start_cpu_other_cores esp_startup_start_app_other_cores)
+else()
+    set(entries two)
+    set(without)
+endif()
+if(NOT CONFIG_COMPILER_CXX_EXCEPTIONS)
+    list(APPEND without blood_startup_frames)
+endif()
+blood_replace(COMPONENT esp_system OBJECT startup SOURCES startup.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              SHARED ${CMAKE_CURRENT_LIST_DIR}/${entries}/entries.blood
+              CONFIG COMPILER_CXX_EXCEPTIONS WITHOUT ${without})
+unset(entries)
+unset(without)

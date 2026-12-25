@@ -1,0 +1,6 @@
+/// `g_startup_fn` with two cores: where `cpu_start.c` sends each.
+namespace entries;
+
+priv extern service Entries {
+    @c_static("g_startup_fn", init: ["start_cpu0", "start_cpu_other_cores"], const: true) fn table() -> std.ffi.Ptr<u32>;
+}

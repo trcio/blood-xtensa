@@ -1,0 +1,142 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/startup.c.
+
+/// From the hardware's start to FreeRTOS's: everything `components/esp_system/startup.c` defines. `cpu_start.c` jumps
+/// here through `g_startup_fn`, one entry for each core (`one/` or `two/entries.blood`), with C's data in place and no scheduler yet. Core 0 runs the
+/// start-up functions of the first stage and C's constructors, both cores run those of the second, and when all are done
+/// each goes on to its part of FreeRTOS.
+namespace startup;
+
+priv const ONE_CORE: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0
+
+/// `esp_system_init_fn_t`: the function, a bit for each core that runs it, and its stage in the half word after.
+priv const RECORD_BYTES: u32 = 8
+priv const CORES: u32 = 4
+/// `ESP_SYSTEM_INIT_STAGE_CORE` and `_SECONDARY`.
+priv const FIRST: u32 = 0
+priv const SECOND: u32 = 1
+
+priv extern service Data {
+    /// `g_startup_time`, a `uint64_t` in microseconds, which `cpu_start.c` sets.
+    @c_static("g_startup_time", init: [0, 0]) fn time() -> std.ffi.MutPtr<u32>;
+    /// Whether each core has run the second stage, and whether they all have.
+    @c_static("blood_startup_done", init: [0, 0, 0]) fn done() -> std.ffi.MutPtr<u32>;
+    /// The linker's: C's constructors, and the start-up functions' records in order.
+    @c_symbol("__init_array_start") fn constructors() -> std.ffi.Ptr<u32>;
+    @c_symbol("__init_array_end") fn constructors_end() -> std.ffi.Ptr<u32>;
+    @c_symbol("_esp_system_init_fn_array_start") fn records() -> std.ffi.Ptr<u32>;
+    @c_symbol("_esp_system_init_fn_array_end") fn records_end() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Os {
+    fn resume_other_cores() = "startup_resume_other_cores";
+    fn start_app() = "esp_startup_start_app";
+    fn delay(us: u32) = "esp_rom_delay_us";
+}
+
+/// What C++'s exceptions need to find their way: the image's unwinding tables, and room the library keeps for itself.
+priv extern service Unwinding {
+    @c_symbol("__eh_frame") fn frames() -> std.ffi.Ptr<u8>;
+    @c_static("blood_startup_frames", init: [0; 10]) fn object() -> std.ffi.MutPtr<u32>;
+    fn register(frames: u32, object: u32) = "__register_frame_info";
+}
+
+priv extern service Out {
+    fn calling(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, function: u32) = "esp_log_write";
+    fn early(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, function: u32, n: u32) = "esp_rom_printf";
+}
+
+priv extern service Function {
+    @indirect fn run(function: u64);
+    @indirect fn start(function: u64) -> i32;
+}
+
+/// C's constructors, from the last one back.
+@inline(always) @overflow(wrap)
+priv fn construct() needs { std.Unsafe, Data, Unwinding, Out, Function, idf.Log } {
+    if sdkconfig.COMPILER_CXX_EXCEPTIONS != 0 { Unwinding.register(Unwinding.frames().raw().to_u32(), Unwinding.object().raw().to_u32()) }
+    let at = Data.constructors_end().raw().to_u32()
+    while at > Data.constructors().raw().to_u32() {
+        at -= 4
+        let function = idf.load(at)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+            Out.calling(idf.DEBUG, c"cpu_start", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: calling init function: %p\u{1b}[0m\n" } else { c"D (%lu) %s: calling init function: %p\n" }, idf.Log.timestamp(), c"cpu_start", function)
+        }
+        if function != 0 { Function.run(function.to_u64()) }
+    }
+}
+
+/// The start-up functions this core has in `stage`. `stdout` isn't there yet, so these speak through the ROM.
+@inline(never) @overflow(wrap)
+priv fn run_stage(stage: u32) needs { std.Unsafe, Data, Out, Function, idf.Cpu, idf.Libc, idf.Log, idf.Early } {
+    let core = idf.core_id()
+    let at = Data.records().raw().to_u32()
+    while at < Data.records_end().raw().to_u32() {
+        let whose = idf.load(at + CORES)
+        let function = idf.load(at)
+        if whose >> 16 == stage && whose >> core & 1 != 0 && function != 0 {
+            if idf.early_on_at(idf.DEBUG) {
+                Out.early(if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: calling init function: %p on core: %d\u{1b}[0m\n" } else { c"D (%lu) %s: calling init function: %p on core: %d\n" }, idf.Log.timestamp(), c"cpu_start", function, core)
+            }
+            let code = Function.start(function.to_u64())
+            if code != idf.OK {
+                if idf.early_on() {
+                    Out.early(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: init function %p has failed (0x%x), aborting\u{1b}[0m\n" } else { c"E (%lu) %s: init function %p has failed (0x%x), aborting\n" }, idf.Log.timestamp(), c"cpu_start", function, code.to_u32())
+                }
+                idf.Libc.abort()
+            }
+        }
+        at += RECORD_BYTES
+    }
+    if !ONE_CORE { idf.reg_write(Data.done().raw().to_u32() + 4 * core, 1) }
+}
+
+/// Where core 1 goes without FreeRTOS, which defines its own.
+@export("esp_startup_start_app_other_cores", weak: true)
+pub fn wait_for_ever() {
+    provide { Os } { while true { Os.delay(0xFFFF_FFFF) } }
+}
+
+/// Weak references of this package's own weak exports, by their C names.
+priv extern service Defaults { fn start_app_on_others() = "esp_startup_start_app_other_cores"; }
+
+/// Core 1's start. While it waits core 0 may turn the flash cache off, so `linker.lf` puts this in IRAM.
+@export("start_cpu_other_cores", weak: true)
+@overflow(wrap)
+pub fn start_other_core() {
+    provide { std.Unsafe, Data, Out, Os, Defaults, idf.Cpu, idf.Libc, idf.Log, idf.Early } {
+        provide { Function } { run_stage(SECOND) }
+        while idf.reg_read(Data.done().raw().to_u32() + 8) == 0 { Os.delay(100) }
+        Defaults.start_app_on_others()
+    }
+}
+
+/// Core 0's start.
+@export("start_cpu0", weak: true)
+@overflow(wrap)
+pub fn start() {
+    provide { std.Unsafe, Data, Unwinding, Out, Os, idf.Cpu, idf.Libc, idf.Log, idf.Early } {
+        provide { Function } {
+            run_stage(FIRST)
+            construct()
+        }
+        if !ONE_CORE { Os.resume_other_cores() }
+        provide { Function } { run_stage(SECOND) }
+        if !ONE_CORE {
+            let done = Data.done().raw().to_u32()
+            let all = false
+            while !all {
+                all = idf.reg_read(done) != 0 && idf.reg_read(done + 4) != 0
+                Os.delay(100)
+            }
+            idf.reg_write(done + 8, 1)
+        }
+        Os.start_app()
+        while true {}
+    }
+}
+
+pub fn root() {}

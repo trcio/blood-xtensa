@@ -1,0 +1,4 @@
+/// `g_startup_fn` with one core.
+namespace entries;
+
+priv extern service Entries { @c_static("g_startup_fn", init: ["start_cpu0"], const: true) fn table() -> std.ffi.Ptr<u32>; }
