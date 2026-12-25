@@ -353,6 +353,117 @@ static void timers(void)
     say("random: %s, %s, %d after them", zeros < 8 ? "all there" : "missing", memcmp(random[0], random[1], 32) ? "new each time" : "the same again", random[0][32] | random[1][39]);
 }
 
+/* GCM: the C's aliases mbedtls_gcm_* are the port's functions. */
+static bool refuses_memory;
+void *__real_heap_caps_malloc_default(size_t bytes);
+void *__wrap_heap_caps_malloc_default(size_t bytes) { return refuses_memory ? NULL : __real_heap_caps_malloc_default(bytes); }
+static void sealed(void)
+{
+    static uint8_t plain[700], sealed[700], back[700], extra[100], nonce[140], tag[20], tag2[20], key[32];
+    mbedtls_gcm_context g;
+    size_t done = 77;
+    /* Test cases 2, 4 and 6 of the paper that defines GCM. */
+    static const uint8_t k[16] = { 0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08 };
+    static const uint8_t p[60] = { 0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a, 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31,
+                                   0x8a, 0x72, 0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25, 0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57, 0xba, 0x63, 0x7b, 0x39 };
+    static const uint8_t a[20] = { 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xfe, 0xed, 0xfa, 0xce, 0xde, 0xad, 0xbe, 0xef, 0xab, 0xad, 0xda, 0xd2 };
+    static const uint8_t n12[12] = { 0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88 };
+    static const uint8_t t2[16] = { 0xab, 0x6e, 0x47, 0xd4, 0x2c, 0xec, 0x13, 0xbd, 0xf5, 0x3a, 0x67, 0xb2, 0x12, 0x57, 0xbd, 0xdf };
+    static const uint8_t t4[16] = { 0x5b, 0xc9, 0x4f, 0xbc, 0x32, 0x21, 0xa5, 0xdb, 0x94, 0xfa, 0xe9, 0x5a, 0xe7, 0x12, 0x1a, 0x47 };
+    static const uint8_t t5[16] = { 0x36, 0x12, 0xd2, 0xe7, 0x9e, 0x3b, 0x07, 0x85, 0x56, 0x1b, 0xe1, 0x4a, 0xac, 0xa2, 0xfc, 0xcb };
+    memset(plain, 0, 16);
+    mbedtls_gcm_init(&g); mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, plain, 128);
+    int answer = mbedtls_gcm_crypt_and_tag(&g, 1, 16, plain, 12, NULL, 0, plain, sealed, 16, tag);
+    say("GCM, case 2: %d, %d", answer, memcmp(tag, t2, 16) == 0);
+    mbedtls_gcm_free(&g); mbedtls_gcm_init(&g); mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, k, 128);
+    answer = mbedtls_gcm_crypt_and_tag(&g, 1, 60, n12, 12, a, 20, p, sealed, 16, tag);
+    say("GCM, case 4: %d, %d", answer, memcmp(tag, t4, 16) == 0);
+    answer = mbedtls_gcm_crypt_and_tag(&g, 1, 60, n12, 8, a, 20, p, sealed, 16, tag);
+    say("GCM, case 5: %d, %d", answer, memcmp(tag, t5, 16) == 0);
+    mbedtls_gcm_free(&g);
+    look_wiped("GCM", &g, sizeof(g));
+
+    /* Lengths, places and keys at random, there and back, whole and in parts. */
+    int wrong = 0, let_in = 0, not_cleared = 0;
+    uint32_t all = 0;
+    for (int run = 0; run < 240; run++) {
+        int bits = 128 + 64 * (run % 3), bytes = run < 40 ? run : roll(600), aad = roll(3) ? roll(80) : 0, nonces = run % 4 ? 12 : 1 + roll(120), tags = 4 + roll(13);
+        int at = roll(5), to = roll(5), an = roll(4), nn = roll(4);
+        noise(NULL, key, 32); noise(NULL, plain, sizeof(plain)); noise(NULL, extra, sizeof(extra)); noise(NULL, nonce, sizeof(nonce));
+        memset(sealed, 1, sizeof(sealed)); memset(back, 2, sizeof(back)); memset(tag, 3, 20); memset(tag2, 3, 20);
+        mbedtls_gcm_init(&g);
+        answer = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, bits);
+        answer |= mbedtls_gcm_crypt_and_tag(&g, 1, bytes, nonce + nn, nonces, extra + an, aad, plain + at, sealed + to, tags, tag);
+        all = crc(crc(crc(all, sealed, 700), tag, 20), &answer, 4);
+        /* In parts of whole blocks. */
+        answer = mbedtls_gcm_starts(&g, 1, nonce + nn, nonces) | mbedtls_gcm_update_ad(&g, extra + an, aad);
+        for (int from = 0, part; from < bytes; from += part) {
+            part = 16 * (1 + roll(9)); if (part > bytes - from) part = bytes - from;
+            answer |= mbedtls_gcm_update(&g, plain + at + from, part, back + from, 0, &done);
+            if ((int)done != part) wrong++;
+        }
+        answer |= mbedtls_gcm_finish(&g, NULL, 0, &done, tag2, tags);
+        if (answer || memcmp(tag, tag2, 20) || memcmp(back, sealed + to, bytes)) wrong++;
+        if (mbedtls_gcm_auth_decrypt(&g, bytes, nonce + nn, nonces, extra + an, aad, tag, tags, sealed + to, back) || memcmp(back, plain + at, bytes)) wrong++;
+        /* In place, and then everything that may not pass. */
+        memcpy(back, sealed + to, bytes);
+        if (mbedtls_gcm_auth_decrypt(&g, bytes, nonce + nn, nonces, extra + an, aad, tag, tags, back, back) || memcmp(back, plain + at, bytes)) wrong++;
+        for (int which = 0; which < 5; which++) {
+            uint8_t *place = which == 0 ? tag + roll(tags) : which == 1 ? bytes ? sealed + to + roll(bytes) : NULL : which == 2 ? aad ? extra + an + roll(aad) : NULL : which == 3 ? nonce + nn + roll(nonces) : tag + tags - 1;
+            if (!place) continue;
+            uint8_t flip = 1 << roll(8);
+            *place ^= flip;
+            memset(back, 2, sizeof(back));
+            answer = mbedtls_gcm_auth_decrypt(&g, bytes, nonce + nn, nonces, extra + an, aad, tag, tags, sealed + to, back);
+            if (answer != MBEDTLS_ERR_GCM_AUTH_FAILED) let_in++;
+            for (int i = 0; i < bytes; i++) if (back[i]) { not_cleared++; break; }
+            if (back[bytes] != 2) not_cleared++;
+            *place ^= flip;
+        }
+        mbedtls_gcm_free(&g);
+    }
+    say("GCM: %08lx, %d wrong, %d let in, %d not cleared", (long)all, wrong, let_in, not_cleared);
+
+    mbedtls_gcm_init(NULL); mbedtls_gcm_free(NULL); mbedtls_gcm_init(&g);
+    for (int bits = 0; bits <= 320; bits += 64) say("GCM key of %d bits: -%x", bits, -mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, bits));
+    mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, 128);
+    say("GCM out of turn: %d, -%x", mbedtls_gcm_update_ad(&g, extra, 3), -mbedtls_gcm_starts(&g, 1, NULL, 12));
+    say("GCM of nothing: -%x -%x -%x -%x", -mbedtls_gcm_starts(NULL, 1, nonce, 12), -mbedtls_gcm_update_ad(NULL, extra, 3), -mbedtls_gcm_update(NULL, plain, 1, back, 1, &done), -mbedtls_gcm_crypt_and_tag(NULL, 1, 1, nonce, 12, extra, 0, plain, back, 16, tag));
+    say("GCM nonces: -%x -%x -%x", -mbedtls_gcm_starts(&g, 1, nonce, 0), -mbedtls_gcm_starts(&g, 1, nonce, 1 << 29), -mbedtls_gcm_starts(&g, 1, nonce, 12));
+    say("GCM's other data: -%x -%x %d", -mbedtls_gcm_update_ad(&g, NULL, 3), -mbedtls_gcm_update_ad(&g, extra, 1 << 29), mbedtls_gcm_update_ad(&g, NULL, 0));
+    done = 77;
+    say("GCM's data: -%x", -mbedtls_gcm_update(&g, plain, 16, back, 16, NULL));
+    say("GCM's data: -%x %d", -mbedtls_gcm_update(&g, NULL, 0, back, 16, &done), (int)done);
+    say("GCM's data: -%x %d", -mbedtls_gcm_update(&g, plain, 16, NULL, 16, &done), (int)done);
+    say("GCM over itself: -%x -%x -%x", -mbedtls_gcm_update(&g, plain, 32, plain + 1, 0, &done), -mbedtls_gcm_update(&g, plain, 32, plain + 31, 0, &done), -mbedtls_gcm_update(&g, plain, 32, plain + 32, 0, &done));
+    say("GCM's data again: %d, %08lx", mbedtls_gcm_update(&g, plain, 0, back, 0, &done), (long)crc(0, plain, 64));
+    for (int n = 0; n < 19; n += n == 4 ? 12 : 1) { memset(tag, 3, 20); int code = mbedtls_gcm_finish(&g, NULL, 0, &done, tag, n); say("GCM tag of %d: -%x %08lx", n, -code, (long)crc(0, tag, 20)); }
+    mbedtls_gcm_context unkeyed;
+    mbedtls_gcm_init(&unkeyed);
+    say("GCM without a key: -%x -%x", -mbedtls_gcm_starts(&unkeyed, 1, nonce, 12), -mbedtls_gcm_crypt_and_tag(&unkeyed, 1, 16, nonce, 12, extra, 0, plain, back, 16, tag));
+    /* A second key keeps the first one's hash: C does that too. */
+    mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key + 9, 128);
+    answer = mbedtls_gcm_crypt_and_tag(&g, 1, 32, nonce, 12, extra, 5, plain, back, 16, tag);
+    say("GCM, a second key: %d %08lx", answer, (long)crc(crc(0, back, 32), tag, 16));
+
+    /* Another cipher goes to mbedTLS's own. */
+    say("GCM with ARIA: -%x", -mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_ARIA, key, 128));
+    answer = mbedtls_gcm_crypt_and_tag(&g, 1, 100, nonce, 12, extra, 13, plain, sealed, 16, tag);
+    say("GCM with ARIA: %d %08lx", answer, (long)crc(crc(0, sealed, 100), tag, 16));
+    answer = mbedtls_gcm_starts(&g, 1, nonce, 12) | mbedtls_gcm_update_ad(&g, extra, 13) | mbedtls_gcm_update(&g, plain, 100, back, 700, &done) | mbedtls_gcm_finish(&g, back + 600, 100, &done, tag2, 16);
+    say("GCM with ARIA: %d, %d the same", answer, !memcmp(tag, tag2, 16) && !memcmp(back, sealed, 100));
+    answer = mbedtls_gcm_auth_decrypt(&g, 100, nonce, 12, extra, 13, tag, 16, sealed, back);
+    tag[3] ^= 4;
+    say("GCM with ARIA: %d, -%x", answer, -mbedtls_gcm_auth_decrypt(&g, 100, nonce, 12, extra, 13, tag, 16, sealed, back));
+    refuses_memory = true;
+    answer = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_ARIA, key, 128);
+    refuses_memory = false;
+    say("GCM with ARIA and no memory: -%x", -answer);
+    answer = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, 256) | mbedtls_gcm_crypt_and_tag(&g, 1, 32, nonce, 12, extra, 5, plain, back, 16, tag);
+    say("GCM with AES again: %d %08lx", answer, (long)crc(crc(0, back, 32), tag, 16));
+    mbedtls_gcm_free(&g);
+}
+
 /* What they cost: the least of several runs. */
 
 #define CYCLES(name, times, before, ...) do { \
@@ -388,6 +499,7 @@ static void costs(void)
     mbedtls_gcm_init(&g); mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, in, 128);
     CYCLES("AES-128 GCM, 1024 bytes", 10, , mbedtls_gcm_crypt_and_tag(&g, 1, 1024, in, 12, in, 13, in, out, 16, tag));
     say("GCM: %08lx", (long)crc(crc(0, out, 1024), tag, 16));
+    CYCLES("AES-128 GCM, 1024 bytes, off by one", 10, , mbedtls_gcm_crypt_and_tag(&g, 1, 1024, in, 12, in, 13, in + 1, out + 1, 16, tag));
 
     mbedtls_mpi x, y, z;
     mbedtls_mpi_init(&x); mbedtls_mpi_init(&y); mbedtls_mpi_init(&z);
@@ -431,6 +543,7 @@ void app_main(void)
     powers();
     together();
     timers();
+    sealed();
     costs();
     NOTE("%u bytes of main's stack never used", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     printf("all cases done\n");
