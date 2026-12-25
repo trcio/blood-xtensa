@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/port/esp32/chip_info.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "chip_info", entry: "chip_info.root", ffi: Ffi { symbols: ["*", "@asm"] } }

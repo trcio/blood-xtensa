@@ -1,0 +1,5 @@
+if(NOT CONFIG_ESP32_ECO3_CACHE_LOCK_FIX)
+    set(without WITHOUT soc_has_cache_lock_bug)
+endif()
+blood_replace(COMPONENT esp_hw_support OBJECT chip_info SOURCES chip_info.c PACKAGE ${CMAKE_CURRENT_LIST_DIR} ${without})
+unset(without)

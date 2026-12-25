@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2013-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/chip_info.c, with parts of
+// components/hal/esp32/include/hal/efuse_ll.h.
+
+/// What the eFuses say of the chip: both functions `components/esp_hw_support/port/esp32/chip_info.c` exports.
+namespace chip_info;
+
+/// `EFUSE_BLK0_RDATA3_REG`: bit 0 for a chip with one core, bit 1 for one without Bluetooth, the package in bits 9 to
+/// 11 and its fourth bit in bit 2.
+priv const FUSES: u32 = 0x3FF5_A00C
+priv const ONE_CORE: u32 = 1
+priv const NO_BLUETOOTH: u32 = 2
+
+/// `CHIP_ESP32` and the `CHIP_FEATURE_*` bits.
+priv const ESP32: u32 = 1
+priv const FLASH_INSIDE: u32 = 1
+priv const WIFI: u32 = 1 << 1
+priv const BLUETOOTH: u32 = 1 << 5 | 1 << 4
+priv const PSRAM_INSIDE: u32 = 1 << 7
+
+/// The packages with flash inside, D2WDQ5, U4WDH, PICO-D4 and PICO-V3-02, and those with PSRAM, D0WDR2-V3 and
+/// PICO-V3-02: a bit for each.
+priv const WITH_FLASH: u32 = 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6
+priv const WITH_PSRAM: u32 = 1 << 7 | 1 << 6
+
+priv extern service Hal { fn revision() -> u32 = "efuse_hal_chip_revision"; }
+
+/// Fills in an `esp_chip_info_t`: the model, the features, then a half word of revision and a byte of cores.
+@export("esp_chip_info")
+@overflow(wrap)
+pub fn chip_info(out: u32) {
+    provide { std.Unsafe, Hal } {
+        let fuses = idf.reg_read(FUSES)
+        let package = 1 << (fuses >> 9 & 7 | (fuses >> 2 & 1) << 3)
+        let features = WIFI
+        if fuses & NO_BLUETOOTH == 0 { features |= BLUETOOTH }
+        if package & WITH_FLASH != 0 { features |= FLASH_INSIDE }
+        if package & WITH_PSRAM != 0 { features |= PSRAM_INSIDE }
+        idf.store(out, ESP32)
+        idf.store(out + 4, features)
+        idf.store(out + 8, Hal.revision() & 0xFFFF | (if fuses & ONE_CORE != 0 { 1 } else { 2 }) << 16)
+    }
+}
+
+/// `ESP_CHIP_REV_ABOVE(revision, 300)`: whether erratum 3.15's cache live lock is there.
+@export("soc_has_cache_lock_bug")
+pub fn has_cache_lock_bug() -> bool { provide { Hal } { Hal.revision() >= 300 } }
+
+pub fn root() {}
