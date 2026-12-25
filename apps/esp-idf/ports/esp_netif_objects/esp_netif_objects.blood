@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: 2019-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_netif/esp_netif_objects.c.
+
+/// The list of network interfaces: every function `components/esp_netif/esp_netif_objects.c` exports, and
+/// `IP_EVENT`. The newest interface is first. Nothing here locks: callers run in lwIP's task, or hold its lock.
+namespace esp_netif_objects;
+
+/// An item: the interface, and the next item.
+priv const NETIF: u32 = 0
+priv const NEXT: u32 = 4
+priv const ITEM_BYTES: u32 = 8
+
+priv extern service Data {
+    /// The first item, by the name C gives it, which is no `static` there.
+    @c_static("s_head", init: [0]) fn head() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_netif_count", init: [0]) fn count() -> std.ffi.MutPtr<u32>;
+    /// `ESP_EVENT_DEFINE_BASE(IP_EVENT)`: an event base is the address of its name.
+    @c_static("IP_EVENT", init: ["blood_ip_event_name"], const: true) fn ip_event() -> std.ffi.Ptr<u32>;
+    @c_static("blood_ip_event_name", init: [0x455F_5049, 0x544E_4556, 0x0000_0000], const: true) fn ip_event_name() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Os {
+    fn compare(a: u32, b: u32) -> i32 = "strcmp";
+    fn key_of(netif: u32) -> u32 = "esp_netif_get_ifkey";
+}
+
+/// This file's own, by its C name.
+priv extern service Own { fn next(netif: u32) -> u32 = "esp_netif_next_unsafe"; }
+
+priv const TAG: std.ffi.CStr = c"esp_netif_objects"
+/// `LOG_RESET_COLOR`, which ends every line, a debug one too.
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+priv extern service Out {
+    fn at(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, netif: u32, end: std.ffi.CStr) = "esp_log_write";
+}
+/// `ESP_LOGV(TAG, "%s %p", __func__, netif)`.
+@inline(always)
+priv fn trace(func: std.ffi.CStr, netif: u32) needs { idf.Log, Out } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { Out.at(idf.VERBOSE, TAG, c"V (%lu) %s: %s %p%s\n", idf.Log.timestamp(), TAG, func, netif, END) }
+}
+/// `ESP_LOGD`, of a message that ends with the count.
+@inline(always)
+priv fn debug(format: std.ffi.CStr, func: std.ffi.CStr) needs { std.Unsafe, Data, idf.Log, Out } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.at(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, func, idf.load(count_at()), END) }
+}
+
+@inline(always)
+priv fn count_at() -> u32 needs { Data } { Data.count().raw().to_u32() }
+@inline(always)
+priv fn head_at() -> u32 needs { Data } { Data.head().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn next_at(item: u32) -> u32 { item + NEXT }
+
+/// Where the link to an interface's item is, or to the end of the list, where a 0 is: the head, or the item
+/// before it.
+@inline(never)
+priv fn find(netif: u32) -> u32 needs { std.Unsafe, Data } {
+    let link = head_at()
+    while idf.load(link) != 0 && idf.load(idf.load(link)) != netif { link = next_at(idf.load(link)) }
+    link
+}
+
+@export("esp_netif_add_to_list_unsafe")
+@overflow(wrap)
+pub fn add(netif: u32) -> i32 {
+    provide { std.Unsafe, Data, Out, idf.Libc, idf.Log } {
+        let item = idf.Libc.malloc(ITEM_BYTES)
+        trace(c"esp_netif_add_to_list_unsafe", netif)
+        if item == 0 { return idf.NO_MEM }
+        idf.store(item + NETIF, netif)
+        idf.store(next_at(item), idf.load(head_at()))
+        idf.store(head_at(), item)
+        idf.store(count_at(), idf.load(count_at()) + 1)
+        debug(c"D (%lu) %s: %s netif added successfully (total netifs: %lu)%s\n", c"esp_netif_add_to_list_unsafe")
+        idf.OK
+    }
+}
+
+@export("esp_netif_remove_from_list_unsafe")
+@overflow(wrap)
+pub fn remove(netif: u32) -> i32 {
+    provide { std.Unsafe, Data, Out, idf.Libc, idf.Log } {
+        trace(c"esp_netif_remove_from_list_unsafe", netif)
+        let link = find(netif)
+        let item = idf.load(link)
+        if item == 0 { return idf.NOT_FOUND }
+        idf.store(link, idf.load(next_at(item)))
+        let count = idf.load(count_at())
+        idf.check(count > 0, c"esp_netif_objects.c", 59, c"esp_netif_remove_from_list_unsafe", c"s_esp_netif_counter > 0")
+        idf.store(count_at(), count - 1)
+        debug(c"D (%lu) %s: %s netif successfully removed (total netifs: %lu)%s\n", c"esp_netif_remove_from_list_unsafe")
+        idf.Libc.free(item)
+        idf.OK
+    }
+}
+
+@export("esp_netif_get_nr_of_ifs")
+pub fn count() -> u32 { provide { std.Unsafe, Data } { idf.load(count_at()) } }
+
+/// The interface after `netif`, or the first one after 0, and 0 after the last.
+@export("esp_netif_next_unsafe")
+pub fn next(netif: u32) -> u32 {
+    provide { std.Unsafe, Data, Out, idf.Log } {
+        trace(c"esp_netif_next_unsafe", netif)
+        let link = head_at()
+        if netif != 0 {
+            let item = idf.load(find(netif))
+            if item == 0 { return 0 }
+            link = next_at(item)
+        }
+        let item = idf.load(link)
+        if item == 0 { 0 } else { idf.load(item) }
+    }
+}
+@export("esp_netif_next")
+pub fn next_unlocked(netif: u32) -> u32 { provide { Own } { Own.next(netif) } }
+
+@export("esp_netif_is_netif_listed")
+pub fn is_listed(netif: u32) -> bool { provide { std.Unsafe, Data } { idf.load(find(netif)) != 0 } }
+
+@export("esp_netif_get_handle_from_ifkey_unsafe")
+pub fn by_key(key: u32) -> u32 {
+    provide { std.Unsafe, Data, Os } {
+        let item = idf.load(head_at())
+        while item != 0 {
+            let netif = idf.load(item)
+            if Os.compare(key, Os.key_of(netif)) == 0 { return netif }
+            item = idf.load(next_at(item))
+        }
+        0
+    }
+}
+
+pub fn root() {}
