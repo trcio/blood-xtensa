@@ -40,7 +40,7 @@ An ESP32 object is made in two steps: clang writes assembly, and `xtensa-esp32-e
 - **`blood build --emit ir` is as before,** with long calls whichever assembler reads it.
 - **What stays long:** calls out of reach, calls through a pointer, and calls to ROM functions (`memcpy`, `memset`, `__udivdi3`), which are absolute addresses to ld. gcc's stay long in the same places. ld is careful between two output sections, so a call from instruction RAM to flash that would just reach may stay long, again as gcc's does.
 - **With `--symbols`,** an instruction LLVM gives "line 0" shows the line before it, as in gcc's code. Every other line and every variable is where it was.
-- **C sources in a package** (`c_sources`) are still assembled by clang, with long calls.
+- **C sources in a package** (`c_sources`) are still assembled by clang: their calls stay long, and GNU ld refuses one that uses a thread-local another object defines (`tls.c`).
 
 ## Building IDF 5.4.2 itself with 22.1.4
 
