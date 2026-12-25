@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/esp_err.c.
+
+/// What `ESP_ERROR_CHECK` prints when its expression fails: both functions `components/esp_system/esp_err.c` exports.
+/// The flash cache may be off, so IDF's own `linker.lf` keeps this file and its strings in RAM.
+namespace esp_err;
+
+priv extern service Out {
+    fn failed(format: std.ffi.CStr, ...message: std.ffi.CStr, code: i32) = "esp_rom_printf";
+    fn name(format: std.ffi.CStr, ...name: u32) = "esp_rom_printf";
+    fn address(format: std.ffi.CStr, ...at: u32) = "esp_rom_printf";
+    fn place(format: std.ffi.CStr, ...file: u32, line: i32, function: u32, expression: u32) = "esp_rom_printf";
+    fn name_of(code: i32) -> u32 = "esp_err_to_name";
+    fn cache_on() -> bool = "spi_flash_cache_enabled";
+    fn abort() = "abort";
+    /// `__builtin_return_address(0)`, in the function C calls: that keeps it in `a0`.
+    @asm("mov %0, a0") fn caller() -> u32;
+}
+
+/// `message`, the code and the call's address; then the place, whose strings may be in flash, if that can be read.
+@inline(always) @overflow(wrap)
+priv fn print(message: std.ffi.CStr, code: i32, file: u32, line: i32, function: u32, expression: u32, caller: u32) needs { Out } {
+    Out.failed(c"%s failed: esp_err_t 0x%x", message, code)
+    if sdkconfig.ESP_ERR_TO_NAME_LOOKUP != 0 { Out.name(c" (%s)", Out.name_of(code)) }
+    // The top two bits of `a0` are the call's window; a call takes 3 bytes.
+    Out.address(c" at 0x%08x\n", (caller & 0x3FFF_FFFF | 0x4000_0000) - 3)
+    if sdkconfig.APP_BUILD_TYPE_PURE_RAM_APP != 0 || Out.cache_on() {
+        Out.place(c"file: \"%s\" line %d\nfunc: %s\nexpression: %s\n", file, line, function, expression)
+    }
+}
+
+@export("_esp_error_check_failed_without_abort")
+pub fn failed_without_abort(code: i32, file: u32, line: i32, function: u32, expression: u32) {
+    provide { Out } { print(c"ESP_ERROR_CHECK_WITHOUT_ABORT", code, file, line, function, expression, Out.caller()) }
+}
+
+@export("_esp_error_check_failed")
+pub fn failed(code: i32, file: u32, line: i32, function: u32, expression: u32) {
+    provide { Out } {
+        print(c"ESP_ERROR_CHECK", code, file, line, function, expression, Out.caller())
+        Out.abort()
+    }
+}
+
+pub fn root() {}

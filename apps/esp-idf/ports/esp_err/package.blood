@@ -1,0 +1,2 @@
+/// `components/esp_system/esp_err.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_err", entry: "esp_err.root", ffi: Ffi { symbols: ["*", "@asm"] } }
