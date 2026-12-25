@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/adc_common.c.
+
+/// Which pad each ADC channel is on: every function `components/esp_adc/adc_common.c` exports on the ESP32.
+/// The C file's constructor calibrates hardware the ESP32 does not have.
+namespace adc_common;
+
+priv const UNITS: u32 = 2
+/// The places a unit has in `adc_channel_io_map`. ADC1 has eight channels, and -1 in the last two.
+priv const MAX_CHANNELS: u32 = 10
+priv const VALID_PADS: u64 = 0xFF_0EFF_FFFF
+
+priv extern service Data { @c_symbol("adc_channel_io_map") fn pads() -> std.ffi.Ptr<u32>; }
+
+priv const TAG: std.ffi.CStr = c"adc_common"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+/// The pad of a unit's channel.
+@inline(always) @overflow(wrap)
+priv fn pad_of(unit: u32, channel: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.pads().raw().to_u32() + 4 * (MAX_CHANNELS * unit + channel)) }
+
+@export("adc_io_to_channel")
+@overflow(wrap)
+pub fn io_to_channel(pad: u32, unit: u32, channel: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if pad >= 40 || VALID_PADS >> pad.to_u64() & 1 == 0 { return refuse(idf.INVALID_ARG, c"adc_io_to_channel", 27, c"invalid gpio number") }
+        if unit == 0 || channel == 0 { return refuse(idf.INVALID_ARG, c"adc_io_to_channel", 28, c"invalid argument: null pointer") }
+        for u in 0..UNITS {
+            for c in 0..MAX_CHANNELS {
+                // No pad has two channels.
+                if pad_of(u, c) == pad {
+                    idf.store(channel, c)
+                    idf.store(unit, u)
+                    return idf.OK
+                }
+            }
+        }
+        idf.NOT_FOUND
+    }
+}
+
+@export("adc_channel_to_io")
+pub fn channel_to_io(unit: u32, channel: u32, pad: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if unit >= UNITS { return refuse(idf.INVALID_ARG, c"adc_channel_to_io", 45, c"invalid unit") }
+        if channel >= (if unit == 0 { 8u32 } else { 10u32 }) { return refuse(idf.INVALID_ARG, c"adc_channel_to_io", 46, c"invalid channel") }
+        if pad == 0 { return refuse(idf.INVALID_ARG, c"adc_channel_to_io", 47, c"invalid argument: null pointer") }
+        idf.store(pad, pad_of(unit, channel))
+        idf.OK
+    }
+}
+
+pub fn root() {}
