@@ -1,0 +1,661 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_mm/esp_mmu_map.c, with parts of
+// components/hal/esp32/include/hal/cache_ll.h and mmu_ll.h.
+
+/// Flash and external RAM in the address space, a page at a time: every function `components/esp_mm/esp_mmu_map.c`
+/// exports.
+///
+/// Each region of the address space keeps a list of what is mapped in it, in address order, between an empty block at its
+/// start and one at its end. The pages change with the flash cache off, so those functions are in IRAM, by `linker.lf`.
+namespace esp_mmu_map;
+
+priv const ONE_CORE: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0
+priv const PAGE: u32 = sdkconfig.MMU_PAGE_SIZE
+
+/// `g_mmu_mem_regions`' entries, and `mem_region_t`, which adds what is free and `TAILQ_HEAD`.
+priv const REGIONS: u32 = 3
+priv const KNOWN_BYTES: u32 = 24
+priv const KNOWN_START: u32 = 0
+priv const KNOWN_END: u32 = 4
+priv const KNOWN_SIZE: u32 = 8
+priv const KNOWN_BUS: u32 = 12
+priv const KNOWN_TARGETS: u32 = 16
+priv const KNOWN_CAPS: u32 = 20
+
+priv const REGION_BYTES: u32 = 40
+priv const BUS: u32 = 0
+priv const START: u32 = 4
+priv const END: u32 = 8
+priv const SIZE: u32 = 12
+priv const FREE_HEAD: u32 = 16
+/// The largest hole between two blocks.
+priv const MOST_FREE: u32 = 20
+priv const CAPS: u32 = 24
+priv const TARGETS: u32 = 28
+priv const BLOCKS: u32 = 32
+priv const LAST: u32 = 36
+/// `MEM_REGION_MERGED`, for the capabilities of a region that is part of the next.
+priv const MERGED: u32 = 0xFFFF_FFFF
+
+/// `mem_block_t`: where it is in the MMU's own numbering and in the CPU's, what of the flash it shows, and
+/// `TAILQ_ENTRY`: the next block, and the address of the word that leads to this one.
+priv const BLOCK_BYTES: u32 = 44
+priv const LINEAR: u32 = 0
+priv const LINEAR_END: u32 = 4
+priv const VIRTUAL: u32 = 8
+priv const VIRTUAL_END: u32 = 12
+priv const BYTES: u32 = 16
+priv const USES: u32 = 20
+priv const PHYSICAL: u32 = 24
+priv const PHYSICAL_END: u32 = 28
+priv const TARGET: u32 = 32
+priv const NEXT: u32 = 36
+priv const LINK: u32 = 40
+
+/// `mmu_mem_caps_t`, `mmu_target_t`, `mmu_vaddr_t` and `ESP_MMU_MMAP_FLAG_PADDR_SHARED`.
+priv const RUN: u32 = 1
+priv const WRITE: u32 = 4
+priv const BY_BYTES: u32 = 16
+priv const EXTERNAL_RAM: u32 = 2
+priv const OF_DATA: u32 = 1
+priv const OF_CODE: u32 = 2
+priv const SHARED: u32 = 1
+
+/// `SOC_MMU_LINEAR_ADDR_MASK`, and what the data and the instruction bus put above it.
+priv const LINEAR_BITS: u32 = 0x1FF_FFFF
+priv const DATA_BASE: u32 = 0x3E00_0000
+priv const CODE_BASE: u32 = 0x4000_0000
+
+/// `DPORT_PRO_CACHE_CTRL1_REG` and `DPORT_APP_CACHE_CTRL1_REG`, where a bit keeps a bus off.
+priv const BUSES_0: u32 = 0x3FF0_0044
+priv const BUSES_1: u32 = 0x3FF0_005C
+
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
+priv const CAPS_OF_BLOCKS: u32 = 1 << 11 | 1 << 2
+
+priv const FAIL: i32 = -1
+
+priv extern service Data {
+    /// `s_mmu_ctx`: how many regions there are, the regions, and a `_lock_t`.
+    @c_static("blood_mmu_map", init: [0; 32]) fn context() -> std.ffi.MutPtr<u32>;
+    @c_symbol("g_mmu_mem_regions") fn known() -> std.ffi.Ptr<u32>;
+    /// The linker's: what of the address space the app's own code and constants have.
+    @c_symbol("_instruction_reserved_start") fn code_start() -> std.ffi.Ptr<u8>;
+    @c_symbol("_instruction_reserved_end") fn code_end() -> std.ffi.Ptr<u8>;
+    @c_symbol("_rodata_reserved_start") fn constants_start() -> std.ffi.Ptr<u8>;
+    @c_symbol("_rodata_reserved_end") fn constants_end() -> std.ffi.Ptr<u8>;
+    /// What [[dump_from_ram]] prints: "mmap", "I %s: block %s: 0x%x\n", "I %s: region %s: 0x%x\n", and the names of the
+    /// numbers, one after another.
+    @c_static("blood_mmu_tag", init: [0x70616D6D, 0x00000000], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_mmu_block_line", init: [0x73252049, 0x6C62203A, 0x206B636F, 0x203A7325, 0x78257830, 0x0000000A], const: true) fn block_line() -> std.ffi.Ptr<u32>;
+    @c_static("blood_mmu_region_line", init: [0x73252049, 0x6572203A, 0x6E6F6967, 0x3A732520, 0x25783020, 0x00000A78], const: true) fn region_line() -> std.ffi.Ptr<u32>;
+    @c_static("blood_mmu_names", init: [
+        0x64646176, 0x74735F72, 0x00747261, 0x64646170, 0x74735F72, 0x00747261, 0x64646176, 0x6E655F72, 0x00000064, 0x64646170, 0x6E655F72, 0x00000064, 0x5F737562, 0x00006469, 0x657A6973, 0x00000000, 0x73706163, 0x00000000,
+    ], const: true) fn names() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Os {
+    fn acquire(lock: u32) = "_lock_acquire";
+    fn release(lock: u32) = "_lock_release";
+    fn cache_off() = "spi_flash_disable_interrupts_caches_and_other_cpu";
+    fn cache_on() = "spi_flash_enable_interrupts_caches_and_other_cpu";
+    fn cache_sync() = "cache_sync";
+    fn calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
+}
+
+priv extern service Mmu {
+    fn map(mmu: u32, target: u32, address: u32, from: u32, bytes: u32, mut mapped: u32) = "mmu_hal_map_region";
+    fn unmap(mmu: u32, address: u32, bytes: u32) = "mmu_hal_unmap_region";
+    fn to_physical(mmu: u32, address: u32, mut found: u32, mut target: u32) -> bool = "mmu_hal_vaddr_to_paddr";
+    fn to_virtual(mmu: u32, from: u32, target: u32, kind: u32, mut found: u32) -> bool = "mmu_hal_paddr_to_vaddr";
+    fn is_external(mmu: u32, address: u32, bytes: u32, kinds: u32) -> bool = "mmu_hal_check_valid_ext_vaddr_region";
+}
+
+priv extern service Out {
+    fn mapped(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, address: u32, bytes: u32) = "esp_log_write";
+    fn from_ram(format: u32, ...tag: u32, name: u32, n: u32) = "esp_rom_printf";
+    fn text(text: std.ffi.CStr, stream: u32) -> i32 = "fputs";
+    fn number(stream: u32, format: std.ffi.CStr, ...n: u32) -> i32 = "fprintf";
+    fn whole(stream: u32, format: std.ffi.CStr, ...bus: u32, start: u32, free: u32, end: u32, caps: u32, most: u32) -> i32 = "fprintf";
+    fn block(stream: u32, format: std.ffi.CStr, ...id: u32, start: u32, end: u32, bytes: u32, caps: u32, from: u32, from_end: u32) -> i32 = "fprintf";
+}
+
+@inline(always)
+priv fn context() -> u32 needs { Data } { Data.context().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn region_at(i: u32) -> u32 needs { Data } { context() + 4 + REGION_BYTES * i }
+@inline(always) @overflow(wrap)
+priv fn lock() -> u32 needs { Data } { context() + 4 + REGION_BYTES * REGIONS }
+@inline(always)
+priv fn regions() -> u32 needs { std.Unsafe, Data } { idf.load(context()) }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// `ESP_RETURN_ON_FALSE`.
+/// In line at each place, as gcc has it: the texts are literals then, and no check for a null brings in Blood's panic.
+@inline(always)
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.check(idf.ERROR, c"mmap", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"mmap", func, line, text)
+    }
+    code
+}
+
+@inline @overflow(wrap)
+priv fn up(bytes: u32) -> u32 { bytes + PAGE - 1 & ~(PAGE - 1) }
+@inline
+priv fn address_of(linear: u32, caps: u32) -> u32 { linear | (if caps & RUN != 0 { CODE_BASE } else { DATA_BASE }) }
+
+@inline(always)
+priv fn bus_check(ok: bool, line: i32, expr: std.ffi.CStr) needs { idf.Libc } { idf.hal_check(ok, c"/IDF/components/hal/esp32/include/hal/cache_ll.h", line, c"cache_ll_l1_get_bus", expr) }
+
+/// `cache_ll_l1_get_bus`: the buses that reach these addresses, as `cache_bus_mask_t`.
+@inline(always) @overflow(wrap)
+priv fn buses_of(address: u32, bytes: u32) -> u32 needs { idf.Libc } {
+    let last = address + bytes - 1
+    if address >= 0x40C0_0000 {
+        bus_check(false, 108, c"false")
+        return 0
+    }
+    if address >= 0x4080_0000 { return 4 }
+    if address >= 0x4040_0000 { return 2 | (if last >= 0x4080_0000 { 4 } else { 0 }) }
+    if address >= 0x400D_0000 { return 1 | (if last >= 0x4040_0000 { 2 } else { 0 }) | (if last >= 0x4080_0000 { 4 } else { 0 }) }
+    if address >= 0x3F80_0000 {
+        bus_check(last < 0x3FC0_0000, 119, c"vaddr_end < SOC_DRAM1_CACHE_ADDRESS_HIGH")
+        return 16
+    }
+    if address >= 0x3F40_0000 {
+        bus_check(last < 0x3F80_0000, 122, c"vaddr_end < SOC_DROM0_CACHE_ADDRESS_HIGH")
+        return 8
+    }
+    bus_check(false, 125, c"false")
+    0
+}
+
+/// `cache_ll_l1_enable_bus`. The registers have the two data buses the other way round.
+@inline(always)
+priv fn enable_buses(register: u32, buses: u32) needs { std.Unsafe, idf.Dport } {
+    idf.dport_clear(register, buses & 7 | (if buses & 8 != 0 { 16 } else { 0 }) | (if buses & 16 != 0 { 8 } else { 0 }))
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"esp_mmu_map.c", line, func, expr) }
+
+/// Takes what the app's image has of the address space, from `start` to `end`, out of its regions.
+@inline @overflow(wrap)
+priv fn reserve(start: u32, end: u32) needs { std.Unsafe, Data, idf.Libc } {
+    // Whole pages, from the one `start` is in.
+    let bytes = up(end - start + (start & PAGE - 1))
+    let buses = buses_of(start, bytes)
+    let i: u32 = 0
+    while i != REGIONS {
+        let area = region_at(i)
+        if buses & get(area, BUS) != 0 {
+            if get(area, SIZE) <= bytes {
+                set(area, FREE_HEAD, get(area, END))
+                set(area, MOST_FREE, 0)
+                bytes -= get(area, SIZE)
+            } else {
+                set(area, FREE_HEAD, get(area, FREE_HEAD) + bytes)
+                set(area, MOST_FREE, get(area, MOST_FREE) - bytes)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Before the scheduler: the regions the chip has, less the app's own, with neighbours of a kind made one.
+@export("esp_mmu_map_init")
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Data, idf.Libc, idf.Log, idf.Early } {
+        let i: u32 = 0
+        while i != REGIONS {
+            let known = Data.known().raw().to_u32() + KNOWN_BYTES * i
+            let area = region_at(i)
+            set(area, START, get(known, KNOWN_START))
+            set(area, END, get(known, KNOWN_END))
+            set(area, SIZE, get(known, KNOWN_SIZE))
+            set(area, MOST_FREE, get(known, KNOWN_SIZE))
+            set(area, FREE_HEAD, get(known, KNOWN_START))
+            set(area, BUS, get(known, KNOWN_BUS))
+            set(area, CAPS, get(known, KNOWN_CAPS))
+            set(area, TARGETS, get(known, KNOWN_TARGETS))
+            let bus = get(area, BUS)
+            check(bus != 0 && bus & bus - 1 == 0, 208, c"esp_mmu_map_init", c"__builtin_popcount(hw_mem_regions[i].bus_id) == 1")
+            check(get(area, SIZE) & PAGE - 1 == 0, 210, c"esp_mmu_map_init", c"hw_mem_regions[i].region_size % CONFIG_MMU_PAGE_SIZE == 0")
+            i += 1
+        }
+        if sdkconfig.APP_BUILD_USE_FLASH_SECTIONS != 0 {
+            let start = Data.code_start().raw().to_u32()
+            let end = Data.code_end().raw().to_u32()
+            check((end & LINEAR_BITS) - (start & LINEAR_BITS) == end - start, 145, c"s_reserve_irom_region", c"(mmu_ll_vaddr_to_laddr((uint32_t)&_instruction_reserved_end) - mmu_ll_vaddr_to_laddr((uint32_t)&_instruction_reserved_start)) == irom_len_to_reserve")
+            reserve(start, end)
+            start = Data.constants_start().raw().to_u32()
+            end = Data.constants_end().raw().to_u32()
+            check((end & LINEAR_BITS) - (start & LINEAR_BITS) == end - start, 173, c"s_reserve_drom_region", c"(mmu_ll_vaddr_to_laddr((uint32_t)&_rodata_reserved_end) - mmu_ll_vaddr_to_laddr((uint32_t)&_rodata_reserved_start)) == drom_len_to_reserve")
+            reserve(start, end)
+        }
+        i = 1
+        while i != REGIONS {
+            let a = region_at(i - 1)
+            let b = region_at(i)
+            if get(b, FREE_HEAD) == get(a, END) && get(b, CAPS) == get(a, CAPS) && get(b, TARGETS) == get(a, TARGETS) {
+                set(a, CAPS, MERGED)
+                set(b, BUS, get(b, BUS) | get(a, BUS))
+                set(b, START, get(a, START))
+                set(b, SIZE, get(b, SIZE) + get(a, SIZE))
+                set(b, FREE_HEAD, get(a, FREE_HEAD))
+                set(b, MOST_FREE, get(b, MOST_FREE) + get(a, MOST_FREE))
+            }
+            i += 1
+        }
+        // What is left moves down over what was merged.
+        let left: u32 = 0
+        i = 0
+        while i != REGIONS {
+            let from = region_at(i)
+            if get(from, CAPS) != MERGED {
+                let area = region_at(left)
+                if area != from { let _ = idf.Libc.copy(area, from, REGION_BYTES) }
+                set(area, BLOCKS, 0)
+                set(area, LAST, area + BLOCKS)
+                left += 1
+            }
+            i += 1
+        }
+        if idf.early_on_at(idf.VERBOSE) {
+            idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: after coalescing, %lu regions are left\u{1b}[0m\n" } else { c"V (%lu) %s: after coalescing, %lu regions are left\n" }, idf.Log.timestamp(), c"mmap", left)
+        }
+        idf.store(context(), left)
+    }
+}
+
+/// `s_mem_caps_check`: what runs can be neither written nor read by bytes.
+@inline
+priv fn possible(caps: u32) -> bool { caps & RUN == 0 || caps & (BY_BYTES | WRITE) == 0 }
+
+@inline
+priv fn suits(area: u32, caps: u32, target: u32) -> bool needs { std.Unsafe } { get(area, CAPS) & caps == caps && get(area, TARGETS) & target == target }
+
+@export("esp_mmu_map_get_max_consecutive_free_block_size")
+@overflow(wrap)
+pub fn most_free(caps: u32, target: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if out == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_map_get_max_consecutive_free_block_size", 277, c"null pointer") }
+        if !possible(caps) { return refuse(idf.INVALID_ARG, c"esp_mmu_map_get_max_consecutive_free_block_size", 278, c"invalid caps") }
+        idf.store(out, 0)
+        let most: u32 = 0
+        let i: u32 = 0
+        while i != regions() {
+            if suits(region_at(i), caps, target) && get(region_at(i), MOST_FREE) > most { most = get(region_at(i), MOST_FREE) }
+            i += 1
+        }
+        idf.store(out, most)
+        idf.OK
+    }
+}
+
+/// `s_find_available_region`: the first region with room, 0 when there is none.
+@inline @overflow(wrap)
+priv fn find_region(bytes: u32, caps: u32, target: u32) -> u32 needs { std.Unsafe, Data } {
+    let i: u32 = 0
+    while i != regions() {
+        if suits(region_at(i), caps, target) && get(region_at(i), MOST_FREE) >= bytes { return region_at(i) }
+        i += 1
+    }
+    0
+}
+
+/// Takes room for good and maps nothing: before the first [[map]], by its caller's word.
+@export("esp_mmu_map_reserve_block_with_caps")
+@overflow(wrap)
+pub fn reserve_block(size: u32, caps: u32, target: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log, idf.Early } {
+        if out == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_map_reserve_block_with_caps", 312, c"null pointer") }
+        if !possible(caps) { return refuse(idf.INVALID_ARG, c"esp_mmu_map_reserve_block_with_caps", 313, c"invalid caps") }
+        let bytes = up(size)
+        let area = find_region(bytes, caps, target)
+        if area == 0 {
+            idf.early_error(c"mmap", c"no such vaddr range")
+            return idf.NOT_FOUND
+        }
+        let linear = get(area, FREE_HEAD)
+        set(area, FREE_HEAD, linear + bytes)
+        set(area, MOST_FREE, get(area, MOST_FREE) - bytes)
+        if idf.early_on_at(idf.VERBOSE) {
+            idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: found laddr is 0x%lx\u{1b}[0m\n" } else { c"V (%lu) %s: found laddr is 0x%lx\n" }, idf.Log.timestamp(), c"mmap", linear)
+        }
+        idf.store(out, address_of(linear, caps))
+        idf.OK
+    }
+}
+
+/// Whether `block` is one of those at a region's ends: the first that `region` leads to, or the last.
+@inline(always) @overflow(wrap)
+priv fn is_end(area: u32, block: u32) -> bool needs { std.Unsafe } { get(block, LINK) == area + BLOCKS || get(block, NEXT) == 0 }
+
+/// The capabilities of the block that shows `physical`: the last region's that has one, as in C. Without the cache.
+@export("esp_mmu_paddr_find_caps")
+@overflow(wrap)
+pub fn find_caps(physical: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        if out == 0 { return idf.INVALID_ARG }
+        let found: u32 = 0
+        let i: u32 = 0
+        while i != regions() {
+            let area = region_at(i)
+            let block = get(area, BLOCKS)
+            while block != 0 {
+                if !is_end(area, block) && physical >= get(block, PHYSICAL) && physical < get(block, PHYSICAL_END) {
+                    found = block
+                    break
+                }
+                block = get(block, NEXT)
+            }
+            i += 1
+        }
+        if found == 0 { return idf.NOT_FOUND }
+        idf.store(out, get(found, USES))
+        idf.OK
+    }
+}
+
+/// `s_do_mapping`: the pages, and the buses that reach them, on each core, with the cache off.
+@inline(never)
+priv fn blood_mmu_do_map(target: u32, address: u32, physical: u32, bytes: u32) needs { std.Unsafe, Os, Mmu, idf.Libc, idf.Log, idf.Early, idf.Dport } {
+    Os.cache_off()
+    let mapped: u32 = 0
+    Mmu.map(0, target, address, physical, bytes, mut mapped)
+    if !ONE_CORE { Mmu.map(1, target, address, physical, bytes, mut mapped) }
+    let buses = buses_of(address, bytes)
+    enable_buses(BUSES_0, buses)
+    if !ONE_CORE { enable_buses(BUSES_1, buses) }
+    // The ESP32 can only drop the whole cache.
+    Os.cache_sync()
+    Os.cache_on()
+    if idf.early_on_at(idf.VERBOSE) {
+        idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: actual_mapped_len is 0x%lx\u{1b}[0m\n" } else { c"V (%lu) %s: actual_mapped_len is 0x%lx\n" }, idf.Log.timestamp(), c"mmap", mapped)
+    }
+}
+
+@inline
+priv fn new_block() -> u32 needs { Os } { Os.calloc(1, BLOCK_BYTES, CAPS_OF_BLOCKS) }
+
+/// Puts `block` where the word at `link` leads, before `next`, which `link` led to until now.
+@inline(always) @overflow(wrap)
+priv fn insert(area: u32, block: u32, link: u32, next: u32) needs { std.Unsafe } {
+    set(block, NEXT, next)
+    set(block, LINK, link)
+    idf.store(link, block)
+    if next != 0 { set(next, LINK, block + NEXT) } else { set(area, LAST, block + NEXT) }
+}
+
+/// One of a region's two empty blocks, at `linear`.
+@inline(always)
+priv fn insert_end(area: u32, block: u32, link: u32, linear: u32, caps: u32) needs { std.Unsafe } {
+    set(block, LINEAR, linear)
+    set(block, LINEAR_END, linear)
+    set(block, BYTES, 0)
+    set(block, USES, caps)
+    insert(area, block, link, 0)
+}
+
+/// Why [[map]] can't: the message, and then the block made for the region's end and the one for its start. C frees
+/// them though the region's list still leads to them, and so does this.
+@inline(always)
+priv fn give_up(code: i32, line: i32, text: std.ffi.CStr, first: u32, last: u32) -> i32 needs { Data, Os, idf.Libc, idf.Log } {
+    let _ = refuse(code, c"esp_mmu_map", line, text)
+    leave(code, first, last)
+}
+@inline(never)
+priv fn leave(code: i32, first: u32, last: u32) -> i32 needs { Data, Os, idf.Libc } {
+    if last != 0 { idf.Libc.free(last) }
+    if first != 0 { idf.Libc.free(first) }
+    Os.release(lock())
+    code
+}
+
+@export("esp_mmu_map")
+@overflow(wrap)
+pub fn map(physical: u32, size: u32, target: u32, caps: u32, flags: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Mmu, Out, idf.Libc, idf.Log, idf.Early, idf.Dport } {
+        if out == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_map", 444, c"null pointer") }
+        if target & EXTERNAL_RAM != 0 { return refuse(idf.NOT_SUPPORTED, c"esp_mmu_map", 446, c"PSRAM is not supported") }
+        if physical & PAGE - 1 != 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_map", 448, c"paddr must be rounded up to the nearest multiple of CONFIG_MMU_PAGE_SIZE") }
+        if !possible(caps) { return refuse(idf.INVALID_ARG, c"esp_mmu_map", 449, c"invalid caps") }
+        Os.acquire(lock())
+        let bytes = up(size)
+        let area = find_region(bytes, caps, target)
+        if area == 0 { return give_up(idf.NOT_FOUND, 456, c"no such vaddr range", 0, 0) }
+        let first: u32 = 0
+        let last: u32 = 0
+        if get(area, BLOCKS) == 0 {
+            first = new_block()
+            if first == 0 { return give_up(idf.NO_MEM, 464, c"no mem", 0, 0) }
+            insert_end(area, first, area + BLOCKS, get(area, FREE_HEAD), caps)
+            last = new_block()
+            if last == 0 { return give_up(idf.NO_MEM, 474, c"no mem", first, 0) }
+            insert_end(area, last, get(area, LAST), get(area, END), caps)
+        }
+        // The same flash twice is refused: with where it is, when it all is in one block.
+        let end = physical + bytes
+        let block = get(area, BLOCKS)
+        while block != 0 {
+            if target == get(block, TARGET) {
+                let from = get(block, PHYSICAL)
+                let to = get(block, PHYSICAL_END)
+                if physical >= from && end <= to {
+                    idf.store(out, get(block, VIRTUAL) + physical - from)
+                    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): paddr block is mapped already, vaddr_start: %p, size: 0x%x\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): paddr block is mapped already, vaddr_start: %p, size: 0x%x\n" }
+                        Out.mapped(idf.ERROR, c"mmap", format, idf.Log.timestamp(), c"mmap", c"esp_mmu_map", 517, get(block, VIRTUAL), get(block, BYTES))
+                    }
+                    return leave(idf.INVALID_STATE, first, last)
+                }
+                if flags & SHARED == 0 && (physical < from && end > from || physical < to && end > to) {
+                    return give_up(idf.INVALID_ARG, 521, c"paddr block is overlapped with an already mapped paddr block", first, last)
+                }
+            }
+            block = get(block, NEXT)
+        }
+        let fresh = new_block()
+        if fresh == 0 { return give_up(idf.NO_MEM, 526, c"no mem", first, last) }
+        // The first hole that is large enough, before `place`; and the largest that is left.
+        let place: u32 = 0
+        let most: u32 = 0
+        let before = get(get(area, BLOCKS), LINEAR_END)
+        block = get(area, BLOCKS)
+        while block != 0 {
+            let hole = get(block, LINEAR) - before
+            if place == 0 && hole >= bytes {
+                place = block
+                hole -= bytes
+                set(fresh, LINEAR, before)
+            }
+            if hole > most { most = hole }
+            before = get(block, LINEAR_END)
+            block = get(block, NEXT)
+        }
+        check(place != 0, 553, c"esp_mmu_map", c"found")
+        insert(area, fresh, get(place, LINK), place)
+        set(area, MOST_FREE, most)
+        let linear = get(fresh, LINEAR)
+        set(fresh, LINEAR_END, linear + bytes)
+        set(fresh, BYTES, bytes)
+        set(fresh, USES, caps)
+        set(fresh, PHYSICAL, physical)
+        set(fresh, PHYSICAL_END, end)
+        set(fresh, TARGET, target)
+        set(fresh, VIRTUAL, address_of(linear, caps))
+        set(fresh, VIRTUAL_END, address_of(linear + bytes, caps))
+        blood_mmu_do_map(target, address_of(linear, caps), physical, bytes)
+        idf.store(out, address_of(linear, caps))
+        Os.release(lock())
+        idf.OK
+    }
+}
+
+/// `s_do_unmapping`.
+@inline(never)
+priv fn blood_mmu_do_unmap(address: u32, bytes: u32) needs { Os, Mmu } {
+    Os.cache_off()
+    Mmu.unmap(0, address, bytes)
+    if !ONE_CORE { Mmu.unmap(1, address, bytes) }
+    Os.cache_on()
+}
+
+@export("esp_mmu_unmap")
+@overflow(wrap)
+pub fn unmap(address: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Mmu, idf.Libc, idf.Log } {
+        if address == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_unmap", 629, c"null pointer") }
+        let linear = address & LINEAR_BITS
+        Os.acquire(lock())
+        let area: u32 = 0
+        let i: u32 = 0
+        while i != regions() {
+            if linear >= get(region_at(i), FREE_HEAD) && linear < get(region_at(i), END) { area = region_at(i) }
+            i += 1
+        }
+        if area == 0 {
+            let _ = refuse(idf.NOT_FOUND, c"esp_mmu_unmap", 645, c"munmap target pointer is outside external memory regions")
+            Os.release(lock())
+            return idf.NOT_FOUND
+        }
+        let block = get(area, BLOCKS)
+        while block != 0 && (is_end(area, block) || get(block, LINEAR) != linear) { block = get(block, NEXT) }
+        if block == 0 {
+            let _ = refuse(idf.NOT_FOUND, c"esp_mmu_unmap", 669, c"munmap target pointer isn't mapped yet")
+            Os.release(lock())
+            return idf.NOT_FOUND
+        }
+        // It is between two others, so both links are a block's.
+        let next = get(block, NEXT)
+        let link = get(block, LINK)
+        let hole = get(next, LINEAR) - get(link - NEXT, LINEAR_END)
+        if hole > get(area, MOST_FREE) { set(area, MOST_FREE, hole) }
+        set(next, LINK, link)
+        idf.store(link, next)
+        blood_mmu_do_unmap(get(block, VIRTUAL), get(block, BYTES))
+        idf.Libc.free(block)
+        Os.release(lock())
+        idf.OK
+    }
+}
+
+@export("esp_mmu_map_dump_mapped_blocks")
+@overflow(wrap)
+pub fn dump(stream: u32) -> i32 {
+    provide { std.Unsafe, Data, Out } {
+        let i: u32 = 0
+        while i != regions() {
+            let area = region_at(i)
+            let _ = Out.number(stream, c"region %d:\n", i)
+            let _ = Out.text(c"Bus ID          Start          Free Head      End          Caps         Max Slot Size\n", stream)
+            let _ = Out.whole(stream, c"0x%-13x 0x%-12lx 0x%-11lx  0x%-10lx 0x%-10x 0x%-8x\n", get(area, BUS), get(area, START), get(area, FREE_HEAD), get(area, END), get(area, CAPS), get(area, MOST_FREE))
+            let _ = Out.text(c"mapped blocks:\n", stream)
+            let _ = Out.text(c"ID   Vaddr Start   Vaddr End    Block Size   Caps   Paddr Start   Paddr End  \n", stream)
+            let id: u32 = 0
+            let block = get(area, BLOCKS)
+            while block != 0 {
+                if !is_end(area, block) {
+                    let _ = Out.block(stream, c"%-4d 0x%-11x 0x%-10x 0x%-10x 0x%-4x 0x%-11lx 0x%-8lx\n", id, get(block, VIRTUAL), get(block, VIRTUAL_END), get(block, BYTES), get(block, USES), get(block, PHYSICAL), get(block, PHYSICAL_END))
+                    id += 1
+                }
+                block = get(block, NEXT)
+            }
+            let _ = Out.text(c"\n", stream)
+            i += 1
+        }
+        idf.OK
+    }
+}
+
+/// `ESP_DRAM_LOGI` of one number, whose name is at `name` in [[Data.names]].
+@inline(always) @overflow(wrap)
+priv fn say(of_block: bool, name: u32, n: u32) needs { std.Unsafe, Data, Out, idf.Early } {
+    if idf.early_on_at(idf.INFO) {
+        Out.from_ram(if of_block { Data.block_line().raw().to_u32() } else { Data.region_line().raw().to_u32() }, Data.tag().raw().to_u32(), Data.names().raw().to_u32() + name, n)
+    }
+}
+
+/// The same without the flash cache.
+@export("esp_mmu_map_dump_mapped_blocks_private")
+@overflow(wrap)
+pub fn dump_from_ram() -> i32 {
+    provide { std.Unsafe, Data, Out, idf.Early } {
+        let i: u32 = 0
+        while i != regions() {
+            let area = region_at(i)
+            let block = get(area, BLOCKS)
+            while block != 0 {
+                if !is_end(area, block) {
+                    say(true, 0, get(block, VIRTUAL))
+                    say(true, 24, get(block, VIRTUAL_END))
+                    say(true, 56, get(block, BYTES))
+                    say(true, 64, get(block, USES))
+                    say(true, 12, get(block, PHYSICAL))
+                    say(true, 36, get(block, PHYSICAL_END))
+                }
+                block = get(block, NEXT)
+            }
+            // "start" and "end" are the ends of longer names.
+            say(false, 48, get(area, BUS))
+            say(false, 6, get(area, START))
+            say(false, 30, get(area, END))
+            say(false, 64, get(area, CAPS))
+            i += 1
+        }
+        idf.OK
+    }
+}
+
+/// `s_vaddr_to_paddr` and `s_paddr_to_vaddr`, which read the MMU with the cache off.
+@inline(never)
+priv fn blood_mmu_to_physical(address: u32, mut physical: u32, mut target: u32) -> bool needs { Os, Mmu } {
+    Os.cache_off()
+    let found = Mmu.to_physical(0, address, mut physical, mut target)
+    Os.cache_on()
+    found
+}
+@inline(never)
+priv fn blood_mmu_to_virtual(physical: u32, target: u32, kind: u32, mut address: u32) -> bool needs { Os, Mmu } {
+    Os.cache_off()
+    let found = Mmu.to_virtual(0, physical, target, kind, mut address)
+    Os.cache_on()
+    found
+}
+
+@export("esp_mmu_vaddr_to_paddr")
+pub fn to_physical(address: u32, out: u32, out_target: u32) -> i32 {
+    provide { std.Unsafe, Os, Mmu, idf.Log } {
+        if address == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_vaddr_to_paddr", 780, c"null pointer") }
+        if !Mmu.is_external(0, address, 1, OF_DATA | OF_CODE) { return refuse(idf.INVALID_ARG, c"esp_mmu_vaddr_to_paddr", 781, c"not a valid external virtual address") }
+        let physical: u32 = 0
+        let target: u32 = 0
+        if !blood_mmu_to_physical(address, mut physical, mut target) { return refuse(idf.NOT_FOUND, c"esp_mmu_vaddr_to_paddr", 787, c"vaddr isn't mapped") }
+        idf.store(out, physical)
+        idf.store(out_target, target)
+        idf.OK
+    }
+}
+
+@export("esp_mmu_paddr_to_vaddr")
+pub fn to_virtual(physical: u32, target: u32, kind: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, Mmu, idf.Log } {
+        if out == 0 { return refuse(idf.INVALID_ARG, c"esp_mmu_paddr_to_vaddr", 811, c"null pointer") }
+        let address: u32 = 0
+        if !blood_mmu_to_virtual(physical, target, kind, mut address) { return refuse(idf.NOT_FOUND, c"esp_mmu_paddr_to_vaddr", 817, c"paddr isn't mapped") }
+        idf.store(out, address)
+        idf.OK
+    }
+}
+
+pub fn root() {}

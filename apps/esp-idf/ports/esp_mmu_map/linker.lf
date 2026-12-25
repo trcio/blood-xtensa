@@ -1,0 +1,16 @@
+# The functions esp_mmu_map.c marks IRAM_ATTR, and what ESP_DRAM_LOGI prints from one of them. blood_mmu_* are its s_do_mapping,
+# s_do_unmapping, s_vaddr_to_paddr and s_paddr_to_vaddr.
+[mapping:blood_esp_mmu_map]
+archive: libesp_mm.a
+entries:
+    if APP_BUILD_TYPE_PURE_RAM_APP = n:
+        esp_mmu_map: esp_mmu_paddr_find_caps (noflash)
+        esp_mmu_map: esp_mmu_map_dump_mapped_blocks_private (noflash)
+        esp_mmu_map: blood_mmu_do_map (noflash)
+        esp_mmu_map: blood_mmu_do_unmap (noflash)
+        esp_mmu_map: blood_mmu_to_physical (noflash)
+        esp_mmu_map: blood_mmu_to_virtual (noflash)
+        esp_mmu_map: blood_mmu_tag (noflash)
+        esp_mmu_map: blood_mmu_block_line (noflash)
+        esp_mmu_map: blood_mmu_region_line (noflash)
+        esp_mmu_map: blood_mmu_names (noflash)

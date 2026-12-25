@@ -1,0 +1,2 @@
+/// `components/esp_mm/esp_mmu_map.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_mmu_map", entry: "esp_mmu_map.root", ffi: Ffi { symbols: ["*", "@asm"] } }
