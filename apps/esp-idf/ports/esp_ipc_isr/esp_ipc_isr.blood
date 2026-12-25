@@ -1,0 +1,158 @@
+// SPDX-FileCopyrightText: 2017-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/esp_ipc_isr.c.
+
+/// Running a function on the other core from an interrupt above FreeRTOS's, and holding that core still: every
+/// function `components/esp_system/port/esp_ipc_isr.c` exports. The interrupt is `esp_ipc_isr_handler.S`, which reads
+/// the four words named here as in C.
+///
+/// All but the first run with the flash cache off, so `linker.lf` puts them in IRAM.
+namespace esp_ipc_isr;
+
+priv const SMP: bool = sdkconfig.FREERTOS_SMP != 0
+
+/// The private state: the spinlock, whether stalling is on, how deep each core has stalled the other, the interrupt
+/// level to go back to, and the word that lets the stalled core go.
+priv const STALLS: u32 = 8
+priv const DEPTH: u32 = 12
+priv const LEVEL: u32 = 20
+priv const LET_GO: u32 = 24
+
+priv extern service Data {
+    @c_static("blood_ipc_isr", init: [0xB33FFFFF, 0, 0, 0, 0, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+    /// Whether the handler is about to run the function, and whether it is done with the last one.
+    @c_static("esp_ipc_isr_start_fl", init: [0]) fn started() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_ipc_isr_end_fl", init: [1]) fn ended() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_ipc_func", init: [0]) fn function() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_ipc_func_arg", init: [0]) fn argument() -> std.ffi.MutPtr<u32>;
+    /// The assembly that keeps a core busy until the word at its argument isn't 0.
+    @c_symbol("esp_ipc_isr_waiting_for_finish_cmd") fn hold_still() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Os {
+    fn port_init(core: i32) = "esp_ipc_isr_port_init";
+    fn trigger(core: i32) = "esp_ipc_isr_port_int_trigger";
+    /// FreeRTOS's own kernel for more cores: a core that stalls the other must not wait for the kernel's lock.
+    fn enter_kernel() = "vTaskEnterCritical";
+    fn exit_kernel() = "vTaskExitCritical";
+    @asm("rsil %0, 3") fn mask() -> u32;
+    fn restore(level: u32) = "_xtos_set_intlevel";
+}
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.state().raw().to_u32() }
+/// C's words here are `volatile`: the other core and the handler use them.
+@inline @overflow(wrap)
+priv fn get(field: u32) -> u32 needs { std.Unsafe, Data } { idf.reg_read(mux() + field) }
+@inline @overflow(wrap)
+priv fn set(field: u32, value: u32) needs { std.Unsafe, Data } { idf.reg_write(mux() + field, value) }
+
+/// Has the other core run `function`, once it has finished the one before, and waits for it to start or to end.
+@inline(never) @overflow(wrap)
+priv fn blood_ipc_isr_call_and_wait(function: u32, arg: u32, for_end: u32) needs { std.Unsafe, Data, Os, idf.Cpu } {
+    while idf.reg_read(Data.ended().raw().to_u32()) == 0 {}
+    idf.reg_write(Data.function().raw().to_u32(), function)
+    idf.reg_write(Data.argument().raw().to_u32(), arg)
+    idf.reg_write(Data.started().raw().to_u32(), 0)
+    idf.reg_write(Data.ended().raw().to_u32(), 0)
+    Os.trigger(if idf.core_id() == 0 { 1 } else { 0 })
+    let flag = if for_end != 0 { Data.ended().raw().to_u32() } else { Data.started().raw().to_u32() }
+    while idf.reg_read(flag) == 0 {}
+}
+
+/// On each core. Stalling works once core 1 is here.
+@export("esp_ipc_isr_init")
+pub fn init() {
+    provide { std.Unsafe, Data, Os, idf.Cpu } {
+        let core = idf.core_id()
+        Os.port_init(core.to_i32())
+        if core != 0 { set(STALLS, 1) }
+    }
+}
+
+@export("esp_ipc_isr_call")
+pub fn call(function: u32, arg: u32) {
+    provide { std.Unsafe, Data, Os, idf.Cpu, idf.Rtos } {
+        idf.enter(mux())
+        blood_ipc_isr_call_and_wait(function, arg, 0)
+        idf.exit(mux())
+    }
+}
+@export("esp_ipc_isr_call_blocking")
+pub fn call_blocking(function: u32, arg: u32) {
+    provide { std.Unsafe, Data, Os, idf.Cpu, idf.Rtos } {
+        idf.enter(mux())
+        blood_ipc_isr_call_and_wait(function, arg, 1)
+        idf.exit(mux())
+    }
+}
+
+/// Holds the other core still until [[release]] has been called as often. The first call leaves with this core's
+/// interrupts off and the spinlock taken.
+@export("esp_ipc_isr_stall_other_cpu")
+@overflow(wrap)
+pub fn stall() {
+    provide { std.Unsafe, Data, Os, idf.Cpu, idf.Rtos } {
+        if SMP { Os.enter_kernel() }
+        if get(STALLS) != 1 { return }
+        let level = Os.mask()
+        let depth = DEPTH + 4 * idf.core_id()
+        let before = get(depth)
+        set(depth, before + 1)
+        if before == 0 {
+            idf.enter(mux())
+            set(LEVEL, level)
+            set(LET_GO, 0)
+            blood_ipc_isr_call_and_wait(std.ffi.CFn.raw(Data.hold_still()).to_u32(), mux() + LET_GO, 0)
+            return
+        }
+        Os.restore(level)
+    }
+}
+
+@export("esp_ipc_isr_release_other_cpu")
+@overflow(wrap)
+pub fn release() {
+    provide { std.Unsafe, Data, Os, idf.Cpu, idf.Rtos, idf.Libc } {
+        if get(STALLS) == 1 {
+            let depth = DEPTH + 4 * idf.core_id()
+            let left = (get(depth) - 1).to_i32()
+            set(depth, left.to_u32())
+            if left == 0 {
+                set(LET_GO, 1)
+                while idf.reg_read(Data.ended().raw().to_u32()) == 0 {}
+                idf.exit(mux())
+                Os.restore(get(LEVEL))
+            } else {
+                idf.check(left > 0, c"esp_ipc_isr.c", 141, c"esp_ipc_isr_release_other_cpu", c"0")
+            }
+        }
+        if SMP { Os.exit_kernel() }
+    }
+}
+
+@export("esp_ipc_isr_stall_pause")
+pub fn pause() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        set(STALLS, 0)
+        idf.exit(mux())
+    }
+}
+
+/// For a panic, which can't wait for the lock.
+@export("esp_ipc_isr_stall_abort")
+pub fn abort() { provide { std.Unsafe, Data } { set(STALLS, 0) } }
+
+@export("esp_ipc_isr_stall_resume")
+pub fn resume() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        set(STALLS, 1)
+        idf.exit(mux())
+    }
+}
+
+pub fn root() {}

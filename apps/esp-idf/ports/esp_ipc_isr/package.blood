@@ -1,0 +1,2 @@
+/// `components/esp_system/port/esp_ipc_isr.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_ipc_isr", entry: "esp_ipc_isr.root", ffi: Ffi { symbols: ["*", "@asm"] } }

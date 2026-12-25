@@ -1,0 +1,13 @@
+# esp_ipc_isr.c marks these IRAM_ATTR; the first is its esp_ipc_isr_call_and_wait.
+[mapping:blood_esp_ipc_isr]
+archive: libesp_system.a
+entries:
+    if ESP_IPC_ISR_ENABLE = y:
+        esp_ipc_isr: blood_ipc_isr_call_and_wait (noflash)
+        esp_ipc_isr: esp_ipc_isr_call (noflash)
+        esp_ipc_isr: esp_ipc_isr_call_blocking (noflash)
+        esp_ipc_isr: esp_ipc_isr_stall_other_cpu (noflash)
+        esp_ipc_isr: esp_ipc_isr_release_other_cpu (noflash)
+        esp_ipc_isr: esp_ipc_isr_stall_pause (noflash)
+        esp_ipc_isr: esp_ipc_isr_stall_abort (noflash)
+        esp_ipc_isr: esp_ipc_isr_stall_resume (noflash)
