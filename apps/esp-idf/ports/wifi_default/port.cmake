@@ -1,0 +1,10 @@
+if(CONFIG_ESP_WIFI_NAN_ENABLE OR CONFIG_ESP_WIFI_ENABLE_ROAMING_APP OR NOT CONFIG_IDF_TARGET_ESP32)
+    message(STATUS "Blood: wifi_default has no code for roaming or neighbour networks, so it stays out")
+    return()
+endif()
+set(BLOOD_WIFI_DEFAULT_WITHOUT)
+if(NOT CONFIG_ESP_WIFI_SOFTAP_SUPPORT)
+    set(BLOOD_WIFI_DEFAULT_WITHOUT WITHOUT esp_netif_attach_wifi_ap esp_netif_create_default_wifi_ap esp_netif_create_default_wifi_mesh_netifs)
+endif()
+blood_replace(COMPONENT esp_wifi OBJECT wifi_default SOURCES wifi_default.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG ESP_WIFI_SOFTAP_SUPPORT LWIP_DHCPS ${BLOOD_WIFI_DEFAULT_WITHOUT})

@@ -1,0 +1,2 @@
+/// `components/esp_wifi/src/wifi_default.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "wifi_default", entry: "wifi_default.root", ffi: Ffi { symbols: ["*", "@asm"] } }

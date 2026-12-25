@@ -1,0 +1,356 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_wifi/src/wifi_default.c.
+
+/// The usual network interfaces over Wi-Fi, and what they do when Wi-Fi's events come: every function
+/// `components/esp_wifi/src/wifi_default.c` exports, without its roaming and its neighbour networks.
+namespace wifi_default;
+
+/// `wifi_interface_t`, as in `ports/wifi_netif`.
+priv const STATION: u32 = 0
+priv const ACCESS_POINT: u32 = 1
+priv const INTERFACES: u32 = 3
+priv const HAS_ACCESS_POINT: bool = sdkconfig.ESP_WIFI_SOFTAP_SUPPORT != 0
+
+/// Six bytes of a MAC address, in two words.
+@repr(C) @derive(Copy)
+pub struct Mac { low: u32, high: u32 }
+/// `esp_netif_config_t`, and `esp_netif_driver_ifconfig_t` with nothing in it.
+@repr(C) @derive(Copy)
+pub struct Config { base: u32, driver: u32, stack: u32 }
+@repr(C) @derive(Copy)
+pub struct Functions { driver: u32, transmit: u32, transmit_wrap: u32, free_buffer: u32 }
+/// `esp_netif_inherent_config_t`: the flags, then what is only copied here.
+@repr(C) @derive(Copy)
+pub struct Inherent { flags: u32, mac: Mac, ip: u32, got_ip: u32, lost_ip: u32, key: u32, description: u32, priority: u32, bridge: u32 }
+/// `esp_netif_flags_t`.
+priv const DHCP_CLIENT: u32 = 1
+priv const DHCP_SERVER: u32 = 2
+
+priv extern service Data {
+    /// `s_wifi_netifs`, then `wifi_default_handlers_set`.
+    @c_static("blood_wifi_defaults", init: [0, 0, 0, 0]) fn netifs() -> std.ffi.MutPtr<u32>;
+    /// The events this file listens to: where the kind's name is, the number, the function. Without access points, [[is_ours]] leaves out two.
+    @c_static("blood_wifi_handlers", init: [
+        "WIFI_EVENT", 2, "blood_wifi_station_start",
+        "WIFI_EVENT", 3, "blood_wifi_station_stop",
+        "WIFI_EVENT", 4, "blood_wifi_station_connected",
+        "WIFI_EVENT", 5, "blood_wifi_station_disconnected",
+        "WIFI_EVENT", 12, "blood_wifi_access_point_start",
+        "WIFI_EVENT", 13, "blood_wifi_access_point_stop",
+        "IP_EVENT", 0, "blood_wifi_station_got_ip"
+    ], const: true) fn handlers() -> std.ffi.Ptr<u32>;
+    @c_symbol("esp_wifi_stop") fn stop_wifi() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_receive") fn receive() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_netstack_buf_ref") fn ref_buffer() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_netstack_buf_free") fn free_buffer() -> std.ffi.CFn<u64>;
+    @c_symbol("_g_esp_netif_inherent_sta_config") fn station_config() -> std.ffi.Ptr<u32>;
+    @c_symbol("_g_esp_netif_inherent_ap_config") fn access_point_config() -> std.ffi.Ptr<u32>;
+    @c_symbol("_g_esp_netif_netstack_default_wifi_sta") fn station_stack() -> std.ffi.Ptr<u32>;
+    @c_symbol("_g_esp_netif_netstack_default_wifi_ap") fn access_point_stack() -> std.ffi.Ptr<u32>;
+}
+priv const HANDLERS_DONE: u32 = 12
+priv const HANDLER_BYTES: u32 = 12
+priv const HANDLER_COUNT: u32 = 7
+@inline(always)
+priv fn is_ours(n: u32) -> bool { HAS_ACCESS_POINT || n != 4 && n != 5 }
+
+priv extern service Event {
+    fn on(base: u32, id: u32, f: u32, arg: u32) -> i32 = "esp_event_handler_register";
+    fn off(base: u32, id: u32, f: u32) -> i32 = "esp_event_handler_unregister";
+    fn on_shutdown(f: u32) -> i32 = "esp_register_shutdown_handler";
+    fn off_shutdown(f: u32) -> i32 = "esp_unregister_shutdown_handler";
+}
+priv extern service Netif {
+    fn new(config: Config) -> u32 = "esp_netif_new";
+    fn destroy(netif: u32) = "esp_netif_destroy";
+    fn driver(netif: u32) -> u32 = "esp_netif_get_io_driver";
+    fn attach(netif: u32, driver: u32) -> i32 = "esp_netif_attach";
+    fn configure(netif: u32, functions: Functions) -> i32 = "esp_netif_set_driver_config";
+    fn set_mac(netif: u32, mac: Mac) -> i32 = "esp_netif_set_mac";
+    fn start(netif: u32, base: u32, id: i32, data: u32) = "esp_netif_action_start";
+    fn stop(netif: u32, base: u32, id: i32, data: u32) = "esp_netif_action_stop";
+    fn connected(netif: u32, base: u32, id: i32, data: u32) = "esp_netif_action_connected";
+    fn disconnected(netif: u32, base: u32, id: i32, data: u32) = "esp_netif_action_disconnected";
+    fn got_ip(netif: u32, base: u32, id: i32, data: u32) = "esp_netif_action_got_ip";
+    fn stop_dhcp_server(netif: u32) -> i32 = "esp_netif_dhcps_stop";
+    fn stop_dhcp_client(netif: u32) -> i32 = "esp_netif_dhcpc_stop";
+}
+/// `wifi_netif.c`, and Wi-Fi's own.
+priv extern service Wifi {
+    fn new(interface: u32) -> u32 = "esp_wifi_create_if_driver";
+    fn destroy(driver: u32) = "esp_wifi_destroy_if_driver";
+    fn mac(driver: u32, mut out: Mac) -> i32 = "esp_wifi_get_if_mac";
+    fn is_ready_when_started(driver: u32) -> bool = "esp_wifi_is_if_ready_when_started";
+    fn on_receive(driver: u32, f: u32, netif: u32) -> i32 = "esp_wifi_register_if_rxcb";
+    fn set_buffer_calls(ref_: u32, free: u32) -> i32 = "esp_wifi_internal_reg_netstack_buf_cb";
+    fn note_ip() -> i32 = "esp_wifi_internal_set_sta_ip";
+}
+priv extern service Own { fn clear(netif: u32) -> i32 = "esp_wifi_clear_default_wifi_driver_and_handlers"; }
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+priv extern service Out {
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: i32) = "esp_log_write";
+    fn driver(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, driver: u32, code: i32) = "esp_log_write";
+    fn started(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, netif: u32, id: i32) = "esp_log_write";
+    fn mac(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) = "esp_log_write";
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if DEBUG { idf.Log.text(idf.DEBUG, c"wifi_init_default", if COLORS { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_init_default", text) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn netif_at(interface: u32) -> u32 needs { Data } { Data.netifs().raw().to_u32() + 4 * interface }
+@inline(always)
+priv fn netif_of(interface: u32) -> u32 needs { std.Unsafe, Data } { idf.load(netif_at(interface)) }
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+
+// What the interfaces do when an event comes.
+
+/// Has the interface's packets go to its stack. Whether that went well.
+@inline(always)
+priv fn has_receiver(netif: u32, driver: u32) -> bool needs { Data, Wifi, Out, idf.Log } {
+    let code = Wifi.on_receive(driver, Data.receive().raw().to_u32(), netif)
+    if code == idf.OK { return true }
+    if ERROR { Out.driver(idf.ERROR, c"wifi_init_default", if COLORS { c"\u{1b}[0;31mE (%lu) %s: esp_wifi_register_if_rxcb for if=%p failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: esp_wifi_register_if_rxcb for if=%p failed with %d\n" }, idf.Log.timestamp(), c"wifi_init_default", driver, code) }
+    false
+}
+
+/// `wifi_start`.
+@inline(never) @overflow(wrap)
+priv fn start(netif: u32, base: u32, id: i32, data: u32) needs { std.Unsafe, Data, Netif, Wifi, Out, idf.Log } {
+    if DEBUG { Out.started(idf.DEBUG, c"wifi_init_default", if COLORS { c"D (%lu) %s: wifi_start esp-netif:%p event-id%ld\u{1b}[0m\n" } else { c"D (%lu) %s: wifi_start esp-netif:%p event-id%ld\n" }, idf.Log.timestamp(), c"wifi_init_default", netif, id) }
+    let driver = Netif.driver(netif)
+    let mac = Mac { low: 0, high: 0 }
+    let code = Wifi.mac(driver, mut mac)
+    if code != idf.OK {
+        if ERROR { Out.number(idf.ERROR, c"wifi_init_default", if COLORS { c"\u{1b}[0;31mE (%lu) %s: esp_wifi_get_mac failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: esp_wifi_get_mac failed with %d\n" }, idf.Log.timestamp(), c"wifi_init_default", code) }
+        return
+    }
+    if DEBUG { Out.mac(idf.DEBUG, c"wifi_init_default", if COLORS { c"D (%lu) %s: WIFI mac address: %x %x %x %x %x %x\u{1b}[0m\n" } else { c"D (%lu) %s: WIFI mac address: %x %x %x %x %x %x\n" }, idf.Log.timestamp(), c"wifi_init_default", mac.low & 255, mac.low >> 8 & 255, mac.low >> 16 & 255, mac.low >> 24, mac.high & 255, mac.high >> 8 & 255) }
+    if Wifi.is_ready_when_started(driver) && !has_receiver(netif, driver) { return }
+    code = Wifi.set_buffer_calls(Data.ref_buffer().raw().to_u32(), Data.free_buffer().raw().to_u32())
+    if code != idf.OK {
+        if ERROR { Out.number(idf.ERROR, c"wifi_init_default", if COLORS { c"\u{1b}[0;31mE (%lu) %s: netstack cb reg failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: netstack cb reg failed with %d\n" }, idf.Log.timestamp(), c"wifi_init_default", code) }
+        return
+    }
+    let _ = Netif.set_mac(netif, mac)
+    Netif.start(netif, base, id, data)
+}
+
+@export("blood_wifi_station_start")
+pub fn on_station_start(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif, Wifi, Out, idf.Log } {
+        let netif = netif_of(STATION)
+        if netif != 0 { start(netif, base, id, data) }
+    }
+}
+@export("blood_wifi_access_point_start")
+pub fn on_access_point_start(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif, Wifi, Out, idf.Log } {
+        let netif = netif_of(ACCESS_POINT)
+        if netif != 0 { start(netif, base, id, data) }
+    }
+}
+@export("blood_wifi_station_stop")
+pub fn on_station_stop(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif } {
+        let netif = netif_of(STATION)
+        if netif != 0 { Netif.stop(netif, base, id, data) }
+    }
+}
+@export("blood_wifi_access_point_stop")
+pub fn on_access_point_stop(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif } {
+        let netif = netif_of(ACCESS_POINT)
+        if netif != 0 { Netif.stop(netif, base, id, data) }
+    }
+}
+@export("blood_wifi_station_connected")
+pub fn on_station_connected(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif, Wifi, Out, idf.Log } {
+        let netif = netif_of(STATION)
+        if netif == 0 { return }
+        let driver = Netif.driver(netif)
+        if !Wifi.is_ready_when_started(driver) && !has_receiver(netif, driver) { return }
+        Netif.connected(netif_of(STATION), base, id, data)
+    }
+}
+@export("blood_wifi_station_disconnected")
+pub fn on_station_disconnected(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif } {
+        let netif = netif_of(STATION)
+        if netif != 0 { Netif.disconnected(netif, base, id, data) }
+    }
+}
+@export("blood_wifi_station_got_ip")
+pub fn on_station_got_ip(arg: u32, base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Data, Netif, Wifi, Out, idf.Log } {
+        if netif_of(STATION) == 0 { return }
+        debug(c"Got IP wifi default handler entered")
+        let code = Wifi.note_ip()
+        if code != idf.OK && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO { Out.number(idf.INFO, c"wifi_init_default", if COLORS { c"\u{1b}[0;32mI (%lu) %s: esp_wifi_internal_set_sta_ip failed with %d\u{1b}[0m\n" } else { c"I (%lu) %s: esp_wifi_internal_set_sta_ip failed with %d\n" }, idf.Log.timestamp(), c"wifi_init_default", code) }
+        Netif.got_ip(netif_of(STATION), base, id, data)
+    }
+}
+
+// Listening.
+
+@inline(always) @overflow(wrap)
+priv fn handler_at(n: u32) -> u32 needs { Data } { Data.handlers().raw().to_u32() + HANDLER_BYTES * n }
+
+/// `clear_default_wifi_handlers`.
+@inline(never)
+priv fn stop_listening() needs { std.Unsafe, Data, Event } {
+    for n in 0..HANDLER_COUNT { if is_ours(n) { let _ = Event.off(idf.load(get(handler_at(n), 0)), get(handler_at(n), 4), get(handler_at(n), 8)) } }
+    let _ = Event.off_shutdown(Data.stop_wifi().raw().to_u32())
+    idf.store(netif_at(HANDLERS_DONE / 4), 0)
+}
+/// `set_default_wifi_handlers`.
+@inline(never)
+priv fn listen() -> i32 needs { std.Unsafe, Data, Event } {
+    if idf.load(netif_at(HANDLERS_DONE / 4)) != 0 { return idf.OK }
+    let code: i32 = idf.OK
+    for n in 0..HANDLER_COUNT {
+        if !is_ours(n) { continue }
+        code = Event.on(idf.load(get(handler_at(n), 0)), get(handler_at(n), 4), get(handler_at(n), 8), 0)
+        if code != idf.OK {
+            stop_listening()
+            return code
+        }
+    }
+    code = Event.on_shutdown(Data.stop_wifi().raw().to_u32())
+    if code != idf.OK && code != idf.INVALID_STATE {
+        stop_listening()
+        return code
+    }
+    idf.store(netif_at(HANDLERS_DONE / 4), 1)
+    idf.OK
+}
+
+@export("esp_wifi_set_default_wifi_sta_handlers")
+pub fn set_station_handlers() -> i32 { provide { std.Unsafe, Data, Event } { listen() } }
+@export("esp_wifi_set_default_wifi_ap_handlers")
+pub fn set_access_point_handlers() -> i32 { provide { std.Unsafe, Data, Event } { listen() } }
+@export("esp_wifi_set_default_wifi_nan_handlers")
+pub fn set_nan_handlers() -> i32 { provide { std.Unsafe, Data, Event } { listen() } }
+
+/// Forgets an interface and its driver. After the last one nobody listens any more.
+@export("esp_wifi_clear_default_wifi_driver_and_handlers")
+pub fn clear(netif: u32) -> i32 {
+    provide { std.Unsafe, Data, Event, Netif, Wifi, idf.Log } {
+        let left: u32 = 0
+        for n in 0..INTERFACES {
+            if netif_of(n) == netif { idf.store(netif_at(n), 0) }
+            left |= netif_of(n)
+        }
+        if left == 0 {
+            debug(c"Clearing wifi default handlers")
+            stop_listening()
+        }
+        let driver = Netif.driver(netif)
+        let code = Netif.configure(netif, Functions { driver: 0, transmit: 0, transmit_wrap: 0, free_buffer: 0 })
+        Wifi.destroy(driver)
+        code
+    }
+}
+
+// Making interfaces.
+
+/// `esp_netif_attach_wifi`.
+@inline(never)
+priv fn attach(netif: u32, interface: u32) -> i32 needs { std.Unsafe, Data, Netif, Wifi, idf.Log } {
+    if netif == 0 || interface != STATION && !(HAS_ACCESS_POINT && interface == ACCESS_POINT) { return idf.INVALID_ARG }
+    idf.store(netif_at(interface), netif)
+    let driver = Wifi.new(interface)
+    if driver == 0 {
+        if ERROR { idf.Log.text(idf.ERROR, c"wifi_init_default", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_init_default", c"Failed to create wifi interface handle") }
+        return -1
+    }
+    Netif.attach(netif, driver)
+}
+@export("esp_netif_attach_wifi_station")
+pub fn attach_station(netif: u32) -> i32 { provide { std.Unsafe, Data, Netif, Wifi, idf.Log } { attach(netif, STATION) } }
+/// `CONFIG_ESP_WIFI_SOFTAP_SUPPORT`, as the next one is.
+@export("esp_netif_attach_wifi_ap")
+pub fn attach_access_point(netif: u32) -> i32 { provide { std.Unsafe, Data, Netif, Wifi, idf.Log } { attach(netif, ACCESS_POINT) } }
+
+@export("esp_netif_create_default_wifi_ap")
+pub fn new_access_point() -> u32 {
+    provide { std.Unsafe, Data, Event, Netif, Wifi, idf.Libc, idf.Log } {
+        let netif = Netif.new(Config { base: Data.access_point_config().raw().to_u32(), driver: 0, stack: Data.access_point_stack().read_unchecked() })
+        idf.check(netif != 0, c"wifi_default.c", 408, c"esp_netif_create_default_wifi_ap", c"netif")
+        idf.check_error(attach(netif, ACCESS_POINT), c"wifi_default.c", 409, c"esp_netif_create_default_wifi_ap", c"esp_netif_attach_wifi_ap(netif)")
+        idf.check_error(listen(), c"wifi_default.c", 410, c"esp_netif_create_default_wifi_ap", c"esp_wifi_set_default_wifi_ap_handlers()")
+        netif
+    }
+}
+@export("esp_netif_create_default_wifi_sta")
+pub fn new_station() -> u32 {
+    provide { std.Unsafe, Data, Event, Netif, Wifi, idf.Libc, idf.Log } {
+        let netif = Netif.new(Config { base: Data.station_config().raw().to_u32(), driver: 0, stack: Data.station_stack().read_unchecked() })
+        idf.check(netif != 0, c"wifi_default.c", 422, c"esp_netif_create_default_wifi_sta", c"netif")
+        idf.check_error(attach(netif, STATION), c"wifi_default.c", 423, c"esp_netif_create_default_wifi_sta", c"esp_netif_attach_wifi_station(netif)")
+        idf.check_error(listen(), c"wifi_default.c", 424, c"esp_netif_create_default_wifi_sta", c"esp_wifi_set_default_wifi_sta_handlers()")
+        netif
+    }
+}
+
+@export("esp_netif_destroy_default_wifi")
+pub fn destroy(netif: u32) {
+    provide { Netif, Own } {
+        if netif != 0 { let _ = Own.clear(netif) }
+        Netif.destroy(netif)
+    }
+}
+
+/// An interface of the app's own making, whose events are the app's to handle. 0 for an unknown one of Wi-Fi's.
+@export("esp_netif_create_wifi")
+pub fn new(interface: u32, base: u32) -> u32 {
+    provide { std.Unsafe, Data, Netif, Wifi, idf.Libc, idf.Log } {
+        let stack = if interface == STATION { Data.station_stack().read_unchecked() } else if HAS_ACCESS_POINT && interface == ACCESS_POINT { Data.access_point_stack().read_unchecked() } else { return 0 }
+        let netif = Netif.new(Config { base, driver: 0, stack })
+        idf.check(netif != 0, c"wifi_default.c", 477, c"esp_netif_create_wifi", c"netif")
+        let _ = attach(netif, interface)
+        netif
+    }
+}
+
+/// `CONFIG_ESP_WIFI_SOFTAP_SUPPORT`: both interfaces for a mesh, whose root alone runs DHCP, later.
+@export("esp_netif_create_default_wifi_mesh_netifs")
+pub fn new_mesh(station_out: u32, access_point_out: u32) -> i32 {
+    provide { std.Unsafe, Data, Event, Making, Netif, Wifi, idf.Libc, idf.Log } {
+        let access_point = new_without(Data.access_point_config(), DHCP_SERVER, Data.access_point_stack().read_unchecked())
+        idf.check(access_point != 0, c"wifi_default.c", 498, c"esp_netif_create_default_wifi_mesh_netifs", c"netif_ap")
+        idf.check_error(attach(access_point, ACCESS_POINT), c"wifi_default.c", 499, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_netif_attach_wifi_ap(netif_ap)")
+        idf.check_error(listen(), c"wifi_default.c", 500, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_wifi_set_default_wifi_ap_handlers()")
+        // Stopped, and not just never started, is what lets the app start it.
+        if sdkconfig.LWIP_DHCPS != 0 { idf.check_error(Netif.stop_dhcp_server(access_point), c"wifi_default.c", 504, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_netif_dhcps_stop(netif_ap)") }
+        let station = new_without(Data.station_config(), DHCP_CLIENT, Data.station_stack().read_unchecked())
+        idf.check(station != 0, c"wifi_default.c", 515, c"esp_netif_create_default_wifi_mesh_netifs", c"netif_sta")
+        idf.check_error(attach(station, STATION), c"wifi_default.c", 516, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_netif_attach_wifi_station(netif_sta)")
+        idf.check_error(listen(), c"wifi_default.c", 517, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_wifi_set_default_wifi_sta_handlers()")
+        idf.check_error(Netif.stop_dhcp_client(station), c"wifi_default.c", 520, c"esp_netif_create_default_wifi_mesh_netifs", c"esp_netif_dhcpc_stop(netif_sta)")
+        if station_out != 0 { idf.store(station_out, station) }
+        if access_point_out != 0 { idf.store(access_point_out, access_point) }
+        idf.OK
+    }
+}
+/// An interface of the usual settings but for one flag.
+@inline(never)
+priv fn new_without(base: std.ffi.Ptr<u32>, flag: u32, stack: u32) -> u32 needs { std.Unsafe, Making } {
+    let settings = std.ffi.Ptr<Inherent>.from_raw(base.raw()).read_unchecked()
+    settings.flags &= ~flag
+    Making.start(settings, stack)
+}
+/// A structure whose address goes into another one: this passes it to [[new_from]], which gets the address as a number.
+priv extern service Making { fn start(settings: Inherent, stack: u32) -> u32 = "blood_wifi_new_from"; }
+@export("blood_wifi_new_from")
+pub fn new_from(base: u32, stack: u32) -> u32 { provide { Netif } { Netif.new(Config { base, driver: 0, stack }) } }
+
+pub fn root() {}
