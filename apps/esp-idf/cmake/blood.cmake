@@ -27,7 +27,8 @@ endforeach()
 # uses. Each SHARED one goes in beside idf.blood: a module of idf/ by its name, or another port's .blood
 # file by its path, as C files share a private header. Each CONFIG option reaches
 # the package as a constant of namespace sdkconfig: 0 or 1 for a
-# switch, its value for a number. WITHOUT names exports this configuration's C file does not define.
+# switch, its value for a number. WITHOUT names exports this configuration's C file does not define: only the
+# package's own calls reach one, and another object may define the name.
 # Each of ALIASES is a second name of an export, at the same address: C's alias attribute.
 # RENAME gives a symbol the C name Blood's compiler does not let a file export.
 function(blood_replace)
@@ -132,6 +133,12 @@ function(blood_replace)
         list(APPEND renames --redefine-sym ${rename})
     endforeach()
 
+    # What Blood calls is the C entry, name and all, so one that is called stays the object's own.
+    set(locals)
+    foreach(name ${arg_WITHOUT})
+        list(APPEND locals --localize-symbol ${name})
+    endforeach()
+
     set(object ${stage}/${arg_OBJECT}.blood.o)
     # One relocatable object: the port, and the parts of Blood's library and runtime it uses, with every
     # name but its exports made local. Its COMDAT groups have done their work by then, and gcc's objects have
@@ -142,7 +149,7 @@ function(blood_replace)
         COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
         COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
-        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${aliases} ${renames} ${object}
+        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${locals} ${aliases} ${renames} ${object}
         DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package
         COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"

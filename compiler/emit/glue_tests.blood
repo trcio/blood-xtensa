@@ -348,7 +348,7 @@ test "DX1C a typed definition has one declaration whatever its linkage and defin
         assert cc != ""
         let ordinary = "declare hidden fastcc i8 @runtime(i64 noundef) #0\n"
         let ordinary_sup = ParGlueSupport { types: [], attrs: [], decls: [ParNamedRow { key: "@runtime", row: ordinary.clone() }] }
-        for linkage in [compiler.IrLinkage.Hidden, compiler.IrLinkage.AvailableExternally, compiler.IrLinkage.Internal] {
+        for linkage in [compiler.IrLinkage.Hidden, compiler.IrLinkage.AvailableExternally, compiler.IrLinkage.CEntry, compiler.IrLinkage.Internal] {
             for attrs in ["", "alwaysinline ", "inlinehint ", "memory(argmem: readwrite) ", "alwaysinline memory(none) "] {
                 let def = compiler.IrFnDef { sym: "@runtime", linkage, ret: "i8", params: "i64 noundef %arg", decl_params: "i64 noundef", attrs: attrs.clone(), dbg: " !dbg !71", allocas: [], body: "  ret i8 0\n}\n", looped: false }
                 let pool = GluePool {}
@@ -576,6 +576,18 @@ test "alwaysinline closure thunk stays inline only in the shard owning its Hidde
         assert glue_unit.ir.contains("define weak_odr hidden fastcc i8 @qfnthunk_local_ai(")
         compiler.ir_judge(cc, "egl_qfnthunk_shard", sh_ir)?
         compiler.ir_judge(cc, "egl_qfnthunk_glue", glue_unit.ir)?
+    }
+}
+
+test "a closure thunk stays beside a body that C's entry stands for, and not beside a copied leaf" {
+    for (linkage, stays) in [(compiler.IrLinkage.Hidden, true), (compiler.IrLinkage.CEntry, true), (compiler.IrLinkage.AvailableExternally, false)] {
+        let sh = compiler.ShardAssembly {}
+        compiler.shard_add_row(mut sh, compiler.fn_def_row(compiler.IrFnDef {
+            sym: "@egl_entry", linkage, ret: "i8", params: "i64 %x", decl_params: "i64", attrs: "", decl_attrs: "", dbg: "", allocas: [], body: "  ret i8 0\n}\n", looped: false,
+        }))?
+        compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("qfnthunk_entry", "alwaysinline ", "@egl_entry")))?
+        let (defs, _) = emit_extract_shard_glue(mut sh)
+        assert sh.definitions.contains("@qfnthunk_entry") == stays && (defs.len() == 0u64) == stays
     }
 }
 

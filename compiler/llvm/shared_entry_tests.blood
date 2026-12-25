@@ -1,0 +1,187 @@
+/// The ESP32's one function for C and Blood: which `@export`s have it, and what is written for one.
+namespace compiler;
+
+/// Type ids of [[se_module]].
+priv const SE_U32: u32 = 0
+priv const SE_UNIT: u32 = 1
+priv const SE_BOOL: u32 = 2
+priv const SE_U64: u32 = 3
+priv const SE_U8: u32 = 4
+priv const SE_I16: u32 = 5
+priv const SE_F32: u32 = 6
+priv const SE_F64: u32 = 7
+priv const SE_WORDS: u32 = 8
+priv const SE_FLAGGED: u32 = 9
+priv const SE_SLICE: u32 = 10
+
+/// `@export(name) fn f(params) -> ret`, whose body returns a constant.
+priv fn se_fn(name: Option<str>, params: Vec<(u32, ParamConvention)>, ret: u32) -> BirFunction {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let ps: Vec<BirParam> = []
+    let slots: Vec<BirSlot> = []
+    for i in 0..params.len() {
+        let (ty, convention) = params[i]
+        ps.push(BirParam { name: "p", slot: i.to_u32(), ty, convention })
+        slots.push(BirSlot { id: i.to_u32(), name: "p", ty, kind: if convention is ParamConvention.Inout { BirSlotKind.ParamInout } else { BirSlotKind.ParamValue } })
+    }
+    let value = match ret {
+        SE_UNIT => BirLiteral.Unit, SE_BOOL => BirLiteral.Bool { value: true }, SE_U64 => BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 }
+        SE_U8 => BirLiteral.Scalar { scalar: BirScalar.U8, bits: 7 }, SE_F64 => BirLiteral.Scalar { scalar: BirScalar.F64, bits: 0 }
+        _ => BirLiteral.Scalar { scalar: BirScalar.U32, bits: 7 }
+    }
+    BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params: ps, return_type: ret, slots, reg_types: [ret],
+        blocks: [BirBlock { id: 0, label: "entry", insts: [ir_probe_const(0, value)], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], export_name: name.clone(),
+        counted: Option.Some(FnOwnership { slots: Vec.filled(params.len(), no_rc), regs: [no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: Vec.filled(params.len(), SlotState.Init), insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }] }] }),
+    }
+}
+
+priv fn se_module(f: BirFunction) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(0xE101), tlayout(1), tlayout(2)]
+    m.types = [
+        BirTypeNode.Scalar { scalar: BirScalar.U32 }, BirTypeNode.Unit, BirTypeNode.Bool, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Scalar { scalar: BirScalar.U8 },
+        BirTypeNode.Scalar { scalar: BirScalar.I16 }, BirTypeNode.Scalar { scalar: BirScalar.F32 }, BirTypeNode.Scalar { scalar: BirScalar.F64 },
+        BirTypeNode.Struct { def: 1 }, BirTypeNode.Struct { def: 2 }, BirTypeNode.Slice { elem: SE_U32 },
+    ]
+    let words: Vec<BirField> = [BirField { name: n.clone(), ty: SE_U32, private: false } for n in ["a", "b", "c", "d", "e"]]
+    m.structs = [
+        BirStructDef { def: 1, fields: words, field_ranges: Vec.filled(5, Option<WrappingRange>.None), repr: BirRepr.C { nopad: false } },
+        BirStructDef { def: 2, fields: [BirField { name: "on", ty: SE_BOOL, private: false }], field_ranges: [Option<WrappingRange>.None], repr: BirRepr.C { nopad: false } },
+    ]
+    m.struct_order = [1, 2]
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    m
+}
+
+priv fn se_shared_at(target: LlvmTarget, f: BirFunction, need: ExportFrameNeed, steps: StepCount) -> bool fails { BodyGap } {
+    let m = se_module(f)
+    let memo = emit_memo_for(m, target)
+    let abi = for_function(m, mut memo.abi, f)
+    export_entry_shared(m, mut memo, target, f, abi, blood.c_link_name(f.export_name ?? ""), need, steps)?
+}
+priv fn se_shared(params: Vec<(u32, ParamConvention)>, ret: u32) -> bool fails { BodyGap } {
+    se_shared_at(.XtensaEsp32, se_fn(Option.Some("entry"), params, ret), .Lean, StepCount.Off)?
+}
+
+test "an entry serves Blood where both put every argument in the same register" {
+    let read = ParamConvention.Read
+    let word: (u32, ParamConvention) = (SE_U32, read)
+    let long: (u32, ParamConvention) = (SE_U64, read)
+    assert se_shared([], SE_UNIT)? && se_shared([word, word], SE_U32)? && !se_shared([(SE_F32, read), (SE_F64, read)], SE_F64)?
+    assert se_shared([(SE_F32, read), word, (SE_F64, read)], SE_F64)?
+    // C leaves a register out before 64 bits that would start on an odd one.
+    assert se_shared([long, word], SE_U64)? && se_shared([word, word, long], SE_U32)? && !se_shared([word, long], SE_U32)?
+    // On the stack from the seventh word on.
+    assert se_shared([word, word, word, word, word, word, word, word, word], SE_U32)?
+    // C's caller extends a narrow argument and Blood's does not. The entry extends a narrow result.
+    for narrow in [SE_BOOL, SE_U8, SE_I16] { assert !se_shared([word, (narrow, read)], SE_U32)? }
+    assert se_shared([word], SE_BOOL)? && se_shared([word], SE_U8)?
+    // A slice's length is 32 bits to C and 64 to Blood.
+    assert !se_shared([(SE_SLICE, read)], SE_U32)?
+}
+
+test "an entry serves Blood through a pointer it only has to test for null" {
+    let read = ParamConvention.Read
+    assert se_shared([(SE_WORDS, read)], SE_U32)? && se_shared([(SE_WORDS, read), (SE_WORDS, read)], SE_U32)?
+    assert se_shared([(SE_WORDS, ParamConvention.Inout), (SE_U32, read)], SE_U32)? && se_shared([(SE_U32, ParamConvention.Inout)], SE_UNIT)?
+    // It would check the two for overlap, and a `bool` in memory for a value that is neither.
+    assert !se_shared([(SE_WORDS, ParamConvention.Inout), (SE_WORDS, read)], SE_U32)?
+    assert !se_shared([(SE_FLAGGED, read)], SE_U32)?
+    // By value, C has the words in registers and Blood a pointer.
+    assert !se_shared([(SE_WORDS, ParamConvention.Move)], SE_U32)?
+    assert !se_shared([], SE_WORDS)?
+}
+
+test "an entry that does more than its body, or may be replaced, is not Blood's to call, and no other target shares one" {
+    let f = se_fn(Option.Some("entry"), [(SE_U32, .Read)], SE_U32)
+    assert se_shared_at(.XtensaEsp32, f, .Lean, StepCount.Off)? && se_shared_at(.XtensaEsp32, f, .FrameOnly, StepCount.Off)?
+    // One that opens an arena, or counts steps.
+    assert !se_shared_at(.XtensaEsp32, f, .Full, StepCount.Off)?
+    for p in TARGET_PROFILES { assert se_shared_at(p.target, f, .Lean, StepCount.Off)? == target_is_esp_idf(p.target) }
+    let placed = se_fn(Option.Some(blood.c_link_spell("entry", blood.CLink { section: ".iram1.entry" })), [(SE_U32, .Read)], SE_U32)
+    assert se_shared_at(.XtensaEsp32, placed, .Lean, StepCount.Off)?
+    // A weak one has a door of its own ([[weak_export_door]]).
+    let replaceable = se_fn(Option.Some(blood.c_link_spell("entry", blood.CLink { weak: true })), [(SE_U32, .Read)], SE_U32)
+    assert !se_shared_at(.XtensaEsp32, replaceable, .Lean, StepCount.Off)?
+    let handler = f.clone(); handler.signal_safe = true
+    assert !se_shared_at(.XtensaEsp32, handler, .Lean, StepCount.Off)?
+}
+
+priv fn se_unit(f: BirFunction, triple: str) -> str fails { Malformed, BodyGap } {
+    let w = BirWire { target: triple.clone(), entry_abi: EntryAbi.Library, arena_capacity_bytes: 65536, unchecked_bounds: false, module: se_module(f), library: Option.None }
+    let input = fixture_unit_input(w, 0, StepCount.Off, false)?
+    input.rt_mode = RtMode.Library
+    input.uses_arena_cone = false
+    dt_unit_ir(dt_at(input, triple), triple)?
+}
+
+test "a shared entry's unit keeps the body for LLVM alone and gives its symbol to the entry" {
+    let f = se_fn(Option.Some("entry"), [(SE_U32, .Read)], SE_U32)
+    let ir = se_unit(f, "xtensa-esp-unknown-elf")?
+    let sym = "blood$$"
+    assert ir.contains("define available_externally fastcc") && !ir.contains("define hidden fastcc")
+    assert ir.contains("define ccc i32 @entry(i32 %p0)") && ir.contains("nounwind alwaysinline\n")
+    for line in ["module asm \".globl \\22$sym", "module asm \".hidden \\22$sym", "module asm \".set \\22$sym"] { assert ir.contains(line) }
+    assert ir.contains("\\22, entry\"\n")
+    // A `bool` argument keeps the two apart, and so does every other target.
+    let apart = se_unit(se_fn(Option.Some("entry"), [(SE_BOOL, .Read)], SE_U32), "xtensa-esp-unknown-elf")?
+    assert apart.contains("define hidden fastcc") && !apart.contains("module asm") && !apart.contains("available_externally")
+    for triple in ["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown"] {
+        let other = se_unit(f, triple)?
+        assert other.contains("define hidden fastcc") && !other.contains("module asm") && !other.contains("available_externally")
+    }
+    // A function C does not call is Blood's as before.
+    let plain = se_unit(se_fn(Option.None, [(SE_U32, .Read)], SE_U32), "xtensa-esp-unknown-elf")?
+    assert plain.contains("define hidden fastcc") && !plain.contains("module asm")
+}
+
+/// The lines of `llvm-nm` over `ir`, compiled for the ESP32 at `opt`; none without Espressif's clang.
+priv fn se_symbols(ir: str, opt: str) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let tools = ir_judge_env("BLOOD_ESP_CLANG")
+    if tools == "" { std.os.print("shared entry's symbols not read: BLOOD_ESP_CLANG names no esp-clang\n")?; return [] }
+    let dir = std.os.temp_dir("/tmp", "blood-shared-entry")?
+    defer { std.os.remove_all(dir) ?? () }
+    shard_test_write("$dir/unit.ll", ir)?
+    let cc = std.sys.command("$tools/bin/clang")
+    for arg in ["-mcpu=esp32", "-ffunction-sections", "-x", "ir", "-Wno-override-module", "-target", "xtensa-esp-unknown-elf", opt.clone(), "-c", "$dir/unit.ll", "-o", "$dir/unit.o"] { std.sys.arg(mut cc, arg) }
+    let nm = std.sys.command("$tools/bin/llvm-nm")
+    for arg in ["--print-size", "$dir/unit.o"] { std.sys.arg(mut nm, arg) }
+    provide { std.sys.SystemProcess } {
+        let built = std.sys.Process.run_status(cc)?
+        if !(built.status is std.sys.Exit.Code { code: 0 }) { std.os.print(built.stderr)?; fail std.sys.Nonzero { output: built } }
+        let listed = std.sys.Process.run_status(nm)?
+        [l.clone() for l in std.text.lines(listed.stdout) if l.contains("entry") || l.contains("blood$$")]
+    }
+}
+
+test "both names are one function in the object, optimized or not" {
+    provide { std.os.Libc } {
+        for (ret, opt) in [(SE_U32, "-Os"), (SE_U32, "-O2"), (SE_U32, "-O0"), (SE_UNIT, "-Os"), (SE_BOOL, "-Os")] {
+            let lines = se_symbols(se_unit(se_fn(Option.Some("entry"), [(SE_U32, .Read)], ret), "xtensa-esp-unknown-elf")?, opt)?
+            if lines.len() == 0 { return }
+            assert lines.len() == 2
+            // "<address> <size> T <name>", and Blood's name without a size: a backtrace says C's.
+            let ours: u64 = if lines[0].contains("blood$$") { 0 } else { 1 }
+            assert lines[ours].contains(" 00000000 T blood$$") && lines[1 - ours].ends_with(" T entry") && !lines[1 - ours].contains(" 00000000 T ")
+            assert lines[0][0..8] == lines[1][0..8]
+        }
+    }
+}
+
+test "a `()` is never compared by what a call left in the register, on the ESP32 alone" {
+    let read = ParamConvention.Read
+    let f = se_fn(Option.None, [(SE_UNIT, read), (SE_UNIT, read)], SE_BOOL)
+    f.reg_types = [SE_UNIT, SE_UNIT, SE_BOOL]
+    f.blocks[0].insts = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }), ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: SE_UNIT, op: BirBinOp.Eq, lhs: 0, rhs: 1 }),
+    ]
+    f.blocks[0].term = BirTerminator.Return { value: 2, origin: Option.None }
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let quiet = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    f.counted = Option.Some(FnOwnership { slots: [no_rc, no_rc], regs: [no_rc, no_rc, no_rc], blocks: [BlockOwnership { dead_on_entry: [], entry: [.Init, .Init], insts: [quiet.clone(), quiet.clone(), quiet] }] })
+    assert se_unit(f, "xtensa-esp-unknown-elf")?.contains("%r_2 = icmp eq i8 0, 0")
+    assert !se_unit(f, "aarch64-unknown-linux-gnu")?.contains("icmp eq i8 0, 0")
+}

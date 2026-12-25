@@ -292,6 +292,12 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
         body_def.linkage = IrLinkage.Internal
         body_def.decl_attrs = ""
     }
+    let shared = false
+    if input.function.export_name is .Some(spelled) && exported && target_is_esp_idf(target) {
+        let c_name = blood.c_link_name(spelled)
+        shared = export_entry_shared(m, mut e.memo, target, run.ctx.f, run.ctx.abi, c_name, unit_export_need(input, run.ctx.f, c_name)?, input.steps)?
+        if shared { body_def.linkage = IrLinkage.CEntry }
+    }
     let bodies: Vec<EmitRow> = [fn_def_row(move body_def)]
     if input.function.export_name is .Some(spelled) && exported {
         if c_section_refusal(target, "export", spelled) is .Some(reason) { fail BodyGap { reason } }
@@ -307,6 +313,7 @@ priv fn emit_unit_body_in(input: UnitInput, move f: BirFunction, m: BirModule, m
         if target is LlvmTarget.Wasm32Unknown && (input.rt_mode is RtMode.Library || input.rt_mode is RtMode.HostExport) && !run.ctx.f.signal_safe && !wasm_internal {
             record_wasm_host_export_demands(mut e.traps, "@$c_name", m, mut e.memo, run.ctx.f, run.ops, wrapper_had_trap)
         }
+        if shared { wrap_ir.push(shared_entry_ir(c_name, body_sym)) }
         bodies.push(text_def_row("@$c_name", wrap_ir, false))
         if target_is_wasm(target) && !wasm_internal { bodies.push(used_row("@$c_name")) }
     }

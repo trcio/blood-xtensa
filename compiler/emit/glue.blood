@@ -41,14 +41,14 @@ priv fn emit_glue_empty_support() -> ParGlueSupport { ParGlueSupport { types: []
 priv enum GlueLocalPin { InternalOnly, LocalThunk, InlineGlue }
 
 /// Whether a single symbol named by a glue body pins that body to its function shard: a unit-private
-/// symbol (`@.u_<scope>_...`), an internal function, a shard-defined `Hidden` function (under
+/// symbol (`@.u_<scope>_...`), an internal function, a shard-defined `Hidden` or `CEntry` function (under
 /// `GlueLocalPin.LocalThunk`, so LLVM can inline an `alwaysinline` closure thunk beside its callee
 /// without LTO or duplicating it across caller shards), a shard-defined `AvailableExternally`
 /// function (under `GlueLocalPin.InlineGlue`, for `_drain` and other `alwaysinline` glue), or a text
 /// or storage row the shard defines rather than declares.
 priv fn emit_glue_sym_local(assembly: compiler.ShardAssembly, pin: GlueLocalPin, s: str) -> bool {
     if s.starts_with("@.u_") || s.starts_with("@\".u_") { return true }
-    if assembly.fns.get_view_str(s) is Option.Some(f) && (f.linkage is compiler.IrLinkage.Internal || (pin is GlueLocalPin.LocalThunk && f.linkage is compiler.IrLinkage.Hidden) || (pin is GlueLocalPin.InlineGlue && f.linkage is compiler.IrLinkage.AvailableExternally)) { return true }
+    if assembly.fns.get_view_str(s) is Option.Some(f) && (f.linkage is compiler.IrLinkage.Internal || (pin is GlueLocalPin.LocalThunk && f.linkage is compiler.IrLinkage.Hidden | compiler.IrLinkage.CEntry) || (pin is GlueLocalPin.InlineGlue && f.linkage is compiler.IrLinkage.AvailableExternally)) { return true }
     assembly.rows.contains_str(s) && !assembly.declares.contains_str(s)
 }
 

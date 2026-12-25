@@ -51,8 +51,8 @@ priv extern service Heap {
     fn unlock(heap: u32) = "multi_heap_internal_unlock";
 }
 
-/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
-/// body, under a name `linker.lf` doesn't place.
+/// This file's own exports, called by their C names, as C calls them: always a call,
+/// never the body in line, of the function where `linker.lf` puts it.
 priv extern service Own {
     fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc";
     fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_offs";

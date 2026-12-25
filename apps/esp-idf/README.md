@@ -41,6 +41,19 @@ What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 - `@export("name", weak: true)`: a function C may define again, as `__attribute__((weak))` is. ESP32 only; see below.
 - `std.ffi.VaList` as the last parameter of an `@export`: C's `va_list`, or with `@export("name", variadic: true)` the arguments C passes through `...`. `next_u32`, `next_u64`, `next_f64` and `next_ptr` read them and need `std.Unsafe`, because C has no way to say what was passed; `std/ffi/va_list.blood` says how each C type is read. A list can go on to a C function or an `@indirect` call, which gets a copy, so no `va_copy` is needed. It can't be stored or returned. ESP32 only.
 
+## One function for C and Blood
+
+An `@export` that Blood calls too is in the image once: Blood's call goes to the C function, in the section `linker.lf` gave it, and costs a `call` as in C. Small bodies are still taken in line. It needs nothing from the port, and an export that only C calls is the same code as ever.
+
+The two calls have to put every argument in the same place. These exports keep a second copy for Blood, dropped when no Blood code calls it, and in flash unless `linker.lf` places the whole file:
+
+- one with a `bool`, 8-bit or 16-bit parameter: C's caller extends it to the register, Blood's doesn't. A narrow result is fine;
+- one with a 64-bit parameter that C starts on an even register, past an unused one: `(u32, u64)`, though not `(u64, u32)`;
+- one with a slice, `Option`, handle, enum, C integer of target size, `VaList` or struct by value, or with a `mut` pointer beside another pointer;
+- one that opens an arena, has a `requires`, or is `signal_safe`.
+
+A weak export has its own way, below. `features/shared/` calls each kind from both sides.
+
 ## Weak exports
 
 `@export("esp_reset_hook", weak: true)` is a default. C's ordinary definition of the name replaces it, from an object the app links or from an archive's object that is linked for another reason; an archive's object is never linked just to replace it, as in C. Two exports of one name in one Blood package are refused, weak or not. Between two Blood objects the linker decides: a strong export wins over a weak one, and of two weak ones the first linked stays.
@@ -83,7 +96,7 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A `const` table is `@c_static(.., const: true)`**, whoever reads it. Fields below 32 bits are packed into words by hand, the first in the low bits: `{uint8_t a; int8_t b; int16_t c;}` holding 7, -3 and -300 is `0xFED4FD07`. A string it points at is a table of its own, named in `init`. `init` can't hold an address with an offset, or one that isn't on a word. `features/const` checks a packed struct against gcc's.
 - **C's `DRAM_ATTR` on one constant is a line in `linker.lf`**, `file: NAME (noflash)`, as in `ports/gpio_periph`.
 - **Data in instruction RAM is read and written with `idf.word_at` and `idf.set_word_at`**, one `l32i` or `s32i` each. That memory takes only 32-bit accesses, and LLVM turns a plain `idf.load(p) & 255` into a byte load (`llvm/narrow-word.c`). The heap's ports do all their bookkeeping this way. `idf.reg_*` is as safe and slower: `volatile` puts a `memw` before each access.
-- **An export another function of the same port calls is called by its C name**, through an `extern service`. A direct call gives Blood a second copy of the body, in a section `linker.lf` doesn't place: in flash. `ports/queue` binds several.
+- **An export another function of the same port calls** is called directly, unless it is one of those that [keep a second copy](#one-function-for-c-and-blood). Call such a one by its C name, through an `extern service`: the copy would be in flash. `ports/queue` binds several.
 - **A string literal, not a `const` string, in code that runs with the flash cache off.** A `const` `CStr` is a record in flash, read before the branch that needs it.
 - **C's alias attribute is `ALIASES new=export` in `port.cmake`**, a second symbol at the same address, and `WITHOUT export` leaves out what this configuration's C doesn't define.
 - **A weak reference**, `if (hook != NULL) hook()`, is `@asm(".weak hook ; movi %0, hook") fn hook() -> u32;`, 0 when nothing defines it, and an `@indirect` call.

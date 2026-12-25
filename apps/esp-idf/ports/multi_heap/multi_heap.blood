@@ -58,8 +58,8 @@ priv extern service Tlsf {
 
 priv extern service Poisoning { fn check_block(start: u32, size: u32, is_free: bool, print_errors: bool) -> bool = "multi_heap_internal_check_block_poisoning"; }
 
-/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
-/// body, under a name `linker.lf` doesn't place, and `realloc` in IRAM would call `malloc` in flash.
+/// This file's own exports, called by their C names, as C calls them: always a call,
+/// never the body in line, of the function where `linker.lf` puts it.
 priv extern service Own {
     fn malloc(heap: u32, size: u32) -> u32 = "multi_heap_malloc_impl";
     fn aligned_alloc_offs(heap: u32, size: u32, alignment: u32, offset: u32) -> u32 = "multi_heap_aligned_alloc_impl_offs";

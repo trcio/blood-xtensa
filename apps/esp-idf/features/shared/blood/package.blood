@@ -1,0 +1,2 @@
+/// Exports that C and Blood both call, checked from C by ../main/test_shared.c.
+Package { name: "shared", entry: "shared.root", ffi: Ffi { symbols: ["*", "@asm"] } }

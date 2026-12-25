@@ -1,0 +1,86 @@
+/// Every way an argument or a result reaches an export that C and Blood both call. Each export tells C where
+/// it runs (`sh_here`), and each `sh_via_` one is a Blood caller of it.
+namespace shared;
+
+priv extern service C {
+    /// Remembers the address it is called from.
+    fn here() = "sh_here";
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Words { pub a: u32, pub b: u32, pub c: u32, pub d: u32, pub e: u32 }
+
+/// 64-bit arguments that need no gap, floats, and three words on the stack.
+@export("sh_mix")
+@inline(never)
+pub fn mix(a: u64, b: f32, c: u32, d: f64, e: u32, f: u32, g: u64) -> u64 {
+    provide { C } { C.here() }
+    a.wrapping_add(b.to_u64()).wrapping_add(c.to_u64() * 100).wrapping_add(d.to_u64() * 10000).wrapping_add(e.to_u64() * 1000000).wrapping_add(f.to_u64() * 100000000) ^ g
+}
+@export("sh_via_mix")
+pub fn via_mix(a: u64, b: f32, c: u32, d: f64, e: u32, f: u32, g: u64) -> u64 { mix(a, b, c, d, e, f, g) }
+
+@export("sh_half")
+@inline(never)
+pub fn half(x: f64) -> f64 { provide { C } { C.here() }; x / 2.0 }
+@export("sh_via_half")
+pub fn via_half(x: f64) -> f64 { half(x) }
+
+@export("sh_sum")
+@inline(never)
+pub fn sum(w: Words) -> u32 { provide { C } { C.here() }; w.a + w.b * 10 + w.c * 100 + w.d * 1000 + w.e * 10000 }
+@export("sh_via_sum")
+pub fn via_sum(x: u32) -> u32 { sum(Words { a: x, b: x + 1, c: x + 2, d: x + 3, e: x + 4 }) }
+
+@export("sh_fill")
+@inline(never)
+pub fn fill(mut w: Words, x: u32) { provide { C } { C.here() }; w.a = x; w.e = x * 5 }
+@export("sh_via_fill")
+pub fn via_fill(x: u32) -> u32 {
+    let w = Words { a: 1, b: 2, c: 3, d: 4, e: 5 }
+    fill(mut w, x)
+    w.a * 100 + w.e
+}
+
+/// Narrow results, which Blood's caller reads without C's promise about the upper bits.
+@export("sh_odd")
+@inline(never)
+pub fn odd(x: u32) -> bool { provide { C } { C.here() }; x & 1 != 0 }
+@export("sh_via_odd")
+pub fn via_odd(x: u32) -> u32 { if odd(x) { 1 } else { 0 } }
+@export("sh_low")
+@inline(never)
+pub fn low(x: u32) -> u8 { provide { C } { C.here() }; (x & 255).to_u8() }
+@export("sh_via_low")
+pub fn via_low(x: u32) -> u32 { low(x).to_u32() }
+
+/// No result: two of them are equal whatever the calls leave in the register.
+@export("sh_nothing")
+@inline(never)
+pub fn nothing(x: u32) { provide { C } { C.here() }; if x == 0 { provide { C } { C.here() } } }
+@export("sh_same_nothing")
+pub fn same_nothing(x: u32) -> bool { nothing(x) == nothing(x + 1) }
+
+/// A `bool` argument: C's function, and a second one for Blood.
+@export("sh_pick")
+@inline(never)
+pub fn pick(on: bool, x: u32) -> u32 { provide { C } { C.here() }; if on { x } else { x + 7 } }
+@export("sh_via_pick")
+pub fn via_pick(x: u32) -> u32 { pick(x > 9, x) }
+
+/// Placed in instruction RAM, and so for both.
+@export("sh_ram", section: ".iram1.sh_ram")
+@inline(never)
+pub fn ram(x: u32) -> u32 { provide { C } { C.here() }; x ^ 0x1234_5678 }
+@export("sh_via_ram")
+pub fn via_ram(x: u32) -> u32 { ram(x) }
+
+/// C has a function of this name, and port.cmake leaves this one out. Blood's caller still means this one.
+@export("sh_left_out")
+@inline(never)
+pub fn left_out(x: u32) -> u32 { provide { C } { C.here() }; x + 1 }
+@export("sh_via_left_out")
+pub fn via_left_out(x: u32) -> u32 { left_out(x) }
+
+pub fn root() {}

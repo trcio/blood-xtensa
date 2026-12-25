@@ -5,14 +5,15 @@ namespace compiler;
 
 /// How a Blood definition binds: `Hidden` is a unit's own definition, `Internal` the same one once
 /// its shard owns every caller, `AvailableExternally` a leaf copy whose real definition is elsewhere.
+/// `CEntry` is the unit's own definition where its symbol names the C entry ([[shared_entry_ir]]).
 @derive(Copy)
-pub enum IrLinkage { Internal, Hidden, AvailableExternally }
+pub enum IrLinkage { Internal, Hidden, AvailableExternally, CEntry }
 
 pub fn ir_linkage_word(linkage: IrLinkage) -> str {
     match linkage {
         IrLinkage.Internal => "internal "
         IrLinkage.Hidden => "hidden "
-        IrLinkage.AvailableExternally => "available_externally "
+        IrLinkage.AvailableExternally | IrLinkage.CEntry => "available_externally "
     }
 }
 

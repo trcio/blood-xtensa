@@ -44,8 +44,8 @@ priv extern service Heap {
     fn current_task() -> u32 = "xTaskGetCurrentTaskHandle";
 }
 
-/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
-/// body, under a name `linker.lf` doesn't place.
+/// This file's own exports, called by their C names, as C calls them: always a call,
+/// never the body in line, of the function where `linker.lf` puts it.
 priv extern service Own {
     fn aligned_alloc(alignment: u32, size: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc_base";
     fn malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc_base";

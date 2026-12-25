@@ -59,8 +59,8 @@ priv extern service Base {
     fn free(p: u32) = "heap_caps_free";
 }
 
-/// This file's own exports, called by their C names: a direct call would give Blood a second copy of the
-/// body, under a name `linker.lf` doesn't place.
+/// This file's own exports, called by their C names, as C calls them: always a call,
+/// never the body in line, of the function where `linker.lf` puts it.
 priv extern service Own {
     fn alloc_failed(size: u32, caps: u32, func: std.ffi.CStr) = "blood_heap_alloc_failed";
     fn malloc(size: u32, caps: u32) -> u32 = "heap_caps_malloc";

@@ -1,0 +1,50 @@
+/// One function for C and Blood on the ESP32, where flash is scarce.
+///
+/// An `@export` is two functions elsewhere: the C entry `name`, and the body under the unit's own symbol, which
+/// Blood calls. The ESP32's entry holds the body in line ([[ESP_ENTRY_CALL_ATTRS]]), so a Blood caller would keep
+/// a second copy in the image, outside the section `linker.lf` places. Where a Blood call puts every argument
+/// where C does, the unit's symbol is a second name of the entry instead ([[shared_entry_ir]]): the entry stays
+/// what it was, and a Blood caller runs the function C runs, wherever the linker put it.
+///
+/// The body is still written, `available_externally` ([[IrLinkage.CEntry]]), for LLVM to take in line.
+namespace compiler;
+
+/// Whether a Blood call of `f` may land in its C entry: the same registers, nothing the entry would refuse or
+/// copy, and no result it leaves out. A `bool`, 8 or 16 bits as a parameter may not: C's caller extends it to
+/// the register, and Blood's leaves the upper bits as they were. As a result it may, since the entry extends it.
+/// `()` may too: the entry leaves the register alone, and nothing reads it ([[push_scalar_op]]).
+pub fn export_entry_shared(m: BirModule, mut memo: EmitMemo, target: LlvmTarget, f: BirFunction, abi: FnAbi, c_name: str, need: ExportFrameNeed, steps: StepCount) -> bool fails { BodyGap } {
+    if !target_is_esp_idf(target) || fn_replaceable(f) || f.signal_safe || abi.caller_site || f.target_features != 0u16 { return false }
+    // An entry with a frame of its own does more than a Blood call asks for.
+    if need is ExportFrameNeed.Full || !(steps is StepCount.Off) || is_internal_export_sym(c_name) { return false }
+    let plan = try { classify_export_signature(m, f, c_name)? } catch { ExportFault { reason } => fail BodyGap { reason } }
+    if !(abi.ret is RetAbi.Scalar) || !(plan.ret is ExportRet.Void | ExportRet.Bool | ExportRet.Scalar | ExportRet.EnumTag) { return false }
+    let c_abi = export_c_abi(m, mut memo, target, plan)?
+    let pointers = 0u64
+    let writable = false
+    for j in 0..plan.params.len() {
+        // C aligns 64 bits to an even register, and Blood passes them in the next two.
+        if j < c_abi.pads.len() && c_abi.pads[j] != 0u64 { return false }
+        match plan.params[j] {
+            ExportParam.Scalar { scalar } => if !(abi.params[j] is ParamAbi.Scalar) || bit_width(scalar) < 32u64 { return false }
+            ExportParam.ScalarPtr { .. } => ()
+            ExportParam.StructPtr { def, nullable: false, tag: Option.None, .. } => if struct_contains_union(m, memo.abi, def, 0) || has_foreign_def_tags(m, mut memo.abi, def, 0) { return false }
+            _ => return false
+        }
+        if plan.params[j] is ExportParam.Scalar { continue }
+        let ParamAbi.RefPtr { access, .. } = abi.params[j] else { return false }
+        pointers += 1u64
+        writable = writable || access.is_writable()
+    }
+    // Beside a writable one the entry checks that no two overlap, which Blood has proved.
+    !writable || pointers == 1u64
+}
+
+/// Makes the unit's symbol `fn_sym` a second name of the C entry `c_name`, for this image alone. An LLVM `alias`
+/// would do the same with one calling convention: these two are `fastcc` and `ccc`, which are one on Xtensa, and
+/// LLVM calls it unreachable to reach one through the other. It has no size, so `addr2line` names a backtrace's
+/// addresses by the C name, as it would without the second one.
+pub fn shared_entry_ir(c_name: str, fn_sym: str) -> str {
+    let name = "\\22${fn_sym[1..fn_sym.len()]}\\22"
+    "module asm \".globl $name\"\nmodule asm \".hidden $name\"\nmodule asm \".set $name, $c_name\"\nmodule asm \".size $name, 0\"\n"
+}

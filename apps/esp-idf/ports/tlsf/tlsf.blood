@@ -577,8 +577,8 @@ pub fn memalign_offs(control: u32, align: u32, size: u32, offset: u32) -> u32 {
     }
 }
 
-/// The exports this file calls, by their C names: a direct call would give Blood a second copy of the
-/// body, under a name no linker fragment places.
+/// The exports this file calls, called by their C names, as C calls them: always a call,
+/// never the body in line, of the function where `linker.lf` puts it.
 priv extern service Own {
     fn malloc(control: u32, size: u32) -> u32 = "tlsf_malloc";
     fn memalign_offs(control: u32, align: u32, size: u32, offset: u32) -> u32 = "tlsf_memalign_offs";

@@ -204,6 +204,10 @@ pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op
             let lty: str = match m.types[ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, ty) }
             emit_unary(mut e.out, mut fe, inst, body_scalar(m, ty), lty, fe.frame.regs[dst.to_u64()], fe.frame.regs[src.to_u64()])
         }
+        // On the ESP32 a call may leave no value for a `()` ([[export_entry_shared]]), so comparing two reads neither.
+        BirOp.Binary { dst, operand_ty, op: inst, .. } if target_is_esp_idf(fe.target) && m.types[operand_ty.to_u64()] is BirTypeNode.Unit => {
+            e.out.push("  ${reg_ssa(fe, dst)} = ${simple_binary(inst, scalar_class(BirScalar.U8))} i8 0, 0"); push_inst_end(mut e.out, fe)
+        }
         BirOp.Binary { dst, operand_ty, op: inst, lhs, rhs } => if m.types[operand_ty.to_u64()] is BirTypeNode.Simd { lane, width } && (inst is BirBinOp.RotateLeft || inst is BirBinOp.RotateRight) {
             emit_lane_rotate(mut e.out, mut fe, lane, width, inst, dst, lhs, body_scalar(m, body_reg_ty(c, rhs)), reg_ssa(fe, rhs))?
         } else {
