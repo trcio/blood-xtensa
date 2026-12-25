@@ -1,0 +1,942 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_spi/src/gpspi/spi_master.c.
+
+/// The SPI master driver: every function `components/esp_driver_spi/src/gpspi/spi_master.c` exports on the
+/// ESP32, and its interrupt handler. A transaction goes out in one of two ways. A queued one is started and
+/// ended by the interrupt handler, and its caller collects it from a queue of results. A polled one is started
+/// and ended by its caller, with no interrupt. The bus's lock, `spi_bus_lock.c`, keeps the two apart, and the
+/// registers are the HAL's; both stay C.
+///
+/// The host and the devices are this file's own, but for the HAL's structs inside them and the caller's
+/// `spi_device_interface_config_t`: `layout.c` holds gcc to those. With `CONFIG_SPI_MASTER_ISR_IN_IRAM`
+/// `linker.lf` puts the handler and the polling functions in IRAM, and with `CONFIG_SPI_MASTER_IN_IRAM` those
+/// that queue as well.
+namespace spi_master;
+
+/// A device. The HAL's settings for it end with a word of flags.
+priv const ID: u32 = 0
+priv const QUEUE: u32 = 4
+priv const RESULTS: u32 = 8
+priv const HOST: u32 = 12
+priv const LOCK: u32 = 16
+priv const CONFIG: u32 = 20
+priv const HAL_DEVICE: u32 = 68
+priv const TIMING: u32 = HAL_DEVICE + 16
+priv const HAL_FLAGS: u32 = HAL_DEVICE + 44
+priv const DEVICE_BYTES: u32 = 116
+
+/// A host: the device that is transferring, or `DEVICES` when none is, the one that has the bus until it says
+/// otherwise, whether a polled transaction is under way, and the transaction with the buffers it goes by.
+priv const HOST_ID: u32 = 0
+priv const INTR: u32 = 4
+priv const CURRENT: u32 = 8
+priv const BUS: u32 = 12
+priv const DMA: u32 = 16
+priv const ACQUIRED_BY: u32 = 20
+priv const POLLING: u32 = 24
+priv const TRANSACTION: u32 = 28
+priv const DEVICE_LIST: u32 = 40
+priv const HAL: u32 = 64
+priv const HOST_BYTES: u32 = 120
+priv const DEVICES: u32 = 6
+
+/// Within `TRANSACTION`, which is also what the queues hold.
+priv const ASKED: u32 = 0
+priv const SEND: u32 = 4
+priv const RECEIVE: u32 = 8
+priv const ITEM_BYTES: u32 = 12
+
+/// `spi_bus_attr_t`, and `spi_bus_config_t` at its start.
+priv const BUS_IDLE_LEVEL: u32 = 36
+priv const BUS_CORE: u32 = 48
+priv const BUS_INTR_FLAGS: u32 = 52
+priv const BUS_FLAGS: u32 = 56
+priv const BUS_MAX_BYTES: u32 = 60
+priv const BUS_HAS_DMA: u32 = 64
+priv const BUS_ALIGNMENT: u32 = 68
+priv const BUS_LOCK: u32 = 72
+priv const BUS_PM_LOCK: u32 = 76
+priv const IOMUX_PINS: u32 = 1 << 1
+
+/// `spi_dma_ctx_t`: two handles of three words, whose last is the channel both share, and the descriptors.
+priv const DMA_TX: u32 = 0
+priv const DMA_CHANNEL: u32 = 8
+priv const DMA_RX: u32 = 12
+priv const DMA_TX_DESCRIPTORS: u32 = 28
+priv const DMA_RX_DESCRIPTORS: u32 = 32
+
+/// `spi_device_interface_config_t`: bytes and halfwords, then words.
+priv const COMMAND_BITS: u32 = 0
+priv const ADDRESS_BITS: u32 = 1
+priv const DUMMY_BITS: u32 = 2
+priv const MODE: u32 = 3
+priv const CLOCK: u32 = 4
+/// `duty_cycle_pos`, and `cs_ena_pretrans` in the high half.
+priv const DUTY_AND_SETUP: u32 = 8
+priv const CS_HOLD: u32 = 12
+priv const HERTZ: u32 = 16
+priv const INPUT_DELAY: u32 = 20
+priv const SAMPLE_POINT: u32 = 24
+priv const CS_PAD: u32 = 28
+priv const FLAGS: u32 = 32
+priv const QUEUE_SIZE: u32 = 36
+priv const BEFORE: u32 = 40
+priv const AFTER: u32 = 44
+priv const CONFIG_BYTES: u32 = 48
+
+/// `SPI_DEVICE_*`.
+priv const TX_LSB_FIRST: u32 = 1
+priv const RX_LSB_FIRST: u32 = 1 << 1
+priv const THREE_WIRES: u32 = 1 << 2
+priv const POSITIVE_CS: u32 = 1 << 3
+priv const HALF_DUPLEX: u32 = 1 << 4
+priv const CLOCK_AS_CS: u32 = 1 << 5
+priv const NO_DUMMY: u32 = 1 << 6
+priv const NO_RESULT: u32 = 1 << 8
+
+/// `spi_transaction_t`, and what `spi_transaction_ext_t` adds. A buffer's address and up to four bytes in its
+/// place share a word.
+priv const T_FLAGS: u32 = 0
+priv const T_COMMAND: u32 = 4
+priv const T_ADDRESS: u32 = 8
+priv const T_BITS: u32 = 16
+priv const T_RX_BITS: u32 = 20
+priv const T_TX: u32 = 28
+priv const T_RX: u32 = 32
+priv const T_COMMAND_BITS: u32 = 40
+priv const T_ADDRESS_BITS: u32 = 41
+priv const T_DUMMY_BITS: u32 = 42
+
+/// `SPI_TRANS_*`.
+priv const DUAL: u32 = 1
+priv const QUAD: u32 = 1 << 1
+priv const RX_IN_PLACE: u32 = 1 << 2
+priv const TX_IN_PLACE: u32 = 1 << 3
+priv const WIDE_ADDRESS: u32 = 1 << 4
+priv const OWN_COMMAND_BITS: u32 = 1 << 5
+priv const OWN_ADDRESS_BITS: u32 = 1 << 6
+priv const OWN_DUMMY_BITS: u32 = 1 << 7
+priv const KEEP_CS: u32 = 1 << 8
+priv const WIDE_COMMAND: u32 = 1 << 9
+priv const ALIGNED_BY_CALLER: u32 = 1 << 11
+
+priv const HOSTS: u32 = 3
+/// The flash's own host, which takes only polled transactions.
+priv const SPI1: u32 = 0
+priv const CLOCK_APB: u32 = 4
+priv const APB_HERTZ: u32 = 80_000_000
+/// The most a transaction can carry with DMA and without, in bits.
+priv const DMA_MOST: u32 = 1 << 24
+priv const NO_DMA_MOST: u32 = 512
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const INTR_FLAG_DISABLED: u32 = 1 << 11
+priv const TIMEOUT: i32 = 0x107
+
+priv const CAP_DMA: u32 = 8
+priv const CAPS_HOST: u32 = 0x804
+priv const CAPS_DEVICE: u32 = if sdkconfig.SPI_MASTER_IN_IRAM != 0 || sdkconfig.SPI_MASTER_ISR_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+
+/// `spi_hal_trans_config_t`. `lines` is three bytes: how many lines carry the command, the address and the data.
+@repr(C) @derive(Copy)
+pub struct HalTransaction {
+    command: u32, command_bits: u32, address_bits: u32, dummy_bits: u32, tx_bits: u32, rx_bits: u32, address: u64,
+    send: u32, receive: u32, lines: u32, keep_cs: u32,
+}
+/// `spi_hal_timing_param_t` and `spi_hal_timing_conf_t`.
+@repr(C) @derive(Copy)
+pub struct TimingAsked { clock_hertz: u32, half_duplex: u32, no_compensate: u32, hertz: u32, duty: u32, input_delay: u32, use_matrix: u32 }
+@repr(C) @derive(Copy)
+pub struct Timing { register: u32, clock: u32, divider: u32, hertz: u32, dummy: u32, miso_delay: u32, sample_point: u32 }
+/// What the queues hold: a transaction, and the buffers it goes by, its own or borrowed ones the DMA can reach.
+@repr(C) @derive(Copy)
+pub struct Item { asked: u32, send: u32, receive: u32 }
+/// `spi_ipc_param_t`: an interrupt to allocate on the other core, and the answer.
+@repr(C) @derive(Copy)
+pub struct Registration { host: u32, answer: i32 }
+
+priv extern service Data {
+    @c_static("blood_spi_hosts", init: [0; 3]) fn hosts() -> std.ffi.MutPtr<u32>;
+    @c_symbol("spi_master_intr") fn intr() -> std.ffi.CFn<u64>;
+    @c_symbol("spi_master_intr_enable") fn intr_enable() -> std.ffi.CFn<u64>;
+    @c_symbol("spi_master_intr_disable") fn intr_disable() -> std.ffi.CFn<u64>;
+    @c_symbol("spi_master_intr_register") fn intr_register() -> std.ffi.CFn<u64>;
+    @c_symbol("spi_master_deinit_driver") fn deinit() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Hal {
+    fn init(hal: u32, host: u32) = "spi_hal_init";
+    fn deinit(hal: u32) = "spi_hal_deinit";
+    fn idle_level(hal: u32, level: bool) = "spi_hal_config_io_default_level";
+    fn setup_device(hal: u32, device: u32) = "spi_hal_setup_device";
+    fn setup_transaction(hal: u32, device: u32, mut transaction: HalTransaction) = "spi_hal_setup_trans";
+    fn enable_data(registers: u32, mosi: bool, miso: bool) = "spi_hal_enable_data_line";
+    fn prepare_rx(registers: u32) = "spi_hal_hw_prepare_rx";
+    fn prepare_tx(registers: u32) = "spi_hal_hw_prepare_tx";
+    fn start(hal: u32) = "spi_hal_user_start";
+    fn is_done(hal: u32) -> bool = "spi_hal_usr_is_done";
+    fn push(hal: u32, mut transaction: HalTransaction) = "spi_hal_push_tx_buffer";
+    fn fetch(hal: u32) = "spi_hal_fetch_result";
+    fn clock_conf(mut asked: TimingAsked, mut timing: Timing) -> i32 = "spi_hal_cal_clock_conf";
+    fn actual_clock(source: i32, hertz: i32, duty: i32) -> i32 = "spi_hal_master_cal_clock";
+    fn cal_timing(source: u32, hertz: i32, matrix: bool, input_delay: i32, mut dummy: i32, mut miso_delay: i32) = "spi_hal_cal_timing";
+    fn freq_limit(matrix: bool, input_delay: i32) -> i32 = "spi_hal_get_freq_limit";
+}
+
+/// `spi_bus_lock.c`. "Background" is what the interrupt handler does.
+priv extern service BusLock {
+    fn of_host(host: u32) -> u32 = "spi_bus_lock_get_by_id";
+    fn set_background(lock: u32, enable: u32, disable: u32, arg: u32) = "spi_bus_lock_set_bg_control";
+    fn register(lock: u32, mut flags: u32, mut device: u32) -> i32 = "spi_bus_lock_register_dev";
+    fn unregister(device: u32) = "spi_bus_lock_unregister_dev";
+    fn id_of(device: u32) -> u32 = "spi_bus_lock_get_dev_id";
+    fn touch(device: u32) -> bool = "spi_bus_lock_touch";
+    fn acquire_start(device: u32, ticks: u32) -> i32 = "spi_bus_lock_acquire_start";
+    fn acquire_end(device: u32) -> i32 = "spi_bus_lock_acquire_end";
+    fn acquiring(lock: u32) -> u32 = "spi_bus_lock_get_acquiring_dev";
+    fn background_request(device: u32) -> i32 = "spi_bus_lock_bg_request";
+    fn background_wait(device: u32, ticks: u32) -> i32 = "spi_bus_lock_wait_bg_done";
+    fn background_entry(lock: u32) -> bool = "spi_bus_lock_bg_entry";
+    fn background_exit(lock: u32, busy: bool, mut woken: i32) -> bool = "spi_bus_lock_bg_exit";
+    fn check_acquiring(lock: u32, mut device: u32) -> bool = "spi_bus_lock_bg_check_dev_acq";
+    fn check_request(device: u32) -> bool = "spi_bus_lock_bg_check_dev_req";
+    fn clear_request(device: u32) -> bool = "spi_bus_lock_bg_clear_req";
+}
+
+/// `spi_common.c` and `spi_dma.c`, or the ports of them. A DMA handle goes by value: three words.
+priv extern service Common {
+    fn bus_of(host: u32) -> u32 = "spi_bus_get_attr";
+    fn dma_of(host: u32) -> u32 = "spi_bus_get_dma_ctx";
+    fn on_destroy(host: u32, function: u32, arg: u32) -> i32 = "spi_bus_register_destroy_func";
+    fn irq(host: u32) -> u32 = "spicommon_irqsource_for_host";
+    fn cs_init(host: u32, pad: u32, cs: u32, force_matrix: u32) = "spicommon_cs_initialize";
+    fn cs_free(pad: u32) = "spicommon_cs_free_io";
+    fn link(descriptors: u32, buffer: u32, bytes: u32, receives: bool) = "spicommon_dma_desc_setup_link";
+    fn dma_idle(channel: u32) = "spicommon_dmaworkaround_idle";
+    fn dma_active(channel: u32) = "spicommon_dmaworkaround_transfer_active";
+    fn dma_reset(host: u32, direction: u32, channel: u32) = "spi_dma_reset";
+    fn dma_start(host: u32, direction: u32, channel: u32, descriptors: u32) = "spi_dma_start";
+}
+
+priv extern service Driver {
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn intr_enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn on_core(core: u32, function: u32, mut request: Registration) -> i32 = "esp_ipc_call_blocking";
+    fn clock_hertz(source: u32, precision: u32, mut hertz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn aligned_alloc(alignment: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc";
+    fn ticks() -> u32 = "xTaskGetTickCount";
+    fn switch_after_isr() = "_frxt_setup_switch";
+}
+
+priv extern service Queue {
+    fn create(length: u32, bytes: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn delete(queue: u32) = "vQueueDelete";
+    fn waiting(queue: u32) -> u32 = "uxQueueMessagesWaiting";
+    fn send(queue: u32, mut item: Item, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn receive(queue: u32, mut item: Item, ticks: u32) -> i32 = "xQueueReceive";
+    fn send_from_isr(queue: u32, item: u32, mut woken: i32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn receive_from_isr(queue: u32, item: u32, mut woken: i32) -> i32 = "xQueueReceiveFromISR";
+}
+
+/// The exports this file calls itself, by their C names.
+priv extern service Own {
+    fn queue_trans(device: u32, transaction: u32, ticks: u32) -> i32 = "spi_device_queue_trans";
+    fn get_result(device: u32, mut transaction: u32, ticks: u32) -> i32 = "spi_device_get_trans_result";
+    fn polling_start(device: u32, transaction: u32, ticks: u32) -> i32 = "spi_device_polling_start";
+    fn polling_end(device: u32, ticks: u32) -> i32 = "spi_device_polling_end";
+}
+
+priv extern service Callback { @indirect fn tell(callback: u64, transaction: u32); }
+
+priv extern service Out {
+    fn added(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, host: u32, cs: u32, hertz: u32) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"spi_master"
+priv const DEBUGS: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+/// `SPI_CHECK`, which prints through the ROM.
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    idf.refused_isr(TAG, func, line, text)
+    code
+}
+@cold
+priv fn refuse_config(line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } { refuse(idf.INVALID_ARG, c"spi_bus_add_device", line, text) }
+@cold
+priv fn refuse_transaction(line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } { refuse(idf.INVALID_ARG, c"check_trans_valid", line, text) }
+/// `assert(ok)`, on the lines `spi_master.c` has it.
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"spi_master.c", line, func, expr) }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn get_byte(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always) @overflow(wrap)
+priv fn host_at(id: u32) -> u32 needs { Data } { Data.hosts().raw().to_u32() + 4 * id }
+@inline(always) @overflow(wrap)
+priv fn device_of(host: u32, id: u32) -> u32 needs { std.Unsafe } { idf.load(host + DEVICE_LIST + 4 * id) }
+@inline(always)
+priv fn has_dma(host: u32) -> bool needs { std.Unsafe } { get_byte(get(host, BUS), BUS_HAS_DMA) != 0 }
+/// Bits as whole bytes.
+@inline(always) @overflow(wrap)
+priv fn bytes_of(bits: u32) -> u32 { (bits + 7) / 8 }
+
+@inline(always)
+priv fn pm_acquire(host: u32) needs { std.Unsafe, Driver } { if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_acquire(get(get(host, BUS), BUS_PM_LOCK)) } }
+@inline(always)
+priv fn pm_release(host: u32) needs { std.Unsafe, Driver } { if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_release(get(get(host, BUS), BUS_PM_LOCK)) } }
+
+@inline @overflow(wrap)
+priv fn register(host: u32) -> i32 needs { std.Unsafe, Data, Common, Driver } {
+    Driver.intr_alloc(Common.irq(get(host, HOST_ID)), get(get(host, BUS), BUS_INTR_FLAGS) | INTR_FLAG_DISABLED, std.ffi.CFn.raw(Data.intr()).to_u32(), host, host + INTR)
+}
+/// `ipc_isr_reg_to_core`: allocates the interrupt on the core this runs on.
+@export("spi_master_intr_register")
+pub fn intr_register(mut request: Registration) { provide { std.Unsafe, Data, Common, Driver } { request.answer = register(request.host) } }
+
+/// Sets a host up for its first device. As in C, a core there isn't leaves the host's memory taken.
+@overflow(wrap)
+priv fn init_driver(id: u32) -> i32 needs { std.Unsafe, Data, Hal, BusLock, Common, Driver, idf.Libc, idf.Log, idf.Early } {
+    let bus = Common.bus_of(id)
+    if bus == 0 { return refuse(idf.INVALID_STATE, c"spi_master_init_driver", 280, c"host_id not initialized") }
+    if get(bus, BUS_LOCK) == 0 { return refuse(idf.INVALID_ARG, c"spi_master_init_driver", 281, c"SPI Master cannot attach to bus. (Check CONFIG_SPI_FLASH_SHARE_SPI1_BUS)") }
+    let host = idf.Libc.calloc(1, HOST_BYTES, CAPS_HOST)
+    if host == 0 { return idf.NO_MEM }
+    set(host, HOST_ID, id)
+    set(host, CURRENT, DEVICES)
+    set(host, BUS, bus)
+    set(host, DMA, Common.dma_of(id))
+    if id != SPI1 {
+        let core = get(bus, BUS_CORE)
+        let request = Registration { host: host, answer: idf.OK }
+        if sdkconfig.FREERTOS_UNICORE != 0 || core == 0 {
+            request.answer = register(host)
+        } else {
+            if core > 2 { return refuse(idf.INVALID_ARG, c"spi_master_init_driver", 303, c"invalid core id") }
+            let _ = Driver.on_core(core - 1, std.ffi.CFn.raw(Data.intr_register()).to_u32(), mut request)
+        }
+        if request.answer != idf.OK {
+            if get(host, INTR) != 0 { let _ = Driver.intr_free(get(host, INTR)) }
+            idf.Libc.free(host)
+            return request.answer
+        }
+    }
+    Hal.init(host + HAL, id)
+    Hal.idle_level(host + HAL, get_byte(bus, BUS_IDLE_LEVEL) != 0)
+    if id != SPI1 {
+        // SPI1's lock has been set up since the start.
+        BusLock.set_background(BusLock.of_host(id), std.ffi.CFn.raw(Data.intr_enable()).to_u32(), std.ffi.CFn.raw(Data.intr_disable()).to_u32(), host)
+        let _ = Common.on_destroy(id, std.ffi.CFn.raw(Data.deinit()).to_u32(), host)
+    }
+    idf.store(host_at(id), host)
+    idf.OK
+}
+
+/// What `spi_bus_free` calls.
+@export("spi_master_deinit_driver")
+@overflow(wrap)
+pub fn deinit_driver(host: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, idf.Libc, idf.Log, idf.Early } {
+        if host == 0 { return refuse(idf.INVALID_STATE, c"spi_master_deinit_driver", 349, c"host_id not in use") }
+        let id = get(host, HOST_ID)
+        if id >= HOSTS { return refuse(idf.INVALID_ARG, c"spi_master_deinit_driver", 352, c"invalid host_id") }
+        for i in 0..DEVICES { if device_of(host, i) != 0 { return refuse(idf.INVALID_STATE, c"spi_master_deinit_driver", 355, c"not all CSses freed") } }
+        Hal.deinit(host + HAL)
+        if get(host, INTR) != 0 { let _ = Driver.intr_free(get(host, INTR)) }
+        idf.Libc.free(host)
+        idf.store(host_at(id), 0)
+        idf.OK
+    }
+}
+
+@export("spi_get_timing")
+pub fn get_timing(matrix: bool, input_delay: i32, hertz: i32, out_dummy: u32, out_miso_delay: u32) {
+    provide { std.Unsafe, Hal } {
+        let dummy: i32 = 0
+        let miso_delay: i32 = 0
+        Hal.cal_timing(APB_HERTZ, hertz, matrix, input_delay, mut dummy, mut miso_delay)
+        if out_dummy != 0 { idf.store_i32(out_dummy, dummy) }
+        if out_miso_delay != 0 { idf.store_i32(out_miso_delay, miso_delay) }
+    }
+}
+
+@export("spi_get_freq_limit")
+pub fn get_freq_limit(matrix: bool, input_delay: i32) -> i32 { provide { Hal } { Hal.freq_limit(matrix, input_delay) } }
+
+@export("spi_get_actual_clock")
+pub fn get_actual_clock(source: i32, hertz: i32, duty: i32) -> i32 { provide { Hal } { Hal.actual_clock(source, hertz, duty) } }
+
+/// What of `spi_device_interface_config_t` the ESP32 refuses.
+@overflow(wrap)
+priv fn check_config(config: u32, clock_hertz: u32) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    let (pad, flags) = (get(config, CS_PAD), get(config, FLAGS))
+    if pad < 0x8000_0000 && (pad >= 40 || VALID_OUTPUT >> pad.to_u64() & 1 == 0) { return refuse_config(418, c"spics pin invalid") }
+    let hertz = idf.load_i32(config + HERTZ)
+    if hertz <= 0 || hertz.to_u32() > clock_hertz { return refuse_config(447, c"invalid sclk speed") }
+    // In full duplex the hardware ignores a longer setup time.
+    let phases = get_byte(config, ADDRESS_BITS) | get_byte(config, COMMAND_BITS)
+    if get(config, DUTY_AND_SETUP) >> 16 > 1 && phases != 0 && flags & HALF_DUPLEX == 0 {
+        return refuse_config(452, c"In full-duplex mode, only support cs pretrans delay = 1 and without address_bits and command_bits")
+    }
+    if flags & NO_RESULT != 0 && get(config, AFTER) == 0 { return refuse_config(458, c"use feature flag 'SPI_DEVICE_NO_RETURN_RESULT' but no post callback function sets") }
+    idf.OK
+}
+
+/// A flag of the caller's, moved to another bit.
+@inline(always)
+priv fn moved(flags: u32, from: u32, to: u32) -> u32 { if flags & from != 0 { to } else { 0 } }
+
+/// Gives a new device its queues and settings. `false` is no memory for a queue.
+@overflow(wrap)
+priv fn fill_device(device: u32, host: u32, config: u32, duty: u32, timing: Timing) -> bool needs { std.Unsafe, Queue, idf.Libc } {
+    let flags = get(config, FLAGS)
+    set(device, QUEUE, Queue.create(get(config, QUEUE_SIZE), ITEM_BYTES, 0))
+    if get(device, QUEUE) == 0 { return false }
+    if flags & NO_RESULT == 0 {
+        set(device, RESULTS, Queue.create(get(config, QUEUE_SIZE), ITEM_BYTES, 0))
+        if get(device, RESULTS) == 0 { return false }
+    }
+    let _ = idf.Libc.copy(device + CONFIG, config, CONFIG_BYTES)
+    set(device, CONFIG + DUTY_AND_SETUP, get(config, DUTY_AND_SETUP) & 0xFFFF_0000 | duty)
+    set(device, HOST, host)
+    set(device, HAL_DEVICE, get_byte(config, MODE))
+    set(device, HAL_DEVICE + 4, get(config, DUTY_AND_SETUP) >> 16)
+    // CS needs at least one clock after the data in most cases.
+    let hold = get_byte(config, CS_HOLD)
+    set(device, HAL_DEVICE + 8, if hold == 0 { 1 } else { hold })
+    set(device, HAL_DEVICE + 12, get(device, ID))
+    set(device, TIMING, timing.register)
+    set(device, TIMING + 4, timing.clock)
+    set(device, TIMING + 8, timing.divider)
+    set(device, TIMING + 12, timing.hertz)
+    set(device, TIMING + 16, timing.dummy)
+    set(device, TIMING + 20, timing.miso_delay)
+    set(device, TIMING + 24, timing.sample_point)
+    set(device, HAL_FLAGS, moved(flags, THREE_WIRES, 1) | moved(flags, HALF_DUPLEX, 1 << 1) | moved(flags, TX_LSB_FIRST, 1 << 2) | moved(flags, RX_LSB_FIRST, 1 << 3)
+        | moved(flags, NO_DUMMY, 1 << 4) | moved(flags, CLOCK_AS_CS, 1 << 5) | moved(flags, POSITIVE_CS, 1 << 6))
+    true
+}
+
+/// As in C, a refusal after the bus's lock knows the device leaves it there.
+@export("spi_bus_add_device")
+@overflow(wrap)
+pub fn bus_add_device(host_id: u32, config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, BusLock, Common, Driver, Queue, Out, idf.Libc, idf.Log, idf.Early } {
+        if host_id >= HOSTS { return refuse_config(407, c"invalid host") }
+        if idf.load(host_at(host_id)) == 0 {
+            let e = init_driver(host_id)
+            if e != idf.OK { return e }
+        }
+        let host = idf.load(host_at(host_id))
+        let bus = get(host, BUS)
+        let clock = if get(config, CLOCK) != 0 { get(config, CLOCK) } else { CLOCK_APB }
+        let clock_hertz: u32 = 0
+        let _ = Driver.clock_hertz(clock, 0, mut clock_hertz)
+        let e = check_config(config, clock_hertz)
+        if e != idf.OK { return e }
+        let flags = get(config, FLAGS)
+        let wants_cs: u32 = if get(config, CS_PAD) != 0xFFFF_FFFF { 1 } else { 0 }
+        let lock: u32 = 0
+        if BusLock.register(get(bus, BUS_LOCK), mut wants_cs, mut lock) != idf.OK { return idf.NO_MEM }
+        let id = BusLock.id_of(lock)
+        if id == 0xFFFF_FFFF { return refuse(idf.NOT_FOUND, c"spi_bus_add_device", 473, c"no free cs pins for the host") }
+        let given_duty = get(config, DUTY_AND_SETUP) & 0xFFFF
+        let duty = if given_duty == 0 { 128 } else { given_duty }
+        let matrix: u32 = if get(bus, BUS_FLAGS) & IOMUX_PINS != 0 { 0 } else { 1 }
+        let asked = TimingAsked { clock_hertz: clock_hertz, half_duplex: moved(flags, HALF_DUPLEX, 1), no_compensate: moved(flags, NO_DUMMY, 1),
+            hertz: get(config, HERTZ), duty: duty, input_delay: get(config, INPUT_DELAY), use_matrix: matrix }
+        let timing = Timing { register: 0, clock: 0, divider: 0, hertz: 0, dummy: 0, miso_delay: 0, sample_point: 0 }
+        let e = Hal.clock_conf(mut asked, mut timing)
+        if e != idf.OK { return refuse(e, c"spi_bus_add_device", 493, c"assigned clock speed not supported") }
+        timing.clock = clock
+        timing.divider = 1
+        timing.sample_point = get(config, SAMPLE_POINT)
+        if timing.sample_point == 1 { return refuse(idf.NOT_SUPPORTED, c"spi_bus_add_device", 498, c"SPI_SAMPLING_POINT_PHASE_1 is not supported on this chip") }
+        let device = idf.Libc.calloc(1, DEVICE_BYTES, CAPS_DEVICE)
+        if device == 0 { return idf.NO_MEM }
+        set(device, ID, id)
+        set(device, LOCK, lock)
+        if !fill_device(device, host, config, duty, timing) {
+            if get(device, QUEUE) != 0 { Queue.delete(get(device, QUEUE)) }
+            BusLock.unregister(lock)
+            idf.Libc.free(device)
+            return idf.NO_MEM
+        }
+        if get(config, CS_PAD) < 0x8000_0000 { Common.cs_init(host_id, get(config, CS_PAD), id, matrix) }
+        set(host, DEVICE_LIST + 4 * id, device)
+        idf.store(out, device)
+        if DEBUGS { Out.added(idf.DEBUG, TAG, c"D (%lu) %s: SPI%d: New device added to CS%d, effective clock: %d Hz\n", idf.Log.timestamp(), TAG, host_id + 1, id, timing.hertz) }
+        idf.OK
+    }
+}
+
+/// These checks catch mistakes; another task could still queue something between them and the end.
+@export("spi_bus_remove_device")
+@overflow(wrap)
+pub fn bus_remove_device(device: u32) -> i32 {
+    provide { std.Unsafe, BusLock, Common, Queue, idf.Libc, idf.Log, idf.Early } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"spi_bus_remove_device", 582, c"invalid handle") }
+        let host = get(device, HOST)
+        let (queue, results) = (get(device, QUEUE), get(device, RESULTS))
+        if Queue.waiting(queue) != 0 { return refuse(idf.INVALID_STATE, c"spi_bus_remove_device", 585, c"Have unfinished transactions") }
+        let current = get(host, CURRENT)
+        if current != DEVICES && device_of(host, current) == device { return refuse(idf.INVALID_STATE, c"spi_bus_remove_device", 586, c"Have unfinished transactions") }
+        if results != 0 && Queue.waiting(results) != 0 { return refuse(idf.INVALID_STATE, c"spi_bus_remove_device", 588, c"Have unfinished transactions") }
+        let pad = get(device, CONFIG + CS_PAD)
+        if pad < 0x8000_0000 { Common.cs_free(pad) }
+        Queue.delete(queue)
+        if results != 0 { Queue.delete(results) }
+        BusLock.unregister(get(device, LOCK))
+        check(device_of(host, get(device, ID)) == device, 621, c"spi_bus_remove_device", c"handle->host->device[handle->id] == handle")
+        set(host, DEVICE_LIST + 4 * get(device, ID), 0)
+        idf.Libc.free(device)
+        idf.OK
+    }
+}
+
+@export("spi_device_get_actual_freq")
+@overflow(wrap)
+pub fn device_get_actual_freq(device: u32, out: u32) -> i32 {
+    provide { std.Unsafe } {
+        if device == 0 || out == 0 { return idf.INVALID_ARG }
+        idf.store_i32(out, idf.load_i32(device + TIMING + 12) / 1000)
+        idf.OK
+    }
+}
+
+/// `spi_setup_device`: gives the registers the device's settings, unless it was the last to use them.
+@inline(never) @overflow(wrap)
+priv fn apply_device(device: u32) needs { std.Unsafe, Hal, BusLock } {
+    if BusLock.touch(get(device, LOCK)) { Hal.setup_device(get(device, HOST) + HAL, device + HAL_DEVICE) }
+}
+
+/// The device that has the bus, by a call or by a polled transaction, or 0.
+@inline(always)
+priv fn acquiring_device(host: u32) -> u32 needs { std.Unsafe, BusLock } {
+    let lock = BusLock.acquiring(get(get(host, BUS), BUS_LOCK))
+    if lock == 0 { 0 } else { device_of(host, BusLock.id_of(lock)) }
+}
+@inline(always)
+priv fn is_polling(device: u32) -> bool needs { std.Unsafe, BusLock } { acquiring_device(get(device, HOST)) == device && get(get(device, HOST), POLLING) != 0 }
+
+/// What the bus's lock calls when there is work for the interrupt handler, and when there is none.
+@export("spi_master_intr_enable")
+pub fn intr_enable(host: u32) { provide { std.Unsafe, Driver } { let _ = Driver.intr_enable(get(host, INTR)) } }
+@export("spi_master_intr_disable")
+pub fn intr_disable(host: u32) { provide { std.Unsafe, Driver } { let _ = Driver.intr_disable(get(host, INTR)) } }
+
+/// Hands a buffer to one direction of the DMA.
+@inline(always)
+priv fn start_dma(handle: u32, descriptors: u32) needs { std.Unsafe, Common } { Common.dma_start(get(handle, 0), get(handle, 4), get(handle, 8), descriptors) }
+@inline(always)
+priv fn reset_dma(handle: u32) needs { std.Unsafe, Common } { Common.dma_reset(get(handle, 0), get(handle, 4), get(handle, 8)) }
+
+@inline(always) @overflow(wrap)
+priv fn prepare_dma(host: u32, half_duplex: bool, t: HalTransaction) needs { std.Unsafe, Hal, Common } {
+    let dma = get(host, DMA)
+    let registers = get(host, HAL)
+    if t.receive != 0 {
+        let descriptors = get(dma, DMA_RX_DESCRIPTORS)
+        Common.link(descriptors, t.receive, bytes_of(t.rx_bits), true)
+        reset_dma(dma + DMA_RX)
+        Hal.prepare_rx(registers)
+        start_dma(dma + DMA_RX, descriptors)
+    } else if !half_duplex {
+        // The first two revisions of the chip send wrong data unless the receiving DMA runs too.
+        start_dma(dma + DMA_RX, 0)
+    }
+    if t.send != 0 {
+        let descriptors = get(dma, DMA_TX_DESCRIPTORS)
+        Common.link(descriptors, t.send, bytes_of(t.tx_bits), false)
+        reset_dma(dma + DMA_TX)
+        Hal.prepare_tx(registers)
+        start_dma(dma + DMA_TX, descriptors)
+    }
+}
+
+/// Starts the host's `TRANSACTION`, from a task or from the interrupt handler.
+@inline(never) @overflow(wrap)
+priv fn start_transaction(device: u32) needs { std.Unsafe, Hal, BusLock, Common, Callback } {
+    let host = get(device, HOST)
+    let (hal, asked) = (host + HAL, get(host, TRANSACTION + ASKED))
+    set(host, CURRENT, get(device, ID))
+    apply_device(device)
+    let flags = get(asked, T_FLAGS)
+    let data_lines: u32 = if flags & DUAL != 0 { 2 } else if flags & QUAD != 0 { 4 } else { 1 }
+    let address_lines = if flags & WIDE_ADDRESS != 0 { data_lines } else { 1 }
+    let command_lines = if flags & WIDE_COMMAND != 0 { data_lines } else { 1 }
+    let t = HalTransaction {
+        command: get(asked, T_COMMAND) & 0xFFFF,
+        command_bits: if flags & OWN_COMMAND_BITS != 0 { get_byte(asked, T_COMMAND_BITS) } else { get_byte(device, CONFIG + COMMAND_BITS) },
+        address_bits: if flags & OWN_ADDRESS_BITS != 0 { get_byte(asked, T_ADDRESS_BITS) } else { get_byte(device, CONFIG + ADDRESS_BITS) },
+        dummy_bits: if flags & OWN_DUMMY_BITS != 0 { get_byte(asked, T_DUMMY_BITS) } else { get_byte(device, CONFIG + DUMMY_BITS) },
+        tx_bits: get(asked, T_BITS),
+        rx_bits: get(asked, T_RX_BITS),
+        address: idf.load_wide(asked + T_ADDRESS),
+        send: get(host, TRANSACTION + SEND),
+        receive: get(host, TRANSACTION + RECEIVE),
+        lines: command_lines | address_lines << 8 | data_lines << 16,
+        keep_cs: if flags & KEEP_CS != 0 { 1 } else { 0 },
+    }
+    Hal.setup_transaction(hal, device + HAL_DEVICE, mut t)
+    let half_duplex = get(device, CONFIG + FLAGS) & HALF_DUPLEX != 0
+    if has_dma(host) { prepare_dma(host, half_duplex, t) } else { Hal.push(hal, mut t) }
+    // The ESP32 wants these after the DMA is set up.
+    Hal.enable_data(get(hal, 0), t.send != 0 || !half_duplex && t.receive != 0, t.receive != 0)
+    let before = get(device, CONFIG + BEFORE)
+    if before != 0 { Callback.tell(before.to_u64(), asked) }
+    Hal.start(hal)
+}
+
+/// Ends the host's transaction, once the hardware is done, and leaves the host without a device.
+@inline(never) @overflow(wrap)
+priv fn end_transaction(host: u32) needs { std.Unsafe, Hal, Callback } {
+    if !has_dma(host) { Hal.fetch(host + HAL) }
+    let after = get(device_of(host, get(host, CURRENT)), CONFIG + AFTER)
+    if after != 0 { Callback.tell(after.to_u64(), get(host, TRANSACTION + ASKED)) }
+    set(host, CURRENT, DEVICES)
+}
+
+/// The interrupt handler. It ends the transaction under way, if there is one, then starts the next: of the
+/// device that has the bus, or else of the one the lock suggests.
+@export("spi_master_intr")
+@overflow(wrap)
+pub fn intr(host: u32) {
+    provide { std.Unsafe, Hal, BusLock, Common, Driver, Queue, idf.Libc } { provide { Callback } {
+        let woken: i32 = idf.FALSE
+        let bus = get(host, BUS)
+        let lock = get(bus, BUS_LOCK)
+        let uses_dma = has_dma(host)
+        check(Hal.is_done(host + HAL), 922, c"spi_intr", c"spi_hal_usr_is_done(&host->hal)")
+        // The lock turns this interrupt off on the way in, and back on when there is more to do. Turning it off
+        // on the way out instead would lose a request that arrives after the queue was seen empty.
+        if !BusLock.background_entry(lock) {
+            let current = get(host, CURRENT)
+            check(current != DEVICES, 935, c"spi_intr", c"host->cur_cs != DEV_NUM_MAX")
+            if uses_dma { Common.dma_idle(get(get(host, DMA), DMA_CHANNEL)) }
+            end_transaction(host)
+            let device = device_of(host, current)
+            if get(device, CONFIG + FLAGS) & NO_RESULT == 0 { let _ = Queue.send_from_isr(get(device, RESULTS), host + TRANSACTION, mut woken, 0) }
+            pm_release(host)
+        }
+        check(get(host, CURRENT) == DEVICES, 982, c"spi_intr", c"host->cur_cs == DEV_NUM_MAX")
+        let found = false
+        loop {
+            let wanted = BusLock.acquiring(lock)
+            // Without a device that has the bus, the lock names one with work, or says a task waits for the bus.
+            let resumes_task = wanted == 0 && BusLock.check_acquiring(lock, mut wanted)
+            let device: u32 = 0
+            if !resumes_task {
+                check(wanted != 0, 1006, c"spi_intr", c"desired_dev")
+                if BusLock.check_request(wanted) {
+                    device = device_of(host, BusLock.id_of(wanted))
+                    found = Queue.receive_from_isr(get(device, QUEUE), host + TRANSACTION, mut woken) != idf.FALSE
+                    if !found { let _ = BusLock.clear_request(wanted) }
+                }
+            }
+            if found {
+                if uses_dma && (get(host, TRANSACTION + RECEIVE) | get(host, TRANSACTION + SEND)) != 0 { Common.dma_active(get(get(host, DMA), DMA_CHANNEL)) }
+                start_transaction(device)
+            }
+            if BusLock.background_exit(lock, found, mut woken) { break }
+        }
+        if woken != idf.FALSE { Driver.switch_after_isr() }
+    } }
+}
+
+/// `check_trans_valid`. In full duplex, no receive length means the transmit length.
+@inline(never) @overflow(wrap)
+priv fn check_transaction(device: u32, asked: u32) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    if device == 0 { return refuse_transaction(1055, c"invalid dev handle") }
+    let host = get(device, HOST)
+    let (flags, tx_bits, rx_bits) = (get(asked, T_FLAGS), get(asked, T_BITS), get(asked, T_RX_BITS))
+    let sends = flags & TX_IN_PLACE != 0 || get(asked, T_TX) != 0
+    let receives = flags & RX_IN_PLACE != 0 || get(asked, T_RX) != 0
+    let device_flags = get(device, CONFIG + FLAGS)
+    let half_duplex = device_flags & HALF_DUPLEX != 0
+    let uses_dma = has_dma(host)
+    if flags & RX_IN_PLACE != 0 && rx_bits > 32 { return refuse_transaction(1066, c"SPI_TRANS_USE_RXDATA only available for rxdata transfer <= 32 bits") }
+    if flags & TX_IN_PLACE != 0 && tx_bits > 32 { return refuse_transaction(1067, c"SPI_TRANS_USE_TXDATA only available for txdata transfer <= 32 bits") }
+    let most = get(get(host, BUS), BUS_MAX_BYTES) * 8
+    if tx_bits > most { return refuse_transaction(1068, c"txdata transfer > host maximum") }
+    if rx_bits > most { return refuse_transaction(1069, c"rxdata transfer > host maximum") }
+    if !half_duplex && rx_bits > tx_bits { return refuse_transaction(1070, c"rx length > tx length in full duplex mode") }
+    if flags & (DUAL | QUAD) != 0 {
+        if device_flags & THREE_WIRES != 0 { return refuse_transaction(1077, c"Incompatible when setting to both multi-line mode and 3-wire-mode") }
+        if !half_duplex { return refuse_transaction(1078, c"Incompatible when setting to both multi-line mode and half duplex mode") }
+    }
+    if half_duplex && uses_dma && receives && sends { return refuse_transaction(1080, c"SPI half duplex mode does not support using DMA with both MOSI and MISO phases.") }
+    if tx_bits == 0 && sends { return refuse_transaction(1088, c"trans tx_buffer should be NULL and SPI_TRANS_USE_TXDATA should be cleared to skip MOSI phase.") }
+    if half_duplex && rx_bits == 0 && receives { return refuse_transaction(1091, c"trans rx_buffer should be NULL and SPI_TRANS_USE_RXDATA should be cleared to skip MISO phase.") }
+    if rx_bits == 0 && !half_duplex {
+        rx_bits = tx_bits
+        set(asked, T_RX_BITS, rx_bits)
+    }
+    if sends && receives && get(device, TIMING + 16) != 0 {
+        let dummy = if flags & OWN_DUMMY_BITS != 0 { get_byte(asked, T_DUMMY_BITS) } else { get_byte(device, CONFIG + DUMMY_BITS) }
+        if dummy != 0 { return refuse_transaction(1098, c"Dummy phase is not available when both data out and in are enabled") }
+    }
+    let hardware_most = if uses_dma { DMA_MOST } else { NO_DMA_MOST }
+    if tx_bits > hardware_most { return refuse_transaction(if uses_dma { 1101 } else { 1104 }, c"txdata transfer > hardware max supported len") }
+    if rx_bits > hardware_most { return refuse_transaction(if uses_dma { 1102 } else { 1105 }, c"rxdata transfer > hardware max supported len") }
+    idf.OK
+}
+
+/// Where a transaction's own data is: in place, or in a buffer, or nowhere, 0.
+@inline(always) @overflow(wrap)
+priv fn own_tx(asked: u32) -> u32 needs { std.Unsafe } { if get(asked, T_FLAGS) & TX_IN_PLACE != 0 { asked + T_TX } else { get(asked, T_TX) } }
+@inline(always) @overflow(wrap)
+priv fn own_rx(asked: u32) -> u32 needs { std.Unsafe } { if get(asked, T_FLAGS) & RX_IN_PLACE != 0 { asked + T_RX } else { get(asked, T_RX) } }
+/// `esp_ptr_dma_capable`.
+@inline(always)
+priv fn dma_reaches(p: u32) -> bool { p >= 0x3FFA_E000 && p < 0x4000_0000 }
+
+/// `uninstall_priv_desc`: copies what arrived in a borrowed buffer to the caller's, and frees what was borrowed.
+@inline(never) @overflow(wrap)
+priv fn return_buffers(item: Item) needs { std.Unsafe, idf.Libc } {
+    if item.send != item.asked + T_TX && item.send != get(item.asked, T_TX) { idf.Libc.free(item.send) }
+    if item.receive != 0 && item.receive != item.asked + T_RX && item.receive != get(item.asked, T_RX) {
+        let _ = idf.Libc.copy(own_rx(item.asked), item.receive, bytes_of(get(item.asked, T_RX_BITS)))
+        idf.Libc.free(item.receive)
+    }
+}
+
+@cold
+priv fn refuse_alignment(line: i32, format: std.ffi.CStr, colored: std.ffi.CStr, alignment: u32) -> i32 needs { idf.Log } {
+    idf.refused_number(TAG, c"setup_priv_desc", line, format, colored, alignment)
+    idf.INVALID_ARG
+}
+
+/// `ESP_EARLY_LOGD`, compiled in from `CONFIG_LOG_MAXIMUM_LEVEL_DEBUG` on, and `ESP_LOGV`.
+@inline(always)
+priv fn tell_borrowing(text: std.ffi.CStr) needs { std.Unsafe, idf.Log, idf.Early } {
+    if DEBUGS && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= idf.DEBUG { idf.Early.text(c"D (%lu) %s: %s\n", idf.Log.timestamp(), TAG, text) }
+}
+@inline(always)
+priv fn tell_verbose(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { idf.Log.text(idf.VERBOSE, TAG, c"V (%lu) %s: %s\n", idf.Log.timestamp(), TAG, text) }
+}
+
+/// `setup_priv_desc`: picks the buffers a transaction goes by, borrowing one where the DMA cannot reach or fill
+/// the caller's. As in C, an error over the receiving one leaves a borrowed sending one taken.
+@inline(never) @overflow(wrap)
+priv fn borrow_buffers(host: u32, asked: u32, mut item: Item) -> i32 needs { std.Unsafe, Driver, idf.Libc, idf.Log, idf.Early } {
+    let bus = get(host, BUS)
+    let (send, receive) = (own_tx(asked), own_rx(asked))
+    if has_dma(host) {
+        let alignment = get(bus, BUS_ALIGNMENT) & 0xFFFF
+        let by_caller = get(asked, T_FLAGS) & ALIGNED_BY_CALLER != 0
+        if send != 0 && !dma_reaches(send) {
+            if by_caller {
+                return refuse_alignment(1165, c"E (%lu) %s: %s(%d): Set flag SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL but TX buffer addr&len not align to %d byte, or not dma_capable\n",
+                    c"\u{1b}[0;31mE (%lu) %s: %s(%d): Set flag SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL but TX buffer addr&len not align to %d byte, or not dma_capable\u{1b}[0m\n", alignment)
+            }
+            tell_borrowing(c"Allocate TX buffer for DMA")
+            let bytes = bytes_of(get(asked, T_BITS))
+            let borrowed = Driver.aligned_alloc(alignment, bytes + alignment - 1 & ~(alignment - 1), CAP_DMA)
+            if borrowed == 0 { return idf.NO_MEM }
+            let _ = idf.Libc.copy(borrowed, send, bytes)
+            send = borrowed
+        }
+        if receive != 0 && (!dma_reaches(receive) || receive & alignment - 1 != 0) {
+            if by_caller {
+                return refuse_alignment(1185, c"E (%lu) %s: %s(%d): Set flag SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL but RX buffer addr&len not align to %d byte, or not dma_capable\n",
+                    c"\u{1b}[0;31mE (%lu) %s: %s(%d): Set flag SPI_TRANS_DMA_BUFFER_ALIGN_MANUAL but RX buffer addr&len not align to %d byte, or not dma_capable\u{1b}[0m\n", alignment)
+            }
+            tell_borrowing(c"Allocate RX buffer for DMA")
+            receive = Driver.aligned_alloc(alignment, bytes_of(get(asked, T_RX_BITS)) + alignment - 1 & ~(alignment - 1), CAP_DMA)
+            if receive == 0 { return idf.NO_MEM }
+        }
+    }
+    item.asked = asked
+    item.send = send
+    item.receive = receive
+    idf.OK
+}
+
+@export("spi_device_queue_trans")
+@overflow(wrap)
+pub fn device_queue_trans(device: u32, asked: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, BusLock, Driver, Queue, idf.Libc, idf.Log, idf.Early } {
+        let e = check_transaction(device, asked)
+        if e != idf.OK { return e }
+        let host = get(device, HOST)
+        if is_polling(device) { return refuse(idf.INVALID_STATE, c"spi_device_queue_trans", 1218, c"Cannot queue new transaction while previous polling transaction is not terminated.") }
+        // CS can stay low between transactions only for a device that has the bus.
+        if get(host, ACQUIRED_BY) != device && get(asked, T_FLAGS) & KEEP_CS != 0 { return idf.INVALID_ARG }
+        let item = Item { asked: asked, send: 0, receive: 0 }
+        let e = borrow_buffers(host, asked, mut item)
+        if e != idf.OK { return e }
+        pm_acquire(host)
+        let sent = item
+        if Queue.send(get(device, QUEUE), mut sent, ticks, 0) == idf.FALSE {
+            pm_release(host)
+            return_buffers(item)
+            return TIMEOUT
+        }
+        // The lock starts the interrupt handler when the bus is free.
+        let e = BusLock.background_request(get(device, LOCK))
+        if e != idf.OK { return_buffers(item) }
+        e
+    }
+}
+
+/// After a timeout the transaction is still under way, borrowed buffers and all, and can be waited for again.
+@export("spi_device_get_trans_result")
+pub fn device_get_trans_result(device: u32, out: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Queue, idf.Libc, idf.Log, idf.Early } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"spi_device_get_trans_result", 1265, c"invalid dev handle") }
+        let uses_dma = has_dma(get(device, HOST))
+        if get(device, CONFIG + FLAGS) & NO_RESULT != 0 { return refuse(idf.NOT_SUPPORTED, c"spi_device_get_trans_result", 1269, c"API not Supported!") }
+        let item = Item { asked: 0, send: 0, receive: 0 }
+        if Queue.receive(get(device, RESULTS), mut item, ticks) == idf.FALSE { return TIMEOUT }
+        if uses_dma { return_buffers(item) }
+        idf.store(out, item.asked)
+        idf.OK
+    }
+}
+
+@export("spi_device_transmit")
+pub fn device_transmit(device: u32, asked: u32) -> i32 {
+    provide { Own, idf.Libc } {
+        let e = Own.queue_trans(device, asked, idf.FOREVER)
+        if e != idf.OK { return e }
+        let done: u32 = 0
+        let e = Own.get_result(device, mut done, idf.FOREVER)
+        if e != idf.OK { return e }
+        check(done == asked, 1304, c"spi_device_transmit", c"ret_trans == trans_desc")
+        idf.OK
+    }
+}
+
+/// Gives a device the bus until [[device_release_bus]], once the handler has done what is queued.
+@export("spi_device_acquire_bus")
+pub fn device_acquire_bus(device: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Hal, BusLock, Common, Driver, idf.Log, idf.Early } {
+        let host = get(device, HOST)
+        if ticks != idf.FOREVER { return refuse(idf.INVALID_ARG, c"spi_device_acquire_bus", 1311, c"acquire finite time not supported now.") }
+        if is_polling(device) { return refuse(idf.INVALID_STATE, c"spi_device_acquire_bus", 1312, c"Cannot acquire bus when a polling transaction is in progress.") }
+        let e = BusLock.acquire_start(get(device, LOCK), ticks)
+        if e != idf.OK { return e }
+        set(host, ACQUIRED_BY, device)
+        if DEBUGS { idf.Log.number(idf.DEBUG, TAG, c"D (%lu) %s: device%d locked the bus\n", idf.Log.timestamp(), TAG, get(device, ID)) }
+        // The clock stays at 80 MHz even while every task sleeps.
+        pm_acquire(host)
+        // Done here, the transactions that follow need not.
+        apply_device(device)
+        // The DMA is the device's too: a slave's reset of it waits.
+        if has_dma(host) { Common.dma_active(get(get(host, DMA), DMA_CHANNEL)) }
+        idf.OK
+    }
+}
+
+@export("spi_device_release_bus")
+pub fn device_release_bus(device: u32) {
+    provide { std.Unsafe, BusLock, Common, Driver, idf.Libc, idf.Log, idf.Early } {
+        let host = get(device, HOST)
+        if is_polling(device) {
+            // A literal: a `const` string would be read from flash even without an error.
+            idf.early_error(c"spi_master", c"Cannot release bus when a polling transaction is in progress.")
+            check(false, 1348, c"spi_device_release_bus", c"0")
+        }
+        if has_dma(host) { Common.dma_idle(get(get(host, DMA), DMA_CHANNEL)) }
+        pm_release(host)
+        if DEBUGS { idf.Log.number(idf.DEBUG, TAG, c"D (%lu) %s: device%d release bus\n", idf.Log.timestamp(), TAG, get(device, ID)) }
+        set(host, ACQUIRED_BY, 0)
+        let e = BusLock.acquire_end(get(device, LOCK))
+        check(e == idf.OK, 1368, c"spi_device_release_bus", c"ret == ESP_OK")
+    }
+}
+
+@export("spi_device_polling_start")
+@overflow(wrap)
+pub fn device_polling_start(device: u32, asked: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Hal, BusLock, Common, Driver, idf.Libc, idf.Log, idf.Early } { provide { Callback } {
+        if ticks != idf.FOREVER { return refuse(idf.INVALID_ARG, c"spi_device_polling_start", 1375, c"currently timeout is not available for polling transactions") }
+        let e = check_transaction(device, asked)
+        if e != idf.OK { return e }
+        if is_polling(device) { return refuse(idf.INVALID_STATE, c"spi_device_polling_start", 1380, c"Cannot send polling transaction while the previous polling transaction is not terminated.") }
+        let host = get(device, HOST)
+        let item = Item { asked: asked, send: 0, receive: 0 }
+        let e = borrow_buffers(host, asked, mut item)
+        if e != idf.OK { return e }
+        // A device that has the bus needs only what it queued to be done. One without takes the bus for this
+        // transaction, and so cannot keep CS low after it.
+        let e = if get(host, ACQUIRED_BY) == device {
+            BusLock.background_wait(get(device, LOCK), ticks)
+        } else if get(asked, T_FLAGS) & KEEP_CS != 0 {
+            idf.INVALID_ARG
+        } else {
+            BusLock.acquire_start(get(device, LOCK), ticks)
+        }
+        if e != idf.OK {
+            return_buffers(item)
+            idf.log_error(c"spi_master", c"polling can't get buslock")
+            return e
+        }
+        set(host, POLLING, 1)
+        set(host, TRANSACTION + ASKED, item.asked)
+        set(host, TRANSACTION + SEND, item.send)
+        set(host, TRANSACTION + RECEIVE, item.receive)
+        tell_verbose(c"polling trans")
+        start_transaction(device)
+        idf.OK
+    } }
+}
+
+@export("spi_device_polling_end")
+@overflow(wrap)
+pub fn device_polling_end(device: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Hal, BusLock, Driver, idf.Libc, idf.Log, idf.Early } { provide { Callback } {
+        if device == 0 { return refuse(idf.INVALID_ARG, c"spi_device_polling_end", 1421, c"invalid dev handle") }
+        let host = get(device, HOST)
+        check(get(host, CURRENT) == get(device, ID), 1424, c"spi_device_polling_end", c"host->cur_cs == handle->id")
+        check(device == acquiring_device(host), 1425, c"spi_device_polling_end", c"handle == get_acquiring_dev(host)")
+        let start = Driver.ticks()
+        while !Hal.is_done(host + HAL) { if Driver.ticks() - start > ticks { return TIMEOUT } }
+        tell_verbose(c"polling trans done")
+        end_transaction(host)
+        return_buffers(Item { asked: get(host, TRANSACTION + ASKED), send: get(host, TRANSACTION + SEND), receive: get(host, TRANSACTION + RECEIVE) })
+        set(host, POLLING, 0)
+        if get(host, ACQUIRED_BY) != device {
+            check(get(host, ACQUIRED_BY) == 0, 1459, c"spi_device_polling_end", c"host->device_acquiring_lock == NULL")
+            let _ = BusLock.acquire_end(get(device, LOCK))
+        }
+        idf.OK
+    } }
+}
+
+@export("spi_device_polling_transmit")
+pub fn device_polling_transmit(device: u32, asked: u32) -> i32 {
+    provide { Own } {
+        let e = Own.polling_start(device, asked, idf.FOREVER)
+        if e != idf.OK { e } else { Own.polling_end(device, idf.FOREVER) }
+    }
+}
+
+@export("spi_bus_get_max_transaction_len")
+@overflow(wrap)
+pub fn bus_get_max_transaction_len(host_id: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log, idf.Early } {
+        if host_id >= HOSTS { return refuse(idf.INVALID_ARG, c"spi_bus_get_max_transaction_len", 1479, c"invalid host") }
+        let host = idf.load(host_at(host_id))
+        if host == 0 || out == 0 { return idf.INVALID_ARG }
+        let most = (if has_dma(host) { DMA_MOST } else { NO_DMA_MOST }) / 8
+        let bus_most = get(get(host, BUS), BUS_MAX_BYTES)
+        idf.store(out, if bus_most < most { bus_most } else { most })
+        idf.OK
+    }
+}
+
+pub fn root() {}

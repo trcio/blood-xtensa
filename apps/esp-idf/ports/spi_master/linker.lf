@@ -1,0 +1,23 @@
+# The functions spi_master.c marks SPI_MASTER_ISR_ATTR and SPI_MASTER_ATTR, which are IRAM_ATTR by these two options.
+[mapping:blood_spi_master]
+archive: libesp_driver_spi.a
+entries:
+    if SPI_MASTER_ISR_IN_IRAM = y:
+        spi_master: spi_master_intr (noflash)
+        spi_master: spi_master_intr_enable (noflash)
+        spi_master: spi_master_intr_disable (noflash)
+        spi_master: spi_device_acquire_bus (noflash)
+        spi_master: spi_device_release_bus (noflash)
+        spi_master: spi_device_polling_start (noflash)
+        spi_master: spi_device_polling_end (noflash)
+        spi_master: spi_device_polling_transmit (noflash)
+        spi_master: apply_device (noflash)
+        spi_master: start_transaction (noflash)
+        spi_master: end_transaction (noflash)
+        spi_master: check_transaction (noflash)
+        spi_master: borrow_buffers (noflash)
+        spi_master: return_buffers (noflash)
+    if SPI_MASTER_IN_IRAM = y:
+        spi_master: spi_device_queue_trans (noflash)
+        spi_master: spi_device_get_trans_result (noflash)
+        spi_master: spi_device_transmit (noflash)
