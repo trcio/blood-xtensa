@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: 2019-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_wifi/src/wifi_netif.c.
+
+/// Wi-Fi as a driver of a network interface: every function `components/esp_wifi/src/wifi_netif.c` exports. A driver knows its
+/// interface and which of Wi-Fi's two it is, and takes packets both ways.
+namespace wifi_netif;
+
+/// `struct wifi_netif_driver`: `esp_netif_driver_base_t`, then the `wifi_interface_t`.
+priv const POST_ATTACH: u32 = 0
+priv const NETIF: u32 = 4
+priv const INTERFACE: u32 = 8
+priv const DRIVER_BYTES: u32 = 12
+
+/// `wifi_interface_t`: the station, the access point, and the ESP32's third, which it has no use for.
+priv const STATION: u32 = 0
+priv const ACCESS_POINT: u32 = 1
+priv const INTERFACES: u32 = 3
+priv const HAS_ACCESS_POINT: bool = sdkconfig.ESP_WIFI_SOFTAP_SUPPORT != 0
+
+/// `esp_netif_driver_ifconfig_t`.
+@repr(C) @derive(Copy)
+pub struct Functions { driver: u32, transmit: u32, transmit_wrap: u32, free_buffer: u32 }
+
+priv extern service Data {
+    /// `s_wifi_rxcbs`, which takes a packet, for each interface, then `s_wifi_netifs`, whose it is. In RAM, as packets come in with the
+    /// flash cache off.
+    @c_static("blood_wifi_receivers", init: [0, 0, 0, 0, 0, 0]) fn receivers() -> std.ffi.MutPtr<u32>;
+    @c_symbol("wifi_sta_receive") fn station_receive() -> std.ffi.CFn<u64>;
+    @c_symbol("wifi_ap_receive") fn access_point_receive() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_wifi_transmit") fn transmit() -> std.ffi.CFn<u64>;
+    @c_symbol("wifi_transmit_wrap") fn transmit_wrap() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_wifi_free") fn free_buffer() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_wifi_start") fn start() -> std.ffi.CFn<u64>;
+}
+priv extern service Call { @indirect fn receive(f: u64, netif: u32, buffer: u32, bytes: u32, packet: u32) -> i32; }
+
+priv extern service Wifi {
+    fn transmit(interface: u32, buffer: u32, bytes: u16) -> i32 = "esp_wifi_internal_tx";
+    fn transmit_by_ref(interface: u32, buffer: u32, bytes: u32, packet: u32) -> i32 = "esp_wifi_internal_tx_by_ref";
+    fn free_buffer(buffer: u32) = "esp_wifi_internal_free_rx_buffer";
+    fn on_receive(interface: u32, f: u32) -> i32 = "esp_wifi_internal_reg_rxcb";
+    fn mac(interface: u32, out: u32) -> i32 = "esp_wifi_get_mac";
+    fn configure(netif: u32, functions: Functions) -> i32 = "esp_netif_set_driver_config";
+}
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv extern service Out { fn two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32) = "esp_log_write"; }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn receiver_at(interface: u32) -> u32 needs { Data } { Data.receivers().raw().to_u32() + 4 * interface }
+@inline(always) @overflow(wrap)
+priv fn netif_at(interface: u32) -> u32 needs { Data } { Data.receivers().raw().to_u32() + 4 * INTERFACES + 4 * interface }
+
+/// Hands a packet up. Without a receiver, where C jumps to address 0, it fails.
+@inline(always)
+priv fn receive(interface: u32, buffer: u32, bytes: u16, packet: u32) -> i32 needs { std.Unsafe, Data, Call } {
+    let f = idf.load(receiver_at(interface))
+    if f == 0 { return -1 }
+    Call.receive(f.to_u64(), idf.load(netif_at(interface)), buffer, bytes.to_u32(), packet)
+}
+/// `linker.lf` of IDF names this one and [[transmit_wrap]].
+@export("wifi_sta_receive")
+pub fn station_receive(buffer: u32, bytes: u16, packet: u32) -> i32 { provide { std.Unsafe, Data } { provide { Call } { receive(STATION, buffer, bytes, packet) } } }
+/// `CONFIG_ESP_WIFI_SOFTAP_SUPPORT`.
+@export("wifi_ap_receive")
+pub fn access_point_receive(buffer: u32, bytes: u16, packet: u32) -> i32 { provide { std.Unsafe, Data } { provide { Call } { receive(ACCESS_POINT, buffer, bytes, packet) } } }
+
+@export("blood_wifi_free")
+pub fn free_buffer(driver: u32, buffer: u32) { provide { Wifi } { if buffer != 0 { Wifi.free_buffer(buffer) } } }
+
+@export("blood_wifi_transmit")
+@overflow(wrap)
+pub fn transmit(driver: u32, buffer: u32, bytes: u32) -> i32 { provide { std.Unsafe, Wifi } { Wifi.transmit(get(driver, INTERFACE), buffer, bytes.to_u16()) } }
+/// The same with the packet the buffer is in, for Wi-Fi to hold on to instead of copying.
+@export("wifi_transmit_wrap")
+@overflow(wrap)
+pub fn transmit_wrap(driver: u32, buffer: u32, bytes: u32, packet: u32) -> i32 {
+    provide { std.Unsafe, Wifi } {
+        if sdkconfig.SPIRAM_TRY_ALLOCATE_WIFI_LWIP != 0 && sdkconfig.SPIRAM_IGNORE_NOTFOUND == 0 { Wifi.transmit_by_ref(get(driver, INTERFACE), buffer, bytes, packet) }
+        else { Wifi.transmit(get(driver, INTERFACE), buffer, bytes.to_u16()) }
+    }
+}
+
+/// `wifi_driver_start`: what `esp_netif_attach` calls.
+@export("blood_wifi_start")
+@overflow(wrap)
+pub fn start(netif: u32, driver: u32) -> i32 {
+    provide { std.Unsafe, Data, Wifi } {
+        idf.store(driver + NETIF, netif)
+        Wifi.configure(netif, Functions { driver, transmit: Data.transmit().raw().to_u32(), transmit_wrap: Data.transmit_wrap().raw().to_u32(), free_buffer: Data.free_buffer().raw().to_u32() })
+    }
+}
+
+@export("esp_wifi_create_if_driver")
+@overflow(wrap)
+pub fn new(interface: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Libc, idf.Log } {
+        let driver = idf.Libc.calloc_r(0, 1, DRIVER_BYTES)
+        if driver == 0 {
+            if ERROR { idf.Log.text(idf.ERROR, c"wifi_netif", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_netif", c"No memory to create a wifi interface handle") }
+            return 0
+        }
+        idf.store(driver + INTERFACE, interface)
+        idf.store(driver + POST_ATTACH, Data.start().raw().to_u32())
+        driver
+    }
+}
+
+@export("esp_wifi_destroy_if_driver")
+pub fn destroy(driver: u32) {
+    provide { std.Unsafe, Data, Wifi, idf.Libc } {
+        if driver != 0 {
+            let interface = get(driver, INTERFACE)
+            // Wi-Fi may be gone already, and then this fails.
+            let _ = Wifi.on_receive(interface, 0)
+            if interface < INTERFACES { idf.store(netif_at(interface), 0) }
+        }
+        idf.Libc.free(driver)
+    }
+}
+
+@export("esp_wifi_get_if_mac")
+pub fn mac(driver: u32, out: u32) -> i32 { provide { std.Unsafe, Wifi } { if driver == 0 || out == 0 { idf.INVALID_ARG } else { Wifi.mac(get(driver, INTERFACE), out) } } }
+
+/// Whether packets may come in from the start on: an access point's do, a station's once it is connected.
+@export("esp_wifi_is_if_ready_when_started")
+pub fn is_ready_when_started(driver: u32) -> bool { provide { std.Unsafe } { HAS_ACCESS_POINT && driver != 0 && get(driver, INTERFACE) == ACCESS_POINT } }
+
+/// Has the interface's packets go to `f`, with `netif`, which has to be the driver's own.
+@export("esp_wifi_register_if_rxcb")
+pub fn on_receive(driver: u32, f: u32, netif: u32) -> i32 {
+    provide { std.Unsafe, Data, Wifi, Out, idf.Log } {
+        if driver == 0 || f == 0 || netif == 0 { return idf.INVALID_ARG }
+        let own = get(driver, NETIF)
+        if own != netif {
+            if ERROR { Out.two(idf.ERROR, c"wifi_netif", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Invalid argument: supplied netif=%p does not equal to interface netif=%p\u{1b}[0m\n" } else { c"E (%lu) %s: Invalid argument: supplied netif=%p does not equal to interface netif=%p\n" }, idf.Log.timestamp(), c"wifi_netif", netif, own) }
+            return idf.INVALID_ARG
+        }
+        let interface = get(driver, INTERFACE)
+        // C notes the function before it looks at the interface, past the end of its table for an unknown one.
+        if interface < INTERFACES { idf.store(receiver_at(interface), f) }
+        let receiver = if interface == STATION { Data.station_receive().raw().to_u32() } else if HAS_ACCESS_POINT && interface == ACCESS_POINT { Data.access_point_receive().raw().to_u32() } else {
+            if ERROR { Out.two(idf.ERROR, c"wifi_netif", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Unknown wifi interface id if=%d\u{1b}[0m\n" } else { c"E (%lu) %s: Unknown wifi interface id if=%d\n" }, idf.Log.timestamp(), c"wifi_netif", interface, 0) }
+            return idf.NOT_SUPPORTED
+        }
+        // Packets may come in at once, so whose they are has to be known first.
+        idf.store(netif_at(interface), own)
+        let code = Wifi.on_receive(interface, receiver)
+        if code == idf.OK { return idf.OK }
+        if ERROR { note_failure(interface, code) }
+        idf.INVALID_STATE
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn note_failure(interface: u32, code: i32) needs { Out, idf.Log } {
+    Out.two(idf.ERROR, c"wifi_netif", if COLORS { c"\u{1b}[0;31mE (%lu) %s: esp_wifi_internal_reg_rxcb for if=%d failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: esp_wifi_internal_reg_rxcb for if=%d failed with %d\n" }, idf.Log.timestamp(), c"wifi_netif", interface, code.to_u32())
+}
+
+pub fn root() {}

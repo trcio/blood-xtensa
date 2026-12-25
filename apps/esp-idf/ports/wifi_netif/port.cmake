@@ -1,0 +1,10 @@
+if(CONFIG_ESP_WIFI_NAN_ENABLE OR NOT CONFIG_IDF_TARGET_ESP32)
+    message(STATUS "Blood: wifi_netif knows the ESP32's station and access point only, so it stays out")
+    return()
+endif()
+set(BLOOD_WIFI_NETIF_WITHOUT)
+if(NOT CONFIG_ESP_WIFI_SOFTAP_SUPPORT)
+    set(BLOOD_WIFI_NETIF_WITHOUT WITHOUT wifi_ap_receive)
+endif()
+blood_replace(COMPONENT esp_wifi OBJECT wifi_netif SOURCES wifi_netif.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG ESP_WIFI_SOFTAP_SUPPORT SPIRAM_TRY_ALLOCATE_WIFI_LWIP SPIRAM_IGNORE_NOTFOUND ${BLOOD_WIFI_NETIF_WITHOUT})
