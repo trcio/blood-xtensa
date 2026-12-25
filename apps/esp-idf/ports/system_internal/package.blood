@@ -1,0 +1,2 @@
+/// `components/esp_system/port/soc/esp32/system_internal.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "system_internal", entry: "system_internal.root", ffi: Ffi { symbols: ["*", "@asm"] } }

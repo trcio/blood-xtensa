@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2018-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/soc/esp32/system_internal.c, with parts of
+// components/hal/esp32/include/hal/uart_ll.h and components/xtensa/include/xt_instr_macros.h.
+
+/// The restart itself, after FreeRTOS: both functions `components/esp_system/port/soc/esp32/system_internal.c`
+/// exports. The panic handler ends here too.
+///
+/// It turns the flash cache off on both cores and the other core off altogether, so all of it is in IRAM, by `linker.lf`,
+/// and it calls only what is there or in the ROM. No check in here may trap.
+namespace system_internal;
+
+priv const ONE_CORE: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0
+
+/// `DPORT_PERIP_CLK_EN_REG`, `DPORT_PERIP_RST_EN_REG`, `DPORT_CORE_RST_EN_REG`, `DPORT_PERI_RST_EN_REG` and
+/// `DPORT_APPCPU_CTRL_D_REG`, where core 1 starts.
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RESETS: u32 = 0x3FF0_00C4
+priv const RADIO_RESETS: u32 = 0x3FF0_00D0
+priv const CRYPTO_RESETS: u32 = 0x3FF0_0020
+priv const CORE_1_ENTRY: u32 = 0x3FF0_0038
+
+/// The radio, SDIO and Ethernet; the timers, the SPIs and their DMA, the UARTs and their memory, and the motor PWMs;
+/// AES, SHA, RSA and the digital signature.
+priv const RADIO: u32 = 0x7FF
+priv const PERIPHERALS: u32 = 0x1D3_0067
+priv const CRYPTO: u32 = 0x17
+
+/// `GPIO_FUNC0_IN_SEL_CFG_REG` and the five after it, which carry the flash's signals.
+priv const FLASH_SIGNALS: u32 = 0x3FF4_4130
+priv const NOT_ROUTED: u32 = 0x30
+
+/// `wdt_inst_t` and the registers of each, then the stages and what they do.
+priv const RTC_WATCHDOG: u32 = 0
+priv const WATCHDOG_0: u32 = 1
+priv const WATCHDOG_1: u32 = 2
+priv const TIMER_GROUP_0: u32 = 0x3FF5_F000
+priv const TIMER_GROUP_1: u32 = 0x3FF6_0000
+priv const FIRST: u32 = 0
+priv const SECOND: u32 = 1
+priv const RESET_SYSTEM: u32 = 3
+priv const RESET_RTC: u32 = 4
+
+/// The middle of internal RAM, where a stack in external RAM moves to, and `SAVE_AREA_OFFSET` below it. The stack
+/// pointer goes 12 bytes under that, `BASE_AREA_SP_OFFSET`.
+priv const INTERNAL_STACK: u32 = 0x3FFD_7000
+priv const SAVE_AREA: u32 = 48
+/// `PS_WOE_MASK`, and with it `PS_OWB_MASK` and `PS_CALLINC_MASK`.
+priv const WINDOWS: u32 = 1 << 18
+priv const WINDOW_BITS: u32 = 1 << 18 | 0xF00 | 3 << 16
+
+/// `wdt_hal_context_t`.
+@repr(C) @derive(Copy)
+pub struct Watchdog { kind: u32, registers: u32 }
+
+priv extern service Hal {
+    fn init(mut watchdog: Watchdog, kind: u32, prescaler: u32, interrupts: bool) = "wdt_hal_init";
+    fn unlock(mut watchdog: Watchdog) = "wdt_hal_write_protect_disable";
+    fn lock(mut watchdog: Watchdog) = "wdt_hal_write_protect_enable";
+    fn stage(mut watchdog: Watchdog, stage: u32, ticks: u32, action: u32) = "wdt_hal_config_stage";
+    fn protect_boot(mut watchdog: Watchdog, on: bool) = "wdt_hal_set_flashboot_en";
+    fn disable(mut watchdog: Watchdog) = "wdt_hal_disable";
+}
+
+priv extern service Chip {
+    fn interrupts_off(mask: u32) -> u32 = "xt_ints_off";
+    fn slow_hertz() -> u32 = "rtc_clk_slow_freq_get_hz";
+    fn reset_core(core: i32) = "esp_rom_software_reset_cpu";
+    fn stall(core: i32) = "esp_cpu_stall";
+    fn unstall(core: i32) = "esp_cpu_unstall";
+    fn forget_stall() = "esp_ipc_isr_stall_abort";
+    fn in_external(p: u32) -> bool = "esp_ptr_external_ram";
+    /// `Cache_Read_Disable`: the ROM's, while the other core is held.
+    fn cache_off(core: i32) = "Cache_Read_Disable_rom";
+    fn hold_other() = "esp_ipc_isr_stall_other_cpu";
+    fn let_other_go() = "esp_ipc_isr_release_other_cpu";
+    fn cpu_to_crystal() = "rtc_clk_cpu_set_to_default_config";
+    fn reset_modules() = "esp_system_reset_modules_on_exit";
+    fn uart_flush(uart: u8) = "esp_rom_output_tx_wait_idle";
+    @asm("mov %0, a1") fn stack() -> u32;
+    /// `SET_STACK`: the window alone, so that nothing returns to the old stack, and `a1`.
+    @asm("rsr.ps %0 ; and %0, %0, %2 ; wsr.ps %0 ; rsync ; rsr.windowbase %0 ; ssl %0 ; movi %0, 1 ; sll %0, %0 ; wsr.windowstart %0 ; rsync ; movi a0, 0 ; mov a1, %1 ; rsr.ps %0 ; or %0, %0, %3 ; wsr.ps %0 ; rsync")
+    fn set_stack(stack: u32, keep: u32, windows: u32) -> u32;
+}
+
+/// Sets a register's bits and then clears the whole register, which is how C ends each reset.
+@inline(always)
+priv fn pulse(at: u32, bits: u32) needs { std.Unsafe, idf.Dport } {
+    idf.dport_set(at, bits)
+    idf.reg_write(at, 0)
+}
+
+/// Waits for UART `n` to send what it has, if its clock is on and it isn't in reset.
+@inline(always)
+priv fn flush(n: u8, bit: u32) needs { std.Unsafe, Chip, idf.Dport } {
+    if idf.dport_read(RESETS) & bit == 0 && idf.dport_read(CLOCKS) & bit != 0 { Chip.uart_flush(n) }
+}
+
+@export("esp_system_reset_modules_on_exit")
+pub fn reset_modules() {
+    provide { std.Unsafe, Chip, idf.Dport } {
+        flush(0, 1 << 2)
+        flush(1, 1 << 5)
+        flush(2, 1 << 23)
+        pulse(RADIO_RESETS, RADIO)
+        pulse(RESETS, PERIPHERALS)
+        pulse(CRYPTO_RESETS, CRYPTO)
+    }
+}
+
+@inline(always)
+priv fn stop_watchdog(kind: u32, registers: u32) needs { Hal } {
+    let watchdog = Watchdog { kind: kind, registers: registers }
+    Hal.unlock(mut watchdog)
+    Hal.disable(mut watchdog)
+    Hal.lock(mut watchdog)
+}
+
+@export("esp_restart_noos")
+@overflow(wrap)
+pub fn restart() {
+    provide { std.Unsafe, Hal, Chip, idf.Cpu } {
+        let _ = Chip.interrupts_off(0xFFFF_FFFF)
+        // The RTC's watchdog guards the way to the next boot: a second for each stage.
+        let watchdog = Watchdog { kind: 0, registers: 0 }
+        Hal.init(mut watchdog, RTC_WATCHDOG, 0, false)
+        let second = Chip.slow_hertz()
+        Hal.unlock(mut watchdog)
+        Hal.stage(mut watchdog, FIRST, second, RESET_SYSTEM)
+        Hal.stage(mut watchdog, SECOND, second, RESET_RTC)
+        Hal.protect_boot(mut watchdog, true)
+        // The other core is reset before it is stalled: stopped inside an `s32c1i` it would keep the memory's arbiter.
+        let core = idf.core_id()
+        let other = if core == 0 { 1 } else { 0 }
+        Chip.reset_core(other)
+        Chip.stall(other)
+        if !ONE_CORE { Chip.forget_stall() }
+        stop_watchdog(WATCHDOG_0, TIMER_GROUP_0)
+        stop_watchdog(WATCHDOG_1, TIMER_GROUP_1)
+        // The stack may not be in external RAM once the cache is off.
+        if sdkconfig.FREERTOS_TASK_CREATE_ALLOW_EXT_MEM != 0 && Chip.in_external(Chip.stack()) { move_stack() }
+        finish(core)
+    }
+}
+
+/// `SET_STACK`'s three steps: a save area below the new stack, then the switch. What follows must not need the old one,
+/// so [[finish]] is a function of its own and takes what it needs in a register.
+@inline(always) @overflow(wrap)
+priv fn move_stack() needs { std.Unsafe, Chip } {
+    let stack = INTERNAL_STACK - SAVE_AREA
+    idf.store(stack - 12, INTERNAL_STACK)
+    let _ = Chip.set_stack(stack, ~WINDOW_BITS, WINDOWS)
+}
+@inline(always)
+priv fn cache_off(core: i32) needs { Chip } {
+    if !ONE_CORE { Chip.hold_other() }
+    Chip.cache_off(core)
+    if !ONE_CORE { Chip.let_other_go() }
+}
+
+/// The rest, which needs no flash.
+@inline(never) @overflow(wrap)
+priv fn finish(core: u32) needs { std.Unsafe, Chip } {
+    cache_off(0)
+    cache_off(1)
+    let i: u32 = 0
+    while i != 6 {
+        idf.reg_write(FLASH_SIGNALS + 4 * i, NOT_ROUTED)
+        i += 1
+    }
+    Chip.reset_modules()
+    Chip.cpu_to_crystal()
+    idf.reg_write(CORE_1_ENTRY, 0)
+    if core == 0 {
+        Chip.reset_core(1)
+        Chip.reset_core(0)
+    } else {
+        Chip.reset_core(0)
+        Chip.unstall(0)
+        Chip.reset_core(1)
+    }
+    while true {}
+}
+
+pub fn root() {}

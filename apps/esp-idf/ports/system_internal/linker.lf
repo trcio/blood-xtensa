@@ -1,0 +1,7 @@
+# system_internal.c marks both functions IRAM_ATTR; finish is the end of the second.
+[mapping:blood_system_internal]
+archive: libesp_system.a
+entries:
+    system_internal: esp_system_reset_modules_on_exit (noflash)
+    system_internal: esp_restart_noos (noflash)
+    system_internal: finish (noflash)
