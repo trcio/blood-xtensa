@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/hal/esp32/include/hal/sha_ll.h, aes_ll.h and mpi_ll.h.
+
+/// The clocks and resets of the ESP32's hashing, AES and RSA hardware. They are bits of two registers all peripherals share, so changing one takes
+/// IDF's lock for those.
+namespace crypto_clock;
+
+/// `DPORT_PERI_CLK_EN_REG` and `DPORT_PERI_RST_EN_REG`, and a bit for each of the units. The last two hold others in reset as well.
+priv const CLOCKS: u32 = 0x3FF0_001C
+priv const RESETS: u32 = 0x3FF0_0020
+pub const AES: u32 = 1
+pub const SHA: u32 = 2
+pub const RSA: u32 = 4
+pub const SECURE_BOOT: u32 = 8
+pub const SIGNATURE: u32 = 16
+
+pub extern service Shared {
+    fn enter() = "periph_rcc_enter";
+    fn exit() = "periph_rcc_exit";
+    /// Reads one of these registers in the way the chip needs with two cores.
+    fn read(at: u32) -> u32 = "esp_dport_access_reg_read";
+}
+
+/// Starts a unit's clock and resets it, and lets go of what else holds it in reset.
+@inline(always)
+pub fn start(unit: u32, holders: u32) needs { std.Unsafe, Shared } {
+    Shared.enter()
+    idf.reg_write(CLOCKS, Shared.read(CLOCKS) | unit)
+    idf.reg_write(RESETS, Shared.read(RESETS) | unit)
+    idf.reg_write(RESETS, Shared.read(RESETS) & ~unit)
+    if holders & SIGNATURE != 0 { idf.reg_write(RESETS, Shared.read(RESETS) & ~SIGNATURE) }
+    if holders & SECURE_BOOT != 0 { idf.reg_write(RESETS, Shared.read(RESETS) & ~SECURE_BOOT) }
+    Shared.exit()
+}
+@inline(always)
+pub fn stop(unit: u32) needs { std.Unsafe, Shared } {
+    Shared.enter()
+    idf.reg_write(CLOCKS, Shared.read(CLOCKS) & ~unit)
+    Shared.exit()
+}

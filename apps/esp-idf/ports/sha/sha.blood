@@ -1,0 +1,115 @@
+// SPDX-FileCopyrightText: 2006-2015 ARM Limited
+// SPDX-FileCopyrightText: 2016 Espressif Systems (Shanghai) PTE Ltd
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/sha/parallel_engine/sha.c.
+
+/// Who has which of the ESP32's hashing engines: every function `sha.c` exports. There are three, for SHA-1, SHA-256, and SHA-384 with SHA-512, and
+/// each works on one message at a time. But a block goes in and a hash comes out through one piece of memory, so those steps take turns.
+namespace sha;
+
+/// `esp_sha_type`.
+priv const SHA1: u32 = 0
+priv const SHA256: u32 = 1
+
+priv extern service Data {
+    /// `engine_states`: a semaphore for each engine, made when it is first used, which one who hashes has taken.
+    @c_static("blood_sha_engines", init: [0, 0, 0]) fn engines() -> std.ffi.MutPtr<u32>;
+    /// `engines_in_use`, and its spinlock.
+    @c_static("blood_sha_users", init: [0, 0xB33F_FFFF, 0]) fn users() -> std.ffi.MutPtr<u32>;
+    /// `memory_block_lock`.
+    @c_static("blood_sha_memory", init: [0xB33F_FFFF, 0]) fn memory() -> std.ffi.MutPtr<u32>;
+}
+priv extern service Os { fn new_queue(items: u32, bytes: u32, kind: u8) -> u32 = "xQueueGenericCreate"; }
+/// `queueQUEUE_TYPE_BINARY_SEMAPHORE`.
+priv const BINARY: u8 = 3
+/// `sha_hal.c`.
+priv extern service Hardware {
+    fn wait() = "sha_hal_wait_idle";
+    fn hash(kind: u32, block: u32, words: u32, is_first: bool) = "sha_hal_hash_block";
+    fn read(kind: u32, state: u32) = "sha_hal_read_digest";
+}
+priv extern service Own {
+    fn enter() = "esp_sha_lock_memory_block";
+    fn exit() = "esp_sha_unlock_memory_block";
+}
+
+@export("esp_sha_lock_memory_block")
+pub fn enter() { provide { Data, idf.Rtos } { idf.enter_from_task(Data.memory().raw().to_u32()) } }
+@export("esp_sha_unlock_memory_block")
+pub fn exit() { provide { Data, idf.Rtos } { idf.exit_from_task(Data.memory().raw().to_u32()) } }
+
+/// `sha_get_engine_state`: an engine's semaphore. Two tasks may both find that there is none. Then one's is kept.
+@inline(never) @overflow(wrap)
+priv fn engine_of(kind: u32) -> u32 needs { std.Unsafe, Data, Os, idf.Cpu, idf.Libc, idf.Semaphore } {
+    let at = Data.engines().raw().to_u32() + 4 * (if kind == SHA1 { 0 } else if kind == SHA256 { 1 } else { 2u32 })
+    if idf.reg_read(at) == 0 {
+        let new = Os.new_queue(1, 0, BINARY)
+        idf.check(new != 0, c"sha.c", 116, c"sha_get_engine_state", c"new_engine != NULL")
+        let _ = idf.give(new)
+        if !idf.exchange(at, 0, new) { idf.Semaphore.delete(new) }
+    }
+    idf.reg_read(at)
+}
+
+/// `esp_sha_lock_engine_common`: takes an engine, and starts the hardware's clock for the first one taken.
+@inline(never) @overflow(wrap)
+priv fn take(kind: u32, ticks: u32) -> bool needs { std.Unsafe, Data, Os, crypto_clock.Shared, idf.Cpu, idf.Libc, idf.Rtos, idf.Semaphore } {
+    if idf.Semaphore.take(engine_of(kind), ticks) == idf.FALSE { return false }
+    let users = Data.users().raw().to_u32()
+    idf.enter_from_task(users + 4)
+    if idf.load(users) == 0 { crypto_clock.start(crypto_clock.SHA, crypto_clock.SECURE_BOOT) }
+    let count = idf.load(users) + 1
+    idf.store(users, count)
+    idf.check(count <= 3, c"sha.c", 163, c"esp_sha_lock_engine_common", c"engines_in_use <= 3")
+    idf.exit_from_task(users + 4)
+    true
+}
+@export("esp_sha_try_lock_engine")
+pub fn try_lock(kind: u32) -> bool { provide { std.Unsafe, Data, Os, crypto_clock.Shared, idf.Cpu, idf.Libc, idf.Rtos, idf.Semaphore } { take(kind, 0) } }
+@export("esp_sha_lock_engine")
+pub fn lock(kind: u32) { provide { std.Unsafe, Data, Os, crypto_clock.Shared, idf.Cpu, idf.Libc, idf.Rtos, idf.Semaphore } { let _ = take(kind, idf.FOREVER) } }
+
+@export("esp_sha_unlock_engine")
+@overflow(wrap)
+pub fn unlock(kind: u32) {
+    provide { std.Unsafe, Data, Os, crypto_clock.Shared, idf.Cpu, idf.Libc, idf.Rtos, idf.Semaphore } {
+        let (engine, users) = (engine_of(kind), Data.users().raw().to_u32())
+        idf.enter_from_task(users + 4)
+        idf.store(users, idf.load(users) - 1)
+        if idf.load(users) == 0 { crypto_clock.stop(crypto_clock.SHA) }
+        idf.exit_from_task(users + 4)
+        let _ = idf.give(engine)
+    }
+}
+
+/// With assertions on, whoever uses an engine has to have taken it.
+@inline(always)
+priv fn check_taken(kind: u32, line: i32, func: std.ffi.CStr) needs { std.Unsafe, Data, Os, idf.Cpu, idf.Libc, idf.Semaphore } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 { idf.check(idf.Semaphore.count(engine_of(kind)) == 0, c"sha.c", line, func, c"uxSemaphoreGetCount(engine_state) == 0 && \"SHA engine should be locked\"") }
+}
+
+/// Reads the hash so far. The first wait is outside the lock, so that interrupts are off for as short as they can be.
+@export("esp_sha_read_digest_state")
+pub fn read(kind: u32, state: u32) {
+    provide { std.Unsafe, Data, Hardware, Os, Own, idf.Cpu, idf.Libc, idf.Semaphore } {
+        check_taken(kind, 197, c"esp_sha_read_digest_state")
+        Hardware.wait()
+        Own.enter()
+        Hardware.read(kind, state)
+        Own.exit()
+    }
+}
+/// Hashes one block, 64 bytes or, for SHA-384 and SHA-512, 128. [[read]], or the next block, waits for it.
+@export("esp_sha_block")
+pub fn hash(kind: u32, block: u32, is_first: bool) {
+    provide { std.Unsafe, Data, Hardware, Os, Own, idf.Cpu, idf.Libc, idf.Semaphore } {
+        check_taken(kind, 217, c"esp_sha_block")
+        Hardware.wait()
+        Own.enter()
+        Hardware.hash(kind, block, if kind <= SHA256 { 16 } else { 32 }, is_first)
+        Own.exit()
+    }
+}
+
+pub fn root() {}

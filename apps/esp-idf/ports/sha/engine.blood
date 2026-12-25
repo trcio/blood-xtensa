@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/sha/parallel_engine/esp_sha1.c, esp_sha256.c and esp_sha512.c.
+
+/// What the three hashes share. The ESP32 has an engine for each, which can take one message at a time: a second one is hashed in software. So
+/// each message's context says which it is, once its first block is there.
+namespace engine;
+
+/// `esp_mbedtls_sha1_mode` and its two like.
+pub const UNUSED: u32 = 0
+pub const HARDWARE: u32 = 1
+pub const SOFTWARE: u32 = 2
+
+/// `esp_sha_type`.
+pub const SHA1: u32 = 0
+pub const SHA256: u32 = 1
+pub const SHA384: u32 = 2
+pub const SHA512: u32 = 3
+
+/// `sha.c`.
+pub extern service Engine {
+    fn try_lock(kind: u32) -> bool = "esp_sha_try_lock_engine";
+    fn unlock(kind: u32) = "esp_sha_unlock_engine";
+    fn hash(kind: u32, block: u32, is_first: bool) = "esp_sha_block";
+    fn read(kind: u32, state: u32) = "esp_sha_read_digest_state";
+}
+
+/// A `0x80`, and zeros: what ends a message.
+pub extern service Data { @c_static("blood_sha_padding", init: [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], const: true) fn padding() -> std.ffi.Ptr<u32>; }
+
+/// A message's length in bits, high byte first: 8 bytes, or 16.
+@repr(C) @derive(Copy)
+pub struct Length { a: u32, b: u32, c: u32, d: u32 }
+
+@inline(always) @overflow(wrap)
+pub fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+pub fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// Four bytes of a message, which may start anywhere, high one first.
+@inline(always) @overflow(wrap)
+pub fn get_big(at: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at) << 24 | idf.load_u8(at + 1) << 16 | idf.load_u8(at + 2) << 8 | idf.load_u8(at + 3) }
+@inline(always) @overflow(wrap)
+pub fn set_big(at: u32, value: u32) needs { std.Unsafe } {
+    idf.store_u8(at, value >> 24)
+    idf.store_u8(at + 1, value >> 16)
+    idf.store_u8(at + 2, value >> 8)
+    idf.store_u8(at + 3, value)
+}
+
+/// `mbedtls_zeroize`: clears a context in a way no compiler leaves out.
+@inline(always) @overflow(wrap)
+pub fn wipe(at: u32, bytes: u32) needs { std.Unsafe } {
+    let next = at
+    while next != at + bytes {
+        idf.reg_write(next, 0)
+        next += 4
+    }
+}
+
+@inline(always)
+pub fn left(n: u32, by: u32) -> u32 { n << by | n >> (32 - by) }
+@inline(always)
+pub fn right(n: u32, by: u32) -> u32 { n >> by | n << (32 - by) }
