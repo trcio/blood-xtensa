@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/flash_ops.c.
+
+/// Which functions guard a flash operation, and which pins the flash is on: everything
+/// `components/spi_flash/flash_ops.c` exports on the ESP32.
+///
+/// The guards are read with the flash cache off, so `linker.lf` keeps them in RAM and the functions C marks
+/// `IRAM_ATTR` in IRAM.
+namespace flash_ops;
+
+/// `esp_mspi_io_t`: the write protect line, the chip select of an external RAM, and how many there are.
+priv const WP: u32 = 5
+priv const CS1: u32 = 6
+priv const IO_MAX: u32 = if sdkconfig.SPIRAM != 0 { 7 } else { 6 }
+
+/// `s_mspi_io_num_default`: the pins of the clock, Q, D, CS0, HD and WP, a byte each.
+priv const DEFAULT_PINS: u64 = 0x0A09_0B08_0706
+
+priv extern service Os {
+    /// `spi_flash_guard_funcs_t`: what starts and what ends an operation, with the scheduler and without.
+    @c_static("g_flash_guard_default_ops", init: ["spi_flash_disable_interrupts_caches_and_other_cpu", "spi_flash_enable_interrupts_caches_and_other_cpu"], const: true) fn default_ops() -> std.ffi.Ptr<u32>;
+    @c_static("g_flash_guard_no_os_ops", init: ["spi_flash_disable_interrupts_caches_and_other_cpu_no_os", "spi_flash_enable_interrupts_caches_no_os"], const: true) fn no_os_ops() -> std.ffi.Ptr<u32>;
+    /// `s_flash_guard_ops`: the one in use.
+    @c_static("blood_flash_guard", init: [0]) fn guard() -> std.ffi.MutPtr<u32>;
+    fn reserve(pins: u64) -> u64 = "esp_gpio_reserve";
+    fn psram_select_pin() -> u8 = "esp_psram_io_get_cs_io";
+    fn wp_pin() -> i32 = "bootloader_flash_get_wp_pin";
+    fn efuse_pins() -> u32 = "esp_rom_efuse_get_flash_gpio_info";
+}
+
+priv extern service Own { fn pin_of(io: u32) -> u8 = "esp_mspi_get_io"; }
+
+@export("spi_flash_guard_set")
+pub fn guard_set(funcs: u32) { provide { std.Unsafe, Os } { idf.store(Os.guard().raw().to_u32(), funcs) } }
+@export("spi_flash_guard_get")
+pub fn guard_get() -> u32 { provide { std.Unsafe, Os } { idf.load(Os.guard().raw().to_u32()) } }
+
+// Work for the octal flash of other chips.
+@export("esp_mspi_pin_init")
+pub fn pin_init() {}
+@export("spi_flash_init_chip_state")
+pub fn init_chip_state() -> i32 { idf.OK }
+@export("spi_flash_set_rom_required_regs")
+pub fn set_rom_required_regs() {}
+@export("esp_mspi_32bit_address_flash_feature_check")
+pub fn address_32bit_check() -> i32 { idf.OK }
+
+@export("esp_mspi_pin_reserve")
+@overflow(wrap)
+pub fn pin_reserve() {
+    provide { Os, Own } {
+        let pins: u64 = 0
+        for i in 0..IO_MAX {
+            let pin = Own.pin_of(i).to_u32()
+            // 64 and up is no pin.
+            if pin < 64 { pins |= 1u64 << pin }
+        }
+        let _ = Os.reserve(pins)
+    }
+}
+
+/// The pin a line of the flash is on: the one its default is, or the one burnt into the eFuses, where each of the
+/// first five has six bits.
+@export("esp_mspi_get_io")
+@overflow(wrap)
+pub fn pin_of(io: u32) -> u8 {
+    provide { Os, idf.Libc } {
+        if sdkconfig.SPIRAM != 0 && io == CS1 { return Os.psram_select_pin() }
+        idf.check(io <= WP, c"flash_ops.c", 247, c"esp_mspi_get_io", c"io <= ESP_MSPI_IO_WP")
+        // The eFuses have no room for this one: it comes from the header of the bootloader's image.
+        if io == WP { return Os.wp_pin().to_u8() }
+        let pins = Os.efuse_pins()
+        if pins == 0 { (DEFAULT_PINS >> (io * 8)).to_u8() } else if io < WP { (pins >> (io * 6) & 0x3F).to_u8() } else { 0 }
+    }
+}
+
+pub fn root() {}

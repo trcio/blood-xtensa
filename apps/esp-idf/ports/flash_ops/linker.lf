@@ -1,0 +1,12 @@
+# What flash_ops.c marks IRAM_ATTR and DRAM_ATTR: a flash operation goes through it, with the cache off.
+[mapping:blood_flash_ops]
+archive: libspi_flash.a
+entries:
+    flash_ops: g_flash_guard_default_ops (noflash)
+    flash_ops: g_flash_guard_no_os_ops (noflash)
+    flash_ops: spi_flash_guard_set (noflash)
+    flash_ops: spi_flash_guard_get (noflash)
+    flash_ops: esp_mspi_pin_init (noflash)
+    flash_ops: spi_flash_init_chip_state (noflash)
+    flash_ops: spi_flash_set_rom_required_regs (noflash)
+    flash_ops: esp_mspi_32bit_address_flash_feature_check (noflash)
