@@ -1,0 +1,5 @@
+if(NOT CONFIG_ESP_PHY_ENABLED OR NOT CONFIG_IDF_TARGET_ESP32)
+    message(STATUS "Blood: phy_override is for the ESP32's radio, so it stays out")
+    return()
+endif()
+blood_replace(COMPONENT esp_phy OBJECT phy_override SOURCES phy_override.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})

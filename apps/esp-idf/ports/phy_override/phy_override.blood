@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2021-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_phy/src/phy_override.c.
+
+/// Functions Espressif's radio library calls here instead of its own: every one `components/esp_phy/src/phy_override.c` exports, on the
+/// ESP32, which has no temperature sensor. The converter's power and the analog registers are shared with the rest of IDF.
+namespace phy_override;
+
+priv extern service Data {
+    /// `s_wifi_adc_xpd_flag`: whether the radio has the converter powered.
+    @c_static("blood_phy_has_converter", init: [0]) fn has_converter() -> std.ffi.MutPtr<u32>;
+}
+priv extern service Shared {
+    fn power_up() = "sar_periph_ctrl_pwdet_power_acquire";
+    fn power_down() = "sar_periph_ctrl_pwdet_power_release";
+    fn enter() = "regi2c_enter_critical";
+    fn exit() = "regi2c_exit_critical";
+}
+
+/// The app's link names this one, and with it come the others.
+@export("include_esp_phy_override")
+pub fn include() {}
+
+@export("set_xpd_sar")
+pub fn power_converter(is_on: bool) {
+    provide { std.Unsafe, Data, Shared } {
+        let (at, on) = (Data.has_converter().raw().to_u32(), if is_on { 1u32 } else { 0u32 })
+        if idf.load(at) == on { return }
+        idf.store(at, on)
+        if is_on { Shared.power_up() } else { Shared.power_down() }
+    }
+}
+
+@export("phy_i2c_enter_critical")
+pub fn enter() { provide { Shared } { Shared.enter() } }
+@export("phy_i2c_exit_critical")
+pub fn exit() { provide { Shared } { Shared.exit() } }
+
+@export("phy_set_pwdet_power")
+pub fn power_detector(is_on: bool) {}
+@export("phy_set_tsens_power")
+pub fn power_thermometer(is_on: bool) {}
+@export("phy_get_tsens_value")
+pub fn temperature() -> i16 { 0 }
+
+pub fn root() {}
