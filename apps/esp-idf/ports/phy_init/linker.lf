@@ -1,0 +1,9 @@
+# The functions phy_init.c marks IRAM_ATTR. esp_phy's own linker.lf names three more for CONFIG_ESP_WIFI_SLP_IRAM_OPT.
+[mapping:blood_phy_init]
+archive: libesp_phy.a
+entries:
+    phy_init: phy_enter_critical (noflash)
+    phy_init: phy_exit_critical (noflash)
+    phy_init: esp_phy_common_clock_enable (noflash)
+    phy_init: esp_phy_common_clock_disable (noflash)
+    phy_init: esp_wifi_bt_power_domain_on (noflash)

@@ -1,0 +1,2 @@
+/// `components/esp_phy/src/phy_init.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "phy_init", entry: "phy_init.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

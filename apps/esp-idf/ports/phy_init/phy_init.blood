@@ -1,0 +1,843 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_phy/src/phy_init.c.
+
+/// Turning the radio on and off, and the data it is set up with: every function `components/esp_phy/src/phy_init.c` exports on the ESP32.
+/// The first time on, Espressif's library calibrates the radio, from what NVS has of the last time if the configuration keeps it.
+namespace phy_init;
+
+/// `esp_phy_init_data_t`, and what it is stored as: "PHYINIT" and a 0 before and after.
+priv const DATA_BYTES: u32 = 128
+priv const MAGIC_BYTES: u32 = 8
+priv const STORED_BYTES: u32 = 144
+priv const MAGIC_LOW: u32 = 0x4959_4850
+priv const MAGIC_HIGH: u32 = 0x0054_494E
+/// In the data: five powers to send with, whether there is more than one set, and whose rules this one keeps to.
+priv const POWERS: u32 = 44
+priv const POWER_COUNT: u32 = 5
+priv const LEAST_POWER: u32 = if sdkconfig.ESP_PHY_MAX_TX_POWER * 4 > 52 { 52 } else { sdkconfig.ESP_PHY_MAX_TX_POWER * 4 }
+priv const HAS_MORE: u32 = 125
+priv const RULES: u32 = 126
+
+/// `phy_control_info_data_t`, before the sets for all countries: its CRC, theirs, what they are made with, and how many there are.
+priv const SETS_CRC: u32 = 4
+priv const ALGORITHM: u32 = 8
+priv const COUNT: u32 = 10
+priv const CONTROL_BYTES: u32 = 32
+priv const CRC32: u32 = 1
+
+/// `esp_phy_calibration_data_t`: a version, the chip's MAC address, and the library's own.
+priv const CALIBRATION_BYTES: u32 = 1904
+priv const CALIBRATION_MAC: u32 = 4
+/// `esp_phy_calibration_mode_t`, and `ESP_CAL_DATA_CHECK_FAIL`.
+priv const NO_CALIBRATION: u32 = 1
+priv const FULL_CALIBRATION: u32 = 2
+priv const CALIBRATION_IS_OLD: i32 = 1
+
+/// `esp_partition_t`, and the kind of the one with the radio's data.
+priv const PARTITION_ADDRESS: u32 = 12
+priv const PARTITION_SIZE: u32 = 16
+priv const PARTITION_KIND: u32 = 1
+
+/// Errors, `RESET_REASON_CORE_DEEP_SLEEP` and `ESP_RST_BROWNOUT`.
+priv const FAIL: i32 = -1
+priv const INVALID_SIZE: i32 = 0x104
+priv const NVS_NOT_READY: i32 = 0x1101
+priv const FROM_DEEP_SLEEP: i32 = 5
+priv const FROM_BROWNOUT: i32 = 9
+
+/// Registers of the power domain Wi-Fi and Bluetooth share, and `MODEM_RESET_FIELD_WHEN_PU`.
+priv const POWER_CONTROL: u32 = 0x3FF4_8084
+priv const FORCE_OFF: u32 = 1 << 17
+priv const ISOLATION: u32 = 0x3FF4_8088
+priv const FORCE_ISOLATION: u32 = 1 << 28
+priv const RESETS: u32 = 0x3FF0_00D0
+priv const MODEM_RESETS: u32 = 0x21D
+
+priv const HAS_PARTITION: bool = sdkconfig.ESP_PHY_INIT_DATA_IN_PARTITION != 0
+priv const HAS_SETS: bool = sdkconfig.ESP_PHY_MULTIPLE_INIT_DATA_BIN != 0
+priv const IS_EMBEDDED: bool = sdkconfig.ESP_PHY_MULTIPLE_INIT_DATA_BIN_EMBED != 0
+priv const KEEPS_CALIBRATION: bool = sdkconfig.ESP_PHY_CALIBRATION_AND_DATA_STORAGE != 0
+priv const COUNTS_TIME: bool = sdkconfig.ESP_PHY_RECORD_USED_TIME != 0
+
+/// Six bytes of a MAC address, in two words.
+@repr(C) @derive(Copy)
+pub struct Mac { low: u32, high: u32 }
+
+priv extern service Data {
+    /// `s_phy_access_lock`, whether the radio is calibrated, and when the clock was turned off, the low 32 bits, or 0.
+    @c_static("blood_phy_radio", init: [0, 0, 0]) fn radio() -> std.ffi.MutPtr<u32>;
+    /// `s_phy_rf_en_ts`: when the radio was turned on.
+    @c_static("blood_phy_on_since", init: [0, 0]) fn on_since() -> std.ffi.MutPtr<u32>;
+    /// `s_wifi_bt_pd_controller`: how many have the domain powered, and a lock.
+    @c_static("blood_phy_domain", init: [0, 0]) fn domain() -> std.ffi.MutPtr<u32>;
+    /// `s_phy_int_mux`, for the library, whose interrupts take it.
+    @c_static("blood_phy_mux", init: [0xB33F_FFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    /// `s_phy_rf_used_info`: for each user, how long it has had the radio on, and when that last began and ended, 64 bits each.
+    @c_static("blood_phy_used", init: [0; 18]) fn used() -> std.ffi.MutPtr<u32>;
+    /// Whether there are sets, the rules last asked for, those in force, and the country, two characters.
+    @c_static("blood_phy_rules", init: [0, 0, 0, 0]) fn rules() -> std.ffi.MutPtr<u32>;
+    /// `s_country_code_map_type_table`: two characters, then a `phy_init_data_type_t`.
+    @c_static("blood_phy_countries", init: [
+        0x00_3130, 0x03_5441, 0x08_5541, 0x03_4542, 0x03_4742, 0x09_5242, 0x0A_4143, 0x03_4843, 0x01_4E43,
+        0x03_5943, 0x03_5A43, 0x03_4544, 0x03_4B44, 0x03_4545, 0x03_5345, 0x03_4946, 0x03_5246, 0x03_4247,
+        0x03_5247, 0x0C_4B48, 0x03_5248, 0x03_5548, 0x03_4549, 0x0B_4E49, 0x03_5349, 0x03_5449, 0x06_504A,
+        0x05_524B, 0x03_494C, 0x03_544C, 0x03_554C, 0x03_564C, 0x03_544D, 0x0D_584D, 0x03_4C4E, 0x03_4F4E,
+        0x0E_5A4E, 0x03_4C50, 0x03_5450, 0x03_4F52, 0x03_4553, 0x03_4953, 0x03_4B53, 0x04_5754, 0x02_5355
+    ], const: true) fn countries() -> std.ffi.Ptr<u32>;
+    /// `s_phy_type`: the rules' names, eight bytes each.
+    @c_static("blood_phy_rule_names", init: [
+        0x4146_4544, 0x0054_4C55, 0x4352_5253, 0x0000_0000, 0x0043_4346, 0x0000_0000, 0x0000_4543, 0x0000_0000, 0x0043_434E, 0x0000_0000,
+        0x0043_434B, 0x0000_0000, 0x0043_494D, 0x0000_0000, 0x0000_4349, 0x0000_0000, 0x414D_4341, 0x0000_0000, 0x5441_4E41, 0x0000_4C45,
+        0x4445_5349, 0x0000_0000, 0x0043_5057, 0x0000_0000, 0x4143_464F, 0x0000_0000, 0x5445_4649, 0x0000_4C45, 0x004D_4352, 0x0000_0000
+    ], const: true) fn rule_names() -> std.ffi.Ptr<u32>;
+    /// Defined in `wifi_init.c`, and in `phy_init_data.c`.
+    @c_symbol("s_wifi_mac_time_update_cb") fn on_time() -> std.ffi.Ptr<u32>;
+    @c_symbol("phy_init_data") fn built_in() -> std.ffi.Ptr<u32>;
+    @c_symbol("_binary_phy_multiple_init_data_bin_start") fn embedded() -> std.ffi.Ptr<u32>;
+    @c_symbol("phy_close_rf") fn close_radio() -> std.ffi.CFn<u64>;
+}
+priv const LOCK: u32 = 0
+priv const IS_CALIBRATED: u32 = 4
+priv const OFF_SINCE: u32 = 8
+priv const R_HAS_SETS: u32 = 0
+priv const R_ASKED: u32 = 4
+priv const R_IN_FORCE: u32 = 8
+priv const R_COUNTRY: u32 = 12
+priv const COUNTRY_COUNT: u32 = 45
+priv const DEFAULT_RULES: u32 = 0
+
+priv extern service Os {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn now() -> i64 = "esp_timer_get_time";
+    fn wait(micros: u32) = "esp_rom_delay_us";
+    fn reset_reason(core: i32) -> i32 = "esp_rom_get_reset_reason";
+    fn last_reset() -> i32 = "esp_reset_reason";
+    fn read_dport(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn crc32(crc: u32, data: u32, bytes: u32) -> u32 = "esp_rom_crc32_le";
+    fn chip_mac(mut out: Mac) -> i32 = "esp_efuse_mac_get_default";
+    fn before_deep_sleep(f: u32) -> i32 = "esp_deep_sleep_register_phy_hook";
+}
+/// The clock Wi-Fi and Bluetooth share.
+priv extern service Clock {
+    fn on() = "wifi_bt_common_module_enable";
+    fn off() = "wifi_bt_common_module_disable";
+}
+/// Espressif's radio library.
+priv extern service Radio {
+    fn version() -> u32 = "get_phy_version_str";
+    fn start(data: u32, calibration: u32, mode: u32) -> i32 = "register_chipv7_phy";
+    fn calibration_version() -> u32 = "phy_get_rf_cal_version";
+    fn wake() = "phy_wakeup_init";
+    fn close() = "phy_close_rf";
+    fn improve_11b(is_on: bool) = "phy_improve_rx_special";
+    fn prefer_bluetooth() = "coex_bt_high_prio";
+    fn use_data(data: u32) -> i32 = "esp_phy_apply_phy_init_data";
+}
+/// `phy_common.c`.
+priv extern service Common {
+    fn users() -> u32 = "phy_get_modem_flag";
+    fn add_user(user: u32) = "phy_set_modem_flag";
+    fn remove_user(user: u32) = "phy_clr_modem_flag";
+    fn has_new_antennas() -> bool = "phy_ant_need_update";
+    fn set_antennas() = "phy_ant_update";
+    fn antennas_are_set() = "phy_ant_clr_update_flag";
+}
+/// This file's own, by C's names.
+priv extern service Own {
+    fn calibrate() = "esp_phy_load_cal_and_init";
+    fn data() -> u32 = "esp_phy_get_init_data";
+    fn release_data(data: u32) = "esp_phy_release_init_data";
+    fn load(out: u32) -> i32 = "esp_phy_load_cal_data_from_nvs";
+    fn save(calibration: u32) -> i32 = "esp_phy_store_cal_data_to_nvs";
+    fn use_rules(rules: u32) -> i32 = "esp_phy_update_init_data";
+}
+priv extern service Flash {
+    fn find(kind: u32, subkind: u32, label: u32) -> u32 = "esp_partition_find_first";
+    fn read(partition: u32, from: u32, out: u32, bytes: u32) -> i32 = "esp_partition_read";
+    fn erase(partition: u32, from: u32, bytes: u32) -> i32 = "esp_partition_erase_range";
+    fn write(partition: u32, to: u32, data: u32, bytes: u32) -> i32 = "esp_partition_write";
+}
+priv extern service Nvs {
+    fn open(space: std.ffi.CStr, may_write: u32, mut handle: u32) -> i32 = "nvs_open";
+    fn close(handle: u32) = "nvs_close";
+    fn number(handle: u32, key: std.ffi.CStr, mut out: u32) -> i32 = "nvs_get_u32";
+    fn set_number(handle: u32, key: std.ffi.CStr, n: u32) -> i32 = "nvs_set_u32";
+    fn mac(handle: u32, key: std.ffi.CStr, mut out: Mac, mut bytes: u32) -> i32 = "nvs_get_blob";
+    fn set_mac(handle: u32, key: std.ffi.CStr, mac: Mac, bytes: u32) -> i32 = "nvs_set_blob";
+    fn blob(handle: u32, key: std.ffi.CStr, out: u32, mut bytes: u32) -> i32 = "nvs_get_blob";
+    fn set_blob(handle: u32, key: std.ffi.CStr, data: u32, bytes: u32) -> i32 = "nvs_set_blob";
+    fn erase_all(handle: u32) -> i32 = "nvs_erase_all";
+    fn commit(handle: u32) -> i32 = "nvs_commit";
+}
+priv extern service Call { @indirect fn on_time(f: u64, micros: u32); }
+
+// The log.
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const WARN: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN
+priv const INFO: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+priv const VERBOSE: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE
+priv extern service Out {
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, n: u32) = "esp_log_write";
+    fn code(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, code: i32) = "esp_log_write";
+    fn formats(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, ours: u32, theirs: u32) = "esp_log_write";
+    fn names(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32) = "esp_log_write";
+    fn country(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, name: u32) = "esp_log_write";
+    fn macs(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32, a5: u32, b0: u32, b1: u32, b2: u32, b3: u32, b4: u32, b5: u32) = "esp_log_write";
+}
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"phy_init", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"phy_init", text) }
+}
+@inline(always)
+priv fn info(text: std.ffi.CStr) needs { idf.Log } {
+    if INFO { idf.Log.text(idf.INFO, c"phy_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), c"phy_init", text) }
+}
+@inline(always)
+priv fn warn(text: std.ffi.CStr) needs { idf.Log } {
+    if WARN { idf.Log.text(idf.WARN, c"phy_init", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"phy_init", text) }
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if DEBUG { idf.Log.text(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"phy_init", text) }
+}
+/// A line that ends in an error's number.
+@inline(always)
+priv fn error_code(format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) needs { Out, idf.Log } {
+    if ERROR { note_code(if COLORS { colored } else { format }, code) }
+}
+@inline(always) @overflow(wrap)
+priv fn note_code(format: std.ffi.CStr, code: i32) needs { Out, idf.Log } { Out.number(idf.ERROR, c"phy_init", format, idf.Log.timestamp(), c"phy_init", code.to_u32()) }
+/// The same with the function's name before it.
+@inline(always)
+priv fn error_in(func: std.ffi.CStr, format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) needs { Out, idf.Log } {
+    if ERROR { Out.code(idf.ERROR, c"phy_init", if COLORS { colored } else { format }, idf.Log.timestamp(), c"phy_init", func, code) }
+}
+@inline(always)
+priv fn debug_in(func: std.ffi.CStr, format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) needs { Out, idf.Log } {
+    if DEBUG { Out.code(idf.DEBUG, c"phy_init", if COLORS { colored } else { format }, idf.Log.timestamp(), c"phy_init", func, code) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn byte(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field) }
+@inline(always)
+priv fn radio() -> u32 needs { Data } { Data.radio().raw().to_u32() }
+
+// How long each user has had the radio on, for `CONFIG_ESP_PHY_RECORD_USED_TIME`.
+
+priv const TOTAL: u32 = 0
+priv const BEGUN: u32 = 8
+priv const ENDED: u32 = 16
+/// Where a user's times are, for one bit out of three, or 0.
+@inline(always) @overflow(wrap)
+priv fn times_of(user: u32) -> u32 needs { Data } {
+    let n = if user == 1 { 0u32 } else if user == 2 { 1u32 } else if user == 4 { 2u32 } else { return 0 }
+    Data.used().raw().to_u32() + 24 * n
+}
+@inline(always) @overflow(wrap)
+priv fn record(user: u32, is_on: bool) needs { std.Unsafe, Data, Os } {
+    let times = times_of(user)
+    if times == 0 { return }
+    let now = Os.now()
+    if is_on { idf.store_i64(times + BEGUN, now) } else {
+        idf.store_i64(times + ENDED, now)
+        idf.store_i64(times + TOTAL, idf.load_i64(times + TOTAL) + now - idf.load_i64(times + BEGUN))
+    }
+}
+
+@export("phy_query_used_time")
+@overflow(wrap)
+pub fn time_used(out: u32, user: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        let times = times_of(user)
+        if times == 0 { return idf.INVALID_ARG }
+        Os.lock(radio())
+        let (total, begun) = (idf.load_i64(times + TOTAL), idf.load_i64(times + BEGUN))
+        // One that has begun later than it ended is still on.
+        idf.store_i64(out, if idf.load_i64(times + ENDED) < begun { total + Os.now() - begun } else { total })
+        Os.unlock(radio())
+        idf.OK
+    }
+}
+@export("phy_clear_used_time")
+@overflow(wrap)
+pub fn forget_time(user: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        let times = times_of(user)
+        if times == 0 { return idf.INVALID_ARG }
+        Os.lock(radio())
+        let ended = idf.load_i64(times + ENDED)
+        idf.store_i64(times + BEGUN, if idf.load_i64(times + BEGUN) > ended { Os.now() } else { ended })
+        idf.store_i64(times + TOTAL, 0)
+        Os.unlock(radio())
+        idf.OK
+    }
+}
+
+// What the library and the wireless stacks call.
+
+/// Interrupts take this lock too, with the flash cache off. The answer goes back to [[exit]], and nobody looks at it.
+@export("phy_enter_critical")
+pub fn enter() -> u32 {
+    provide { Data, idf.Rtos } {
+        idf.enter(Data.mux().raw().to_u32())
+        0
+    }
+}
+@export("phy_exit_critical")
+pub fn exit(level: u32) { provide { Data, idf.Rtos } { idf.exit(Data.mux().raw().to_u32()) } }
+
+@export("esp_phy_rf_get_on_ts")
+pub fn on_since() -> i64 { provide { std.Unsafe, Data } { idf.load_i64(Data.on_since().raw().to_u32()) } }
+@export("phy_get_lock")
+pub fn lock() -> u32 { provide { std.Unsafe, Data } { idf.load(radio()) } }
+
+@export("esp_phy_common_clock_enable")
+pub fn clock_on() { provide { Clock } { Clock.on() } }
+@export("esp_phy_common_clock_disable")
+pub fn clock_off() { provide { Clock } { Clock.off() } }
+
+// The radio.
+
+/// Turns the radio on for `user`, if nobody has. Wi-Fi's time stands still while the clock is off, so it is told for how long that was.
+@export("esp_phy_enable")
+@overflow(wrap)
+pub fn turn_on(user: u32) {
+    provide { std.Unsafe, Data, Os, Clock, Radio, Common, Own } {
+        Os.lock(radio())
+        if Common.users() == 0 {
+            let now = Os.now()
+            idf.store_i64(Data.on_since().raw().to_u32(), now)
+            let off = get(radio(), OFF_SINCE)
+            if off != 0 {
+                let f = Data.on_time().read_unchecked()
+                if f != 0 { provide { Call } { Call.on_time(f.to_u64(), now.to_u32() - off) } }
+                set(radio(), OFF_SINCE, 0)
+            }
+            Clock.on()
+            if get(radio(), IS_CALIBRATED) == 0 {
+                Own.calibrate()
+                set(radio(), IS_CALIBRATED, 1)
+            } else {
+                Radio.wake()
+                if sdkconfig.ESP_PHY_IMPROVE_RX_11B != 0 { Radio.improve_11b(true) }
+            }
+            Radio.prefer_bluetooth()
+            if Common.has_new_antennas() {
+                Common.set_antennas()
+                Common.antennas_are_set()
+            }
+        }
+        Common.add_user(user)
+        if COUNTS_TIME { record(user, true) }
+        Os.unlock(radio())
+    }
+}
+
+@export("esp_phy_disable")
+@overflow(wrap)
+pub fn turn_off(user: u32) {
+    provide { std.Unsafe, Data, Os, Clock, Radio, Common } {
+        Os.lock(radio())
+        if COUNTS_TIME { record(user, false) }
+        Common.remove_user(user)
+        if Common.users() == 0 {
+            Radio.close()
+            set(radio(), OFF_SINCE, Os.now().to_u32())
+            Clock.off()
+        }
+        Os.unlock(radio())
+    }
+}
+
+/// `esp_wifi_bt_power_domain_on`, and `esp_wifi_power_domain_on` by an alias. The radio is reset between power and signals.
+@export("esp_wifi_bt_power_domain_on")
+@overflow(wrap)
+pub fn power_up() {
+    provide { std.Unsafe, Data, Os, Clock } {
+        let domain = Data.domain().raw().to_u32()
+        Os.lock(domain + 4)
+        let users = idf.load(domain)
+        idf.store(domain, users + 1)
+        if users == 0 {
+            idf.reg_clear(POWER_CONTROL, FORCE_OFF)
+            Os.wait(10)
+            Clock.on()
+            idf.reg_write(RESETS, Os.read_dport(RESETS) | MODEM_RESETS)
+            idf.reg_write(RESETS, Os.read_dport(RESETS) & ~MODEM_RESETS)
+            idf.reg_clear(ISOLATION, FORCE_ISOLATION)
+            Clock.off()
+        }
+        Os.unlock(domain + 4)
+    }
+}
+@export("esp_wifi_bt_power_domain_off")
+@overflow(wrap)
+pub fn power_down() {
+    provide { std.Unsafe, Data, Os } {
+        let domain = Data.domain().raw().to_u32()
+        Os.lock(domain + 4)
+        idf.store(domain, idf.load(domain) - 1)
+        if idf.load(domain) == 0 {
+            idf.reg_set(ISOLATION, FORCE_ISOLATION)
+            idf.reg_set(POWER_CONTROL, FORCE_OFF)
+        }
+        Os.unlock(domain + 4)
+    }
+}
+
+/// Nothing on the ESP32, whose radio keeps its registers.
+@export("esp_phy_modem_init")
+pub fn start_modem() {}
+@export("esp_phy_modem_deinit")
+pub fn stop_modem() {}
+
+// The data the radio is set up with: in the app, or in a partition, where there may be a set for each country's rules.
+
+@inline(always) @overflow(wrap)
+priv fn is_marked(stored: u32) -> bool needs { std.Unsafe } {
+    let end = stored + STORED_BYTES - MAGIC_BYTES
+    idf.load(stored) == MAGIC_LOW && get(stored, 4) == MAGIC_HIGH && idf.load(end) == MAGIC_LOW && get(end, 4) == MAGIC_HIGH
+}
+@inline(always) @overflow(wrap)
+priv fn mark(at: u32) needs { std.Unsafe } {
+    idf.store(at, MAGIC_LOW)
+    idf.store(at + 4, MAGIC_HIGH)
+}
+@inline(always)
+priv fn partition() -> u32 needs { Flash } { Flash.find(PARTITION_KIND, PARTITION_KIND, 0) }
+
+/// `CONFIG_ESP_PHY_DEFAULT_INIT_IF_INVALID`: puts the app's data in place of what the partition has.
+@inline(always) @overflow(wrap)
+priv fn restore(partition: u32, stored: u32) -> bool needs { std.Unsafe, Data, Flash, Out, idf.Libc, idf.Log } {
+    mark(stored)
+    let _ = idf.Libc.copy(stored + MAGIC_BYTES, Data.built_in().raw().to_u32(), DATA_BYTES)
+    mark(stored + MAGIC_BYTES + DATA_BYTES)
+    let code = Flash.erase(partition, 0, get(partition, PARTITION_SIZE))
+    if code != idf.OK {
+        error_code(c"E (%lu) %s: failed to erase partition (0x%x)!\n", c"\u{1b}[0;31mE (%lu) %s: failed to erase partition (0x%x)!\u{1b}[0m\n", code)
+        return false
+    }
+    code = Flash.write(partition, 0, stored, STORED_BYTES)
+    if code != idf.OK {
+        error_code(c"E (%lu) %s: failed to write default PHY data partition (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: failed to write default PHY data partition (0x%x)\u{1b}[0m\n", code)
+        return false
+    }
+    true
+}
+
+/// Reads the partition, or the copy in the app, into memory of its own: its address, or 0.
+@inline(always)
+priv fn read_stored() -> u32 needs { std.Unsafe, Data, Flash, Out, idf.Libc, idf.Log } {
+    let partition = if IS_EMBEDDED { 0 } else { partition() }
+    if !IS_EMBEDDED {
+        if partition == 0 {
+            error(c"PHY data partition not found")
+            return 0
+        }
+        if DEBUG { Out.number(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: loading PHY init data from partition at offset 0x%lx\u{1b}[0m\n" } else { c"D (%lu) %s: loading PHY init data from partition at offset 0x%lx\n" }, idf.Log.timestamp(), c"phy_init", get(partition, PARTITION_ADDRESS)) }
+    }
+    let stored = idf.Libc.malloc(STORED_BYTES)
+    if stored == 0 {
+        error(if IS_EMBEDDED { c"failed to allocate memory for updated country code PHY init data" } else { c"failed to allocate memory for PHY init data" })
+        return 0
+    }
+    if IS_EMBEDDED {
+        let _ = idf.Libc.copy(stored, Data.embedded().raw().to_u32(), STORED_BYTES)
+        info(c"loading embedded multiple PHY init data")
+        if is_marked(stored) { return stored }
+        error(c"failed to validate embedded PHY init data")
+    } else {
+        let code = Flash.read(partition, 0, stored, STORED_BYTES)
+        if code != idf.OK { error_code(c"E (%lu) %s: failed to read PHY data partition (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: failed to read PHY data partition (0x%x)\u{1b}[0m\n", code) }
+        else if is_marked(stored) { return stored }
+        else if sdkconfig.ESP_PHY_DEFAULT_INIT_IF_INVALID == 0 { error(c"failed to validate PHY data partition") } else {
+            error(c"failed to validate PHY data partition, restoring default data into flash...")
+            if restore(partition, stored) { return stored }
+        }
+    }
+    idf.Libc.free(stored)
+    0
+}
+
+@export("esp_phy_get_init_data")
+@overflow(wrap)
+pub fn data() -> u32 {
+    provide { std.Unsafe, Data, Flash, Out, idf.Libc, idf.Log } {
+        if !HAS_PARTITION {
+            debug(c"loading PHY init data from application binary")
+            return Data.built_in().raw().to_u32()
+        }
+        let stored = read_stored()
+        if stored == 0 { return 0 }
+        if HAS_SETS {
+            if byte(stored, MAGIC_BYTES + HAS_MORE) != 0 {
+                set(Data.rules().raw().to_u32(), R_HAS_SETS, 1)
+                info(c"Support multiple PHY init data bins")
+            } else { warn(c"Does not support multiple PHY init data bins") }
+        }
+        debug(c"PHY data partition validated")
+        stored + MAGIC_BYTES
+    }
+}
+@export("esp_phy_release_init_data")
+@overflow(wrap)
+pub fn release_data(data: u32) { if HAS_PARTITION { provide { idf.Libc } { idf.Libc.free(data - MAGIC_BYTES) } } }
+
+// The last calibration, in NVS: it is good for the same chip and the same library.
+
+@export("esp_phy_load_cal_data_from_nvs")
+pub fn load(out: u32) -> i32 {
+    provide { std.Unsafe, Os, Radio, Nvs, Out, idf.Libc, idf.Log } {
+        let handle: u32 = 0
+        let code = Nvs.open(c"phy", 0, mut handle)
+        if code == NVS_NOT_READY {
+            if ERROR { idf.Log.text(idf.ERROR, c"phy_init", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s: NVS has not been initialized. Call nvs_flash_init before starting WiFi/BT.\u{1b}[0m\n" } else { c"E (%lu) %s: %s: NVS has not been initialized. Call nvs_flash_init before starting WiFi/BT.\n" }, idf.Log.timestamp(), c"phy_init", c"esp_phy_load_cal_data_from_nvs") }
+            return code
+        }
+        if code != idf.OK {
+            debug_in(c"esp_phy_load_cal_data_from_nvs", c"D (%lu) %s: %s: failed to open NVS namespace (0x%x)\n", c"D (%lu) %s: %s: failed to open NVS namespace (0x%x)\u{1b}[0m\n", code)
+            return code
+        }
+        code = load_from(handle, out)
+        Nvs.close(handle)
+        code
+    }
+}
+
+/// `phy_get_rf_cal_version() & (~BIT(16))`.
+@inline(always)
+priv fn calibration_version() -> u32 needs { Radio, Out, idf.Log } {
+    let version = Radio.calibration_version() & ~0x1_0000u32
+    if VERBOSE { Out.number(idf.VERBOSE, c"phy_init", if COLORS { c"V (%lu) %s: phy_get_rf_cal_version: %ld\u{1b}[0m\n" } else { c"V (%lu) %s: phy_get_rf_cal_version: %ld\n" }, idf.Log.timestamp(), c"phy_init", version) }
+    version
+}
+
+/// `load_cal_data_from_nvs_handle`.
+@inline(never)
+priv fn load_from(handle: u32, out: u32) -> i32 needs { std.Unsafe, Os, Radio, Nvs, Out, idf.Libc, idf.Log } {
+    let theirs: u32 = 0
+    let code = Nvs.number(handle, c"cal_version", mut theirs)
+    if code != idf.OK {
+        debug_in(c"load_cal_data_from_nvs_handle", c"D (%lu) %s: %s: failed to get cal_version (0x%x)\n", c"D (%lu) %s: %s: failed to get cal_version (0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    let ours = calibration_version()
+    if theirs != ours {
+        if DEBUG { Out.formats(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: %s: expected calibration data format %ld, found %ld\u{1b}[0m\n" } else { c"D (%lu) %s: %s: expected calibration data format %ld, found %ld\n" }, idf.Log.timestamp(), c"phy_init", c"load_cal_data_from_nvs_handle", ours, theirs) }
+        return FAIL
+    }
+    let (mac, chip, bytes) = (Mac { low: 0, high: 0 }, Mac { low: 0, high: 0 }, 6u32)
+    code = Nvs.mac(handle, c"cal_mac", mut mac, mut bytes)
+    if code != idf.OK {
+        debug_in(c"load_cal_data_from_nvs_handle", c"D (%lu) %s: %s: failed to get cal_mac (0x%x)\n", c"D (%lu) %s: %s: failed to get cal_mac (0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    if bytes != 6 {
+        if DEBUG { Out.formats(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: %s: invalid length of cal_mac (%d)\u{1b}[0m\n" } else { c"D (%lu) %s: %s: invalid length of cal_mac (%d)\n" }, idf.Log.timestamp(), c"phy_init", c"load_cal_data_from_nvs_handle", bytes, 0) }
+        return INVALID_SIZE
+    }
+    idf.check_error(Os.chip_mac(mut chip), c"phy_init.c", 763, c"load_cal_data_from_nvs_handle", c"esp_efuse_mac_get_default(sta_mac)")
+    if mac.low != chip.low || (mac.high ^ chip.high) & 0xFFFF != 0 {
+        if ERROR {
+            Out.macs(
+                idf.ERROR, c"phy_init", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s: calibration data MAC check failed: expected %02x:%02x:%02x:%02x:%02x:%02x, found %02x:%02x:%02x:%02x:%02x:%02x\u{1b}[0m\n" } else { c"E (%lu) %s: %s: calibration data MAC check failed: expected %02x:%02x:%02x:%02x:%02x:%02x, found %02x:%02x:%02x:%02x:%02x:%02x\n" },
+                idf.Log.timestamp(), c"phy_init", c"load_cal_data_from_nvs_handle",
+                chip.low & 255, chip.low >> 8 & 255, chip.low >> 16 & 255, chip.low >> 24, chip.high & 255, chip.high >> 8 & 255,
+                mac.low & 255, mac.low >> 8 & 255, mac.low >> 16 & 255, mac.low >> 24, mac.high & 255, mac.high >> 8 & 255,
+            )
+        }
+        return FAIL
+    }
+    bytes = CALIBRATION_BYTES
+    code = Nvs.blob(handle, c"cal_data", out, mut bytes)
+    if code != idf.OK {
+        error_in(c"load_cal_data_from_nvs_handle", c"E (%lu) %s: %s: failed to get cal_data(0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: failed to get cal_data(0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    if bytes == CALIBRATION_BYTES { return idf.OK }
+    if DEBUG { Out.formats(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: %s: invalid length of cal_data (%d)\u{1b}[0m\n" } else { c"D (%lu) %s: %s: invalid length of cal_data (%d)\n" }, idf.Log.timestamp(), c"phy_init", c"load_cal_data_from_nvs_handle", bytes, 0) }
+    INVALID_SIZE
+}
+
+@export("esp_phy_store_cal_data_to_nvs")
+pub fn save(calibration: u32) -> i32 {
+    provide { std.Unsafe, Os, Radio, Nvs, Out, idf.Libc, idf.Log } {
+        let handle: u32 = 0
+        let code = Nvs.open(c"phy", 1, mut handle)
+        if code != idf.OK {
+            debug_in(c"esp_phy_store_cal_data_to_nvs", c"D (%lu) %s: %s: failed to open NVS namespace (0x%x)\n", c"D (%lu) %s: %s: failed to open NVS namespace (0x%x)\u{1b}[0m\n", code)
+            return code
+        }
+        code = save_to(handle, calibration)
+        Nvs.close(handle)
+        code
+    }
+}
+/// `store_cal_data_to_nvs_handle`. The version goes last, so that a save cut short is no calibration.
+@inline(never)
+priv fn save_to(handle: u32, calibration: u32) -> i32 needs { Os, Radio, Nvs, Out, idf.Libc, idf.Log } {
+    let code = Nvs.set_blob(handle, c"cal_data", calibration, CALIBRATION_BYTES)
+    if code != idf.OK {
+        error_in(c"store_cal_data_to_nvs_handle", c"E (%lu) %s: %s: store calibration data failed(0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: store calibration data failed(0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    let mac = Mac { low: 0, high: 0 }
+    idf.check_error(Os.chip_mac(mut mac), c"phy_init.c", 795, c"store_cal_data_to_nvs_handle", c"esp_efuse_mac_get_default(sta_mac)")
+    code = Nvs.set_mac(handle, c"cal_mac", mac, 6)
+    if code != idf.OK {
+        error_in(c"store_cal_data_to_nvs_handle", c"E (%lu) %s: %s: store calibration mac failed(0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: store calibration mac failed(0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    code = Nvs.set_number(handle, c"cal_version", calibration_version())
+    if code != idf.OK {
+        error_in(c"store_cal_data_to_nvs_handle", c"E (%lu) %s: %s: store calibration version failed(0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: store calibration version failed(0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    code = Nvs.commit(handle)
+    if code != idf.OK { error_in(c"store_cal_data_to_nvs_handle", c"E (%lu) %s: %s: store calibration nvs commit failed(0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: store calibration nvs commit failed(0x%x)\u{1b}[0m\n", code) }
+    code
+}
+
+@export("esp_phy_erase_cal_data_in_nvs")
+pub fn erase() -> i32 {
+    provide { Nvs, Out, idf.Log } {
+        let handle: u32 = 0
+        let code = Nvs.open(c"phy", 1, mut handle)
+        if code != idf.OK {
+            error_in(c"esp_phy_erase_cal_data_in_nvs", c"E (%lu) %s: %s: failed to open NVS phy namespace (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: failed to open NVS phy namespace (0x%x)\u{1b}[0m\n", code)
+            return code
+        }
+        code = Nvs.erase_all(handle)
+        if code != idf.OK { error_in(c"esp_phy_erase_cal_data_in_nvs", c"E (%lu) %s: %s: failed to erase NVS phy namespace (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: failed to erase NVS phy namespace (0x%x)\u{1b}[0m\n", code) } else {
+            code = Nvs.commit(handle)
+            if code != idf.OK { error_in(c"esp_phy_erase_cal_data_in_nvs", c"E (%lu) %s: %s: failed to commit NVS phy namespace (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: %s: failed to commit NVS phy namespace (0x%x)\u{1b}[0m\n", code) }
+        }
+        Nvs.close(handle)
+        code
+    }
+}
+
+// The first time on.
+
+/// Memory the radio can't be started without.
+@inline(always)
+priv fn need(at: u32, text: std.ffi.CStr) needs { idf.Libc, idf.Log } {
+    if at == 0 {
+        error(text)
+        idf.Libc.abort()
+    }
+}
+
+/// `CONFIG_ESP_PHY_REDUCE_TX_POWER`: a copy of the data, which sends with less power after a brownout.
+@inline(always) @overflow(wrap)
+priv fn gentler(data: u32) -> u32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    let copy = idf.Libc.malloc(DATA_BYTES)
+    need(copy, c"failed to allocate memory for phy init data")
+    let _ = idf.Libc.copy(copy, data, DATA_BYTES)
+    if Os.last_reset() == FROM_BROWNOUT { for n in 0..POWER_COUNT { idf.store_u8(copy + POWERS + n, LEAST_POWER) } }
+    copy
+}
+
+/// Starts the library with a full calibration, or with the last one, which is then saved when it was too old.
+@inline(always) @overflow(wrap)
+priv fn start_with_saved(data: u32, calibration: u32) needs { std.Unsafe, Os, Own, Radio, Out, idf.Libc, idf.Log } {
+    let mode = if Os.reset_reason(0) == FROM_DEEP_SLEEP { NO_CALIBRATION } else { sdkconfig.ESP_PHY_CALIBRATION_MODE }
+    let code = Own.load(calibration)
+    if code != idf.OK {
+        if WARN { Out.number(idf.WARN, c"phy_init", if COLORS { c"\u{1b}[0;33mW (%lu) %s: failed to load RF calibration data (0x%x), falling back to full calibration\u{1b}[0m\n" } else { c"W (%lu) %s: failed to load RF calibration data (0x%x), falling back to full calibration\n" }, idf.Log.timestamp(), c"phy_init", code.to_u32()) }
+        mode = FULL_CALIBRATION
+    }
+    let mac = Mac { low: 0, high: 0 }
+    idf.check_error(Os.chip_mac(mut mac), c"phy_init.c", 893, c"esp_phy_load_cal_and_init", c"esp_efuse_mac_get_default(sta_mac)")
+    idf.store(calibration + CALIBRATION_MAC, mac.low)
+    idf.store_u8(calibration + CALIBRATION_MAC + 4, mac.high)
+    idf.store_u8(calibration + CALIBRATION_MAC + 5, mac.high >> 8)
+    let answer = Radio.start(data, calibration, mode)
+    if answer == CALIBRATION_IS_OLD && INFO { Out.number(idf.INFO, c"phy_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: Saving new calibration data due to checksum failure or outdated calibration data, mode(%d)\u{1b}[0m\n" } else { c"I (%lu) %s: Saving new calibration data due to checksum failure or outdated calibration data, mode(%d)\n" }, idf.Log.timestamp(), c"phy_init", mode) }
+    if mode != NO_CALIBRATION && (code != idf.OK || answer == CALIBRATION_IS_OLD) { let _ = Own.save(calibration) }
+}
+
+@export("esp_phy_load_cal_and_init")
+pub fn calibrate() {
+    provide { std.Unsafe, Data, Os, Own, Radio, Out, idf.Libc, idf.Log } {
+        let version = Radio.version()
+        if INFO { Out.number(idf.INFO, c"phy_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: phy_version %s\u{1b}[0m\n" } else { c"I (%lu) %s: phy_version %s\n" }, idf.Log.timestamp(), c"phy_init", version) }
+        let calibration = idf.Libc.calloc_r(0, 1, CALIBRATION_BYTES)
+        need(calibration, c"failed to allocate memory for RF calibration data")
+        let data = Own.data()
+        need(data, c"failed to obtain PHY init data")
+        let used = if sdkconfig.ESP_PHY_REDUCE_TX_POWER != 0 { gentler(data) } else { data }
+        if KEEPS_CALIBRATION { start_with_saved(used, calibration) } else { let _ = Radio.start(used, calibration, FULL_CALIBRATION) }
+        if sdkconfig.ESP_PHY_IMPROVE_RX_11B != 0 {
+            warn(c"PHY enable improve rx 11b")
+            Radio.improve_11b(true)
+        }
+        Own.release_data(data)
+        if sdkconfig.ESP_PHY_REDUCE_TX_POWER != 0 { idf.Libc.free(used) }
+        idf.check_error(Os.before_deep_sleep(Data.close_radio().raw().to_u32()), c"phy_init.c", 921, c"esp_phy_load_cal_and_init", c"esp_deep_sleep_register_phy_hook(&phy_close_rf)")
+        // The library has a copy.
+        idf.Libc.free(calibration)
+    }
+}
+
+// Countries' rules, for `CONFIG_ESP_PHY_MULTIPLE_INIT_DATA_BIN`. Only Wi-Fi's task comes here, so nothing locks.
+
+@inline(always)
+priv fn rules() -> u32 needs { Data } { Data.rules().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn name_of(kind: u32) -> u32 needs { Data } { Data.rule_names().raw().to_u32() + 8 * kind }
+
+/// `phy_find_bin_type_according_country`.
+@inline(always) @overflow(wrap)
+priv fn rules_in(country: u32) -> u32 needs { std.Unsafe, Data, Out, idf.Log } {
+    for n in 0..COUNTRY_COUNT {
+        let entry = get(Data.countries().raw().to_u32(), 4 * n)
+        if entry & 0xFFFF == country {
+            if DEBUG { Out.country(idf.DEBUG, c"phy_init", if COLORS { c"D (%lu) %s: Current country is %c%c, PHY init data type is %s\u{1b}[0m\n" } else { c"D (%lu) %s: Current country is %c%c, PHY init data type is %s\n" }, idf.Log.timestamp(), c"phy_init", country & 255, country >> 8, name_of(entry >> 16)) }
+            return entry >> 16
+        }
+    }
+    if WARN { Out.country(idf.WARN, c"phy_init", if COLORS { c"\u{1b}[0;33mW (%lu) %s: Use the default certification code because %c%c doesn't have a certificate\u{1b}[0m\n" } else { c"W (%lu) %s: Use the default certification code because %c%c doesn't have a certificate\n" }, idf.Log.timestamp(), c"phy_init", country & 255, country >> 8, 0) }
+    DEFAULT_RULES
+}
+
+/// `phy_crc_check_init_data`: the CRC is stored high byte first.
+@inline(always)
+priv fn has_crc(data: u32, bytes: u32, crc: u32) -> bool needs { std.Unsafe, Os } { Os.crc32(0, data, bytes).swap_bytes() == idf.load(crc) }
+
+/// Reads from the partition, or from the copy in the app.
+@inline(always) @overflow(wrap)
+priv fn read_from(partition: u32, from: u32, out: u32, bytes: u32) -> i32 needs { Data, Flash, idf.Libc } {
+    if !IS_EMBEDDED { return Flash.read(partition, from, out, bytes) }
+    let _ = idf.Libc.copy(out, Data.embedded().raw().to_u32() + from, bytes)
+    idf.OK
+}
+
+/// Reads and checks the description of the sets.
+@inline(always) @overflow(wrap)
+priv fn is_described(partition: u32, control: u32) -> bool needs { std.Unsafe, Data, Flash, Os, Out, idf.Libc, idf.Log } {
+    let code = read_from(partition, STORED_BYTES, control, CONTROL_BYTES)
+    if code != idf.OK {
+        error_code(c"E (%lu) %s: failed to read PHY control info data partition (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: failed to read PHY control info data partition (0x%x)\u{1b}[0m\n", code)
+        return false
+    }
+    if byte(control, ALGORITHM) != CRC32 {
+        error(c"Check algorithm not CRC, PHY init data update failed")
+        return false
+    }
+    // Its own CRC is of what comes after it.
+    if has_crc(control + SETS_CRC, CONTROL_BYTES - SETS_CRC, control) { return true }
+    error(c"PHY init data control info check error")
+    false
+}
+
+/// Puts the set for `kind` into `stored`, and leaves the default there when there is none.
+@inline(always) @overflow(wrap)
+priv fn pick(partition: u32, stored: u32, control: u32, kind: u32) -> bool needs { std.Unsafe, Data, Flash, Os, Out, idf.Libc, idf.Log } {
+    let bytes = DATA_BYTES * byte(control, COUNT)
+    let sets = idf.Libc.malloc(bytes)
+    if sets == 0 {
+        error(c"failed to allocate memory for PHY init data multiple bin")
+        return false
+    }
+    let code = read_from(partition, STORED_BYTES + CONTROL_BYTES, sets, bytes)
+    let is_good = code == idf.OK && has_crc(sets, bytes, control + SETS_CRC)
+    if code != idf.OK { error_code(c"E (%lu) %s: failed to read PHY init data multiple bin partition (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: failed to read PHY init data multiple bin partition (0x%x)\u{1b}[0m\n", code) }
+    else if !is_good { error(c"PHY init data multiple bin check error") } else {
+        let at = sets
+        while at != sets + bytes && byte(at, RULES) != kind { at += DATA_BYTES }
+        if at != sets + bytes {
+            let _ = idf.Libc.copy(stored + MAGIC_BYTES, at, DATA_BYTES)
+            set(rules(), R_ASKED, kind)
+        } else {
+            if WARN { Out.number(idf.WARN, c"phy_init", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s has not been certified, use DEFAULT PHY init data\u{1b}[0m\n" } else { c"W (%lu) %s: %s has not been certified, use DEFAULT PHY init data\n" }, idf.Log.timestamp(), c"phy_init", name_of(kind)) }
+            set(rules(), R_ASKED, DEFAULT_RULES)
+        }
+    }
+    idf.Libc.free(sets)
+    is_good
+}
+
+/// `phy_get_multiple_init_data`.
+@inline(never)
+priv fn find_set(partition: u32, stored: u32, kind: u32) -> bool needs { std.Unsafe, Data, Flash, Os, Out, idf.Libc, idf.Log } {
+    let control = idf.Libc.malloc(CONTROL_BYTES)
+    if control == 0 {
+        error(c"failed to allocate memory for PHY init data control info")
+        return false
+    }
+    let is_found = is_described(partition, control) && pick(partition, stored, control, kind)
+    idf.Libc.free(control)
+    is_found
+}
+
+/// Has the radio keep to the rules of a `phy_init_data_type_t`.
+@export("esp_phy_update_init_data")
+@overflow(wrap)
+pub fn use_rules(kind: u32) -> i32 {
+    provide { std.Unsafe, Data, Flash, Os, Radio, Out, idf.Libc, idf.Log } {
+        let partition = if IS_EMBEDDED { 0 } else { partition() }
+        if !IS_EMBEDDED && partition == 0 {
+            error(c"Updated country code PHY data partition not found")
+            return FAIL
+        }
+        let stored = idf.Libc.malloc(STORED_BYTES)
+        if stored == 0 {
+            error(c"failed to allocate memory for updated country code PHY init data")
+            return idf.NO_MEM
+        }
+        let code = read_from(partition, 0, stored, STORED_BYTES)
+        if IS_EMBEDDED { info(c"load embedded multi phy init data") }
+        let answer = FAIL
+        if code != idf.OK { error_code(c"E (%lu) %s: failed to read updated country code PHY data partition (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: failed to read updated country code PHY data partition (0x%x)\u{1b}[0m\n", code) }
+        else if !is_marked(stored) { error(c"failed to validate updated country code PHY data partition") }
+        else if kind != DEFAULT_RULES && !find_set(partition, stored, kind) { if sdkconfig.ESP_PHY_INIT_DATA_ERROR != 0 { idf.Libc.abort() } } else {
+            if kind == DEFAULT_RULES { set(rules(), R_ASKED, DEFAULT_RULES) }
+            answer = apply(stored + MAGIC_BYTES)
+        }
+        idf.Libc.free(stored)
+        answer
+    }
+}
+/// Hands the set to the radio, unless its rules are in force already.
+@inline(always)
+priv fn apply(data: u32) -> i32 needs { std.Unsafe, Data, Radio, Out, idf.Log } {
+    let (before, now) = (get(rules(), R_IN_FORCE), get(rules(), R_ASKED))
+    if before == now { return idf.OK }
+    if Radio.use_data(data) != idf.OK {
+        error(c"PHY init data failed to load")
+        return FAIL
+    }
+    if INFO { Out.names(idf.INFO, c"phy_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: PHY init data type updated from %s to %s\u{1b}[0m\n" } else { c"I (%lu) %s: PHY init data type updated from %s to %s\n" }, idf.Log.timestamp(), c"phy_init", name_of(before), name_of(now)) }
+    set(rules(), R_IN_FORCE, now)
+    idf.OK
+}
+
+/// Has the radio keep to a country's rules, by its two letters.
+@export("esp_phy_update_country_info")
+pub fn use_country(country: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, Out, idf.Log } {
+        if !HAS_SETS { return idf.OK }
+        if get(rules(), R_HAS_SETS) == 0 {
+            debug(c"Does not support multiple PHY init data bins")
+            return FAIL
+        }
+        let letters = byte(country, 0) | byte(country, 1) << 8
+        if letters == get(rules(), R_COUNTRY) { return idf.OK }
+        set(rules(), R_COUNTRY, letters)
+        let kind = rules_in(letters)
+        if kind == get(rules(), R_ASKED) { idf.OK } else { Own.use_rules(kind) }
+    }
+}
+
+pub fn root() {}
