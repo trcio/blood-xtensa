@@ -1,0 +1,5 @@
+# adc_dma.c marks its interrupt handler IRAM_ATTR.
+[mapping:blood_adc_dma]
+archive: libesp_adc.a
+entries:
+    adc_dma: adc_dma_intr_handler (noflash)

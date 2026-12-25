@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/esp32/adc_dma.c, with parts of
+// components/hal/esp32/include/hal/i2s_ll.h.
+
+/// The DMA the ADC's continuous mode reads through, which on the ESP32 is I2S0's: every function
+/// `components/esp_adc/esp32/adc_dma.c` exports, and its interrupt handler. `adc_continuous.c`, or the port
+/// of it, is the only caller. C passes `adc_dma_t` by value, which is two words.
+namespace adc_dma;
+
+/// `adc_continuous_ctx_t`, the fields this file reads.
+priv const LAST_DESCRIPTOR: u32 = 52
+priv const DMA: u32 = 124
+priv const FRAME_DONE: u32 = 132
+
+/// `adc_dma_t`.
+priv const DEVICE: u32 = 0
+priv const INTR: u32 = 4
+
+priv const I2S0: u32 = 0x3FF4_F000
+priv const INTR_STATUS: u32 = I2S0 + 0x10
+priv const INTR_ENABLE: u32 = I2S0 + 0x14
+priv const INTR_CLEAR: u32 = I2S0 + 0x18
+priv const FIFO_CONF: u32 = I2S0 + 0x20
+priv const IN_LINK: u32 = I2S0 + 0x34
+/// The descriptor whose end raised the interrupt.
+priv const IN_LAST_DESCRIPTOR: u32 = I2S0 + 0x3C
+priv const LINK_CONF: u32 = I2S0 + 0x60
+
+/// `I2S_IN_SUC_EOF_INT_ST`: a frame has been received.
+priv const RECEIVED: u32 = 1 << 9
+priv const USE_DESCRIPTORS: u32 = 1 << 12
+priv const LINK_ADDRESS: u32 = 0xF_FFFF
+priv const LINK_STOP: u32 = 1 << 28
+priv const LINK_START: u32 = 1 << 29
+priv const IN_RESET: u32 = 1
+
+priv const INTR_FLAG_IRAM: u32 = 1 << 10
+
+priv extern service Data {
+    @c_symbol("i2s_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+    @c_symbol("adc_dma_intr_handler") fn handler() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Driver {
+    fn occupy(kind: u32, port: u32, name: std.ffi.CStr) -> i32 = "i2s_platform_acquire_occupation";
+    fn vacate(kind: u32, port: u32) -> i32 = "i2s_platform_release_occupation";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn switch_after_isr() = "_frxt_setup_switch";
+}
+
+priv extern service Callback { @indirect fn frame_done(callback: u64, context: u32) -> bool; }
+
+@export("adc_dma_intr_handler")
+@overflow(wrap)
+pub fn intr_handler(context: u32) {
+    provide { std.Unsafe, Driver } { provide { Callback } {
+        if idf.reg_read(INTR_STATUS) & RECEIVED == 0 { return }
+        idf.reg_write(INTR_CLEAR, RECEIVED)
+        idf.store(context + LAST_DESCRIPTOR, idf.reg_read(IN_LAST_DESCRIPTOR))
+        let frame_done = idf.load(context + FRAME_DONE)
+        if frame_done != 0 && Callback.frame_done(frame_done.to_u64(), context) { Driver.switch_after_isr() }
+    } }
+}
+
+@export("adc_dma_intr_event_init")
+@overflow(wrap)
+pub fn intr_event_init(context: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver } {
+        // `i2s_periph_signal[0].irq` is a byte.
+        let source = idf.load_u8(Data.signals().raw().to_u32() + 12)
+        Driver.intr_alloc(source, INTR_FLAG_IRAM, std.ffi.CFn.raw(Data.handler()).to_u32(), context, context + DMA + INTR)
+    }
+}
+
+@export("adc_dma_init")
+@overflow(wrap)
+pub fn init(dma: u32) -> i32 {
+    provide { std.Unsafe, Driver } {
+        if Driver.occupy(0, 0, c"adc") != idf.OK { return idf.NOT_FOUND }
+        idf.store(dma + DEVICE, I2S0)
+        idf.OK
+    }
+}
+
+@export("adc_dma_deinit")
+pub fn deinit(_device: u32, intr: u32) -> i32 {
+    provide { Driver } {
+        let _ = Driver.intr_free(intr)
+        let _ = Driver.vacate(0, 0)
+        idf.OK
+    }
+}
+
+@export("adc_dma_start")
+pub fn start(_device: u32, _intr: u32, descriptors: u32) -> i32 {
+    provide { std.Unsafe } {
+        idf.reg_write(INTR_CLEAR, RECEIVED)
+        idf.reg_set(INTR_ENABLE, RECEIVED)
+        idf.reg_set(FIFO_CONF, USE_DESCRIPTORS)
+        idf.reg_field(IN_LINK, LINK_ADDRESS, descriptors)
+        idf.reg_set(IN_LINK, LINK_START)
+        idf.OK
+    }
+}
+
+@export("adc_dma_stop")
+pub fn stop(_device: u32, _intr: u32) -> i32 {
+    provide { std.Unsafe } {
+        idf.reg_clear(INTR_ENABLE, RECEIVED)
+        idf.reg_write(INTR_CLEAR, RECEIVED)
+        idf.reg_set(IN_LINK, LINK_STOP)
+        idf.OK
+    }
+}
+
+@export("adc_dma_reset")
+pub fn reset(_device: u32, _intr: u32) -> i32 {
+    provide { std.Unsafe } {
+        idf.reg_set(LINK_CONF, IN_RESET)
+        idf.reg_clear(LINK_CONF, IN_RESET)
+        idf.OK
+    }
+}
+
+pub fn root() {}

@@ -1,0 +1,2 @@
+/// `components/esp_adc/esp32/adc_dma.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "adc_dma", entry: "adc_dma.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
