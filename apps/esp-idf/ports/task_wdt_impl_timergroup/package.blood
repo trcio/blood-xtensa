@@ -1,0 +1,2 @@
+/// `components/esp_system/task_wdt/task_wdt_impl_timergroup.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "task_wdt_impl_timergroup", entry: "task_wdt_impl_timergroup.root", ffi: Ffi { symbols: ["*", "@asm"] } }

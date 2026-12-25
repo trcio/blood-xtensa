@@ -1,0 +1,169 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/task_wdt/task_wdt_impl_timergroup.c, with parts of
+// components/hal/esp32/include/hal/timer_ll.h.
+
+/// The task watchdog's timer when it is the watchdog of timer group 0: every function
+/// `components/esp_system/task_wdt/task_wdt_impl_timergroup.c` exports. `task_wdt.c` decides who has to feed it.
+namespace task_wdt_impl_timergroup;
+
+/// The context: `wdt_hal_context_t`, then the interrupt's handle.
+priv const HANDLE: u32 = 8
+
+/// `WDT_MWDT0` and its stages, which count in half milliseconds: 80 MHz over 40000.
+priv const INSTANCE: u32 = 1
+priv const PRESCALER: u32 = 40000
+priv const TICKS_PER_MS: u32 = 2
+priv const FIRST: u32 = 0
+priv const SECOND: u32 = 1
+priv const INTERRUPT: u32 = 1
+priv const RESET: u32 = 3
+
+/// `ETS_TG0_WDT_LEVEL_INTR_SOURCE`, `PERIPH_TIMG0_MODULE`, the group's bit in the clock and reset registers, and its
+/// `wdtconfig0`, where the bootloader's own watchdog has a bit.
+priv const SOURCE: u32 = 16
+priv const MODULE: u32 = 8
+priv const GROUP_BIT: u32 = 1 << 13
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RESETS: u32 = 0x3FF0_00C4
+priv const WATCHDOG_CONFIG: u32 = 0x3FF5_F048
+priv const FLASH_BOOT: u32 = 1 << 14
+
+priv extern service Data {
+    /// `init_context`: there is one of these watchdogs.
+    @c_static("blood_task_wdt_timer", init: [0; 3]) fn context() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Hal {
+    fn init(context: u32, instance: u32, prescaler: u32, interrupts: bool) = "wdt_hal_init";
+    fn deinit(context: u32) = "wdt_hal_deinit";
+    fn unlock(context: u32) = "wdt_hal_write_protect_disable";
+    fn lock(context: u32) = "wdt_hal_write_protect_enable";
+    fn stage(context: u32, stage: u32, ticks: u32, action: u32) = "wdt_hal_config_stage";
+    fn feed(context: u32) = "wdt_hal_feed";
+    fn enable(context: u32) = "wdt_hal_enable";
+    fn disable(context: u32) = "wdt_hal_disable";
+    fn acknowledge(context: u32) = "wdt_hal_handle_intr";
+}
+
+priv extern service Os {
+    fn acquire(module: u32) -> u8 = "periph_rcc_acquire_enter";
+    fn acquired(module: u32, users: u8) = "periph_rcc_acquire_exit";
+    fn release(module: u32) -> u8 = "periph_rcc_release_enter";
+    fn released(module: u32, users: u8) = "periph_rcc_release_exit";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+}
+
+/// Both stages: an interrupt when the time is up, and a reset if nothing has been done by as long again.
+@inline(always) @overflow(wrap)
+priv fn set_time(context: u32, ms: u32) needs { Hal } {
+    Hal.stage(context, FIRST, ms * TICKS_PER_MS, INTERRUPT)
+    Hal.stage(context, SECOND, ms * (2 * TICKS_PER_MS), RESET)
+}
+
+/// Sets the watchdog up without starting it. `config` begins with the time in milliseconds. C ignores a failure to
+/// allocate the interrupt, and so does this.
+@export("esp_task_wdt_impl_timer_allocate")
+@overflow(wrap)
+pub fn allocate(config: u32, callback: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Os, idf.Dport } {
+        if config == 0 || out == 0 { return idf.INVALID_STATE }
+        let context = Data.context().raw().to_u32()
+        let _ = Os.intr_alloc(SOURCE, 0, callback, 0, context + HANDLE)
+        let users = Os.acquire(MODULE)
+        if users == 0 {
+            idf.dport_set(CLOCKS, GROUP_BIT)
+            idf.reg_write(RESETS, GROUP_BIT)
+            idf.reg_write(RESETS, 0)
+            idf.reg_clear(WATCHDOG_CONFIG, FLASH_BOOT)
+        }
+        Os.acquired(MODULE, users)
+        Hal.init(context, INSTANCE, PRESCALER, true)
+        Hal.unlock(context)
+        set_time(context, idf.load(config))
+        Hal.lock(context)
+        idf.store(out, context)
+        idf.OK
+    }
+}
+
+@export("esp_task_wdt_impl_timer_reconfigure")
+pub fn reconfigure(context: u32, config: u32) -> i32 {
+    provide { std.Unsafe, Hal } {
+        if config == 0 || context == 0 { return idf.INVALID_STATE }
+        Hal.unlock(context)
+        set_time(context, idf.load(config))
+        Hal.lock(context)
+        idf.OK
+    }
+}
+
+@inline(always)
+priv fn check(code: i32, line: i32, expr: std.ffi.CStr) needs { idf.Libc } {
+    idf.check_error(code, c"/IDF/components/esp_system/task_wdt/task_wdt_impl_timergroup.c", line, c"esp_task_wdt_impl_timer_free", expr)
+}
+
+@export("esp_task_wdt_impl_timer_free")
+@overflow(wrap)
+pub fn free(context: u32) {
+    provide { std.Unsafe, Hal, Os, idf.Libc, idf.Dport } {
+        if context == 0 { return }
+        Hal.deinit(context)
+        check(Os.intr_disable(idf.load(context + HANDLE)), 161, c"esp_intr_disable(ctx->intr_handle)")
+        let users = Os.release(MODULE)
+        if users == 0 { idf.dport_clear(CLOCKS, GROUP_BIT) }
+        Os.released(MODULE, users)
+        check(Os.intr_free(idf.load(context + HANDLE)), 171, c"esp_intr_free(ctx->intr_handle)")
+    }
+}
+
+@export("esp_task_wdt_impl_timer_feed")
+pub fn feed(context: u32) -> i32 {
+    provide { Hal } {
+        if context == 0 { return idf.INVALID_STATE }
+        Hal.unlock(context)
+        Hal.feed(context)
+        Hal.lock(context)
+        idf.OK
+    }
+}
+
+/// The interrupt has come: feeding the watchdog keeps the second stage away.
+@export("esp_task_wdt_impl_timeout_triggered")
+pub fn triggered(context: u32) {
+    provide { Hal } {
+        if context == 0 { return }
+        Hal.unlock(context)
+        Hal.acknowledge(context)
+        Hal.lock(context)
+    }
+}
+
+@export("esp_task_wdt_impl_timer_stop")
+pub fn stop(context: u32) -> i32 {
+    provide { Hal } {
+        if context == 0 { return idf.INVALID_STATE }
+        Hal.unlock(context)
+        Hal.disable(context)
+        Hal.lock(context)
+        idf.OK
+    }
+}
+
+@export("esp_task_wdt_impl_timer_restart")
+pub fn restart(context: u32) -> i32 {
+    provide { Hal } {
+        if context == 0 { return idf.INVALID_STATE }
+        Hal.unlock(context)
+        Hal.enable(context)
+        Hal.feed(context)
+        Hal.lock(context)
+        idf.OK
+    }
+}
+
+pub fn root() {}

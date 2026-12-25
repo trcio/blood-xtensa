@@ -1,0 +1,5 @@
+if(CONFIG_ESP_TASK_WDT_EN AND NOT CONFIG_ESP_TASK_WDT_USE_ESP_TIMER)
+    blood_replace(COMPONENT esp_system OBJECT task_wdt_impl_timergroup SOURCES task_wdt_impl_timergroup.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
+else()
+    message(STATUS "Blood: the task watchdog is off or an esp_timer in this app, so task_wdt_impl_timergroup stays out")
+endif()
