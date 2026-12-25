@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: 2015-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_netif/esp_netif_handlers.c.
+
+/// What a network interface does when its driver starts, stops, connects or gets an address: every function
+/// `components/esp_netif/esp_netif_handlers.c` exports. All are event handlers, `(netif, base, id, data)`.
+///
+/// Without a DHCP client running, an interface that connects uses the address it was given, and says so with
+/// the event a client would have sent.
+namespace esp_netif_handlers;
+
+/// `ESP_NETIF_DHCP_CLIENT`, and `esp_netif_dhcp_status_t` before a client's first start and after a stop.
+priv const DHCP_CLIENT: u32 = 1
+priv const DHCP_INIT: u32 = 0
+priv const DHCP_STOPPED: u32 = 2
+/// `ESP_NETIF_IP_EVENT_GOT_IP`.
+priv const GOT_IP: u32 = 1
+
+/// `esp_netif_ip_info_t`: the address, the netmask and the gateway, in network order.
+@repr(C) @derive(Copy)
+pub struct Address { ip: u32, netmask: u32, gateway: u32 }
+priv const NOWHERE: Address = Address { ip: 0, netmask: 0, gateway: 0 }
+
+/// `ip_event_got_ip_t`. `changed` is a `bool` in the low byte of its word.
+@repr(C) @derive(Copy)
+pub struct GotIp { netif: u32, address: Address, changed: u32 }
+
+priv extern service Netif {
+    @c_symbol("IP_EVENT") fn ip_event() -> std.ffi.Ptr<u32>;
+    fn start(netif: u32) -> i32 = "esp_netif_start";
+    fn stop(netif: u32) -> i32 = "esp_netif_stop";
+    fn up(netif: u32) -> i32 = "esp_netif_up";
+    fn down(netif: u32) -> i32 = "esp_netif_down";
+    fn flags(netif: u32) -> u32 = "esp_netif_get_flags";
+    fn dhcp_status(netif: u32, mut status: u32) -> i32 = "esp_netif_dhcpc_get_status";
+    fn start_dhcp(netif: u32) -> i32 = "esp_netif_dhcpc_start";
+    fn address(netif: u32, mut out: Address) -> i32 = "esp_netif_get_ip_info";
+    fn old_address(netif: u32, mut out: Address) -> i32 = "esp_netif_get_old_ip_info";
+    fn set_old_address(netif: u32, address: Address) -> i32 = "esp_netif_set_old_ip_info";
+    fn is_static(address: Address) -> bool = "esp_netif_is_valid_static_ip";
+    fn event_id(netif: u32, kind: u32) -> i32 = "esp_netif_get_event_id";
+    fn description(netif: u32) -> u32 = "esp_netif_get_desc";
+    fn post(base: u32, id: i32, data: GotIp, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+    fn join_group(netif: u32, address: u32) -> i32 = "esp_netif_join_ip6_multicast_group";
+    fn leave_group(netif: u32, address: u32) -> i32 = "esp_netif_leave_ip6_multicast_group";
+    /// `esp_ip6_addr_t` goes by value, as its five words.
+    fn add_address(netif: u32, a: u32, b: u32, c: u32, d: u32, zone: u32, preferred: u32) -> i32 = "esp_netif_add_ip6_address";
+    fn remove_address(netif: u32, address: u32) -> i32 = "esp_netif_remove_ip6_address";
+}
+
+priv const DEBUGS: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+/// `LOG_RESET_COLOR`, which ends every line, a debug one too.
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+priv extern service Out {
+    fn action(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, netif: u32, id: i32, end: std.ffi.CStr) = "esp_log_write";
+    fn text(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: std.ffi.CStr, end: std.ffi.CStr) = "esp_log_write";
+    fn failed(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, info: std.ffi.CStr, code: i32) = "esp_log_write";
+    fn addresses(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, name: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, j: u32, k: u32, l: u32) = "esp_log_write";
+}
+/// `ESP_LOGD`, with the interface and the event.
+@inline(always)
+priv fn debug(format: std.ffi.CStr, netif: u32, id: i32) needs { idf.Log, Out } { if DEBUGS { Out.action(idf.DEBUG, c"esp_netif_handlers", format, idf.Log.timestamp(), c"esp_netif_handlers", netif, id, END) } }
+
+@export("esp_netif_action_start")
+pub fn started(netif: u32, _base: u32, id: i32, _data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action has started with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.start(netif)
+    }
+}
+
+@export("esp_netif_action_stop")
+pub fn stopped(netif: u32, _base: u32, id: i32, _data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action stopped with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.stop(netif)
+    }
+}
+
+/// `ESP_NETIF_CALL_CHECK`, short of returning, in `esp_netif_action_connected`.
+@inline(always)
+priv fn failed(line: i32, info: std.ffi.CStr, code: i32) needs { idf.Log, Out } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.failed(idf.ERROR, c"esp_netif_handlers", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s %d %s ret=0x%X\u{1b}[0m\n" } else { c"E (%lu) %s: %s %d %s ret=0x%X\n" },
+            idf.Log.timestamp(), c"esp_netif_handlers", c"esp_netif_action_connected", line, info, code)
+    }
+}
+
+@inline(always)
+priv fn invalid() needs { idf.Log, Out } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.text(idf.ERROR, c"esp_netif_handlers", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp_netif_handlers", c"invalid static ip", c"")
+    }
+}
+
+@export("esp_netif_action_connected")
+pub fn connected(netif: u32, _base: u32, id: i32, _data: u32) {
+    provide { std.Unsafe, Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action connected with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.up(netif)
+        if Netif.flags(netif) & DHCP_CLIENT == 0 || sdkconfig.LWIP_IPV4 == 0 { return }
+        let status: u32 = 0
+        let code = Netif.dhcp_status(netif, mut status)
+        if code != idf.OK { return failed(47, c"connected action: dhcpc failed", code) }
+        if status == DHCP_INIT {
+            let _ = Netif.start_dhcp(netif)
+            return
+        }
+        if status != DHCP_STOPPED { return }
+        let (now, before) = (NOWHERE, NOWHERE)
+        let _ = Netif.address(netif, mut now)
+        let _ = Netif.old_address(netif, mut before)
+        if !Netif.is_static(now) { return invalid() }
+        let changed = now.ip != before.ip || now.netmask != before.netmask || now.gateway != before.gateway
+        let event = GotIp { netif, address: now, changed: if changed { 1 } else { 0 } }
+        let _ = Netif.set_old_address(netif, now)
+        // An event base is the address of its name, and `IP_EVENT` a constant that holds it.
+        let posted = Netif.post(Netif.ip_event().read_unchecked(), Netif.event_id(netif, GOT_IP), event, 20, 0)
+        if posted != idf.OK { return failed(71, c"esp_event_post in esp_netif_action_connected", posted) }
+        if DEBUGS { Out.text(idf.DEBUG, c"esp_netif_handlers", c"D (%lu) %s: static ip: ip changed=%s%s\n", idf.Log.timestamp(), c"esp_netif_handlers", if changed { c"true" } else { c"false" }, END) }
+    }
+}
+
+@export("esp_netif_action_disconnected")
+pub fn disconnected(netif: u32, _base: u32, id: i32, _data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action disconnected with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.down(netif)
+    }
+}
+
+/// Says which address the interface got, from the event's `ip_event_got_ip_t`.
+@export("esp_netif_action_got_ip")
+@overflow(wrap)
+pub fn got_ip(netif: u32, _base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action got_ip with netif%p from event_id=%ld%s\n", netif, id)
+        if sdkconfig.LOG_MAXIMUM_LEVEL < idf.INFO { return }
+        let (ip, mask, gateway) = (data + 4, data + 8, data + 12)
+        Out.addresses(idf.INFO, c"esp_netif_handlers",
+            if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: %s ip: %d.%d.%d.%d, mask: %d.%d.%d.%d, gw: %d.%d.%d.%d\u{1b}[0m\n" } else { c"I (%lu) %s: %s ip: %d.%d.%d.%d, mask: %d.%d.%d.%d, gw: %d.%d.%d.%d\n" },
+            idf.Log.timestamp(), c"esp_netif_handlers", Netif.description(netif),
+            idf.load_u8(ip), idf.load_u8(ip + 1), idf.load_u8(ip + 2), idf.load_u8(ip + 3),
+            idf.load_u8(mask), idf.load_u8(mask + 1), idf.load_u8(mask + 2), idf.load_u8(mask + 3),
+            idf.load_u8(gateway), idf.load_u8(gateway + 1), idf.load_u8(gateway + 2), idf.load_u8(gateway + 3))
+    }
+}
+
+// With `CONFIG_LWIP_IPV6`. The event's data is an `esp_ip6_addr_t`, or an `ip_event_add_ip6_t`, one and a `bool`.
+
+@export("esp_netif_action_join_ip6_multicast_group")
+pub fn join(netif: u32, _base: u32, id: i32, data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action join_ip6_multicast group with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.join_group(netif, data)
+    }
+}
+
+@export("esp_netif_action_leave_ip6_multicast_group")
+pub fn leave(netif: u32, _base: u32, id: i32, data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action leave_ip6_multicast_group with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.leave_group(netif, data)
+    }
+}
+
+@export("esp_netif_action_add_ip6_address")
+@overflow(wrap)
+pub fn add_address(netif: u32, _base: u32, id: i32, data: u32) {
+    provide { std.Unsafe, Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action add_ip6_address with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.add_address(netif, idf.load(data), idf.load(data + 4), idf.load(data + 8), idf.load(data + 12), idf.load(data + 16), idf.load_u8(data + 20))
+    }
+}
+
+@export("esp_netif_action_remove_ip6_address")
+pub fn remove_address(netif: u32, _base: u32, id: i32, data: u32) {
+    provide { Netif, Out, idf.Log } {
+        debug(c"D (%lu) %s: esp_netif action remove_ip6_address with netif%p from event_id=%ld%s\n", netif, id)
+        let _ = Netif.remove_address(netif, data)
+    }
+}
+
+pub fn root() {}
