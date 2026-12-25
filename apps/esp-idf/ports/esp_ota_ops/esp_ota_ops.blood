@@ -1,0 +1,759 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/app_update/esp_ota_ops.c.
+
+/// Over-the-air updates: every function `components/app_update/esp_ota_ops.c` exports on the ESP32.
+///
+/// An update writes an app partition that isn't running ([[begin]], [[write]], [[end]]) and then points the
+/// `otadata` partition at it ([[set_boot_partition]]). That partition has two sectors with one entry each. The
+/// valid entry with the higher `seq` says what to boot: slot `(seq - 1) % slots`. An update writes the other
+/// entry, erasing its sector first, so that losing power at any point leaves one good entry.
+///
+/// `esp_ota_revoke_secure_boot_public_key` is left out as in C: the ESP32 can't revoke a key.
+namespace esp_ota_ops;
+
+priv const ROLLBACK: bool = sdkconfig.BOOTLOADER_APP_ROLLBACK_ENABLE != 0
+priv const ANTI_ROLLBACK: bool = sdkconfig.BOOTLOADER_APP_ANTI_ROLLBACK != 0
+
+/// `esp_partition_t`, by byte offset.
+priv const PART_TYPE: u32 = 4
+priv const PART_SUBTYPE: u32 = 8
+priv const PART_ADDRESS: u32 = 12
+priv const PART_SIZE: u32 = 16
+priv const PART_ERASE_SIZE: u32 = 20
+/// The same as words, for the bootloader's, which no table holds. `encrypted` is the second byte of the last.
+@repr(C) @derive(Copy)
+pub struct Partition { chip: u32, kind: u32, subtype: u32, address: u32, size: u32, erase_size: u32, label: [u32; 4], flags: u32 }
+
+/// `esp_partition_type_t` and `esp_partition_subtype_t`.
+priv const APP: u32 = 0
+priv const DATA: u32 = 1
+priv const ANY: u32 = 0xFF
+priv const FACTORY: u32 = 0
+priv const OTA_MIN: u32 = 0x10
+priv const OTA_MAX: u32 = 0x20
+priv const TEST: u32 = 0x20
+priv const DATA_OTA: u32 = 0
+
+/// An update under way, C's `ota_ops_entry_t`. [[HELD]] bytes wait in [[BLOCK]] for the rest of their 16, which is
+/// the least that can be written to encrypted flash.
+priv const HANDLE: u32 = 0
+priv const PART: u32 = 4
+priv const NEED_ERASE: u32 = 8
+priv const WROTE: u32 = 12
+priv const HELD: u32 = 16
+priv const BLOCK: u32 = 20
+priv const NEXT: u32 = 36
+priv const UPDATE_BYTES: u32 = 40
+priv const BLOCK_BYTES: u32 = 16
+
+/// `esp_ota_select_entry_t`, and the two of them.
+@repr(C) @derive(Copy)
+pub struct Select { seq: u32, label: [u32; 5], state: u32, crc: u32 }
+priv const SELECT_BYTES: u32 = 32
+@repr(C) @derive(Copy)
+pub struct Selects { first: Select, second: Select }
+priv const NO_SEQ: u32 = 0xFFFF_FFFF
+/// Two C `bool`s, one for each entry.
+@repr(C) @derive(Copy)
+pub struct Pair { first: bool, second: bool }
+
+/// `esp_ota_img_states_t`.
+priv const NEW: u32 = 0
+priv const PENDING_VERIFY: u32 = 1
+priv const VALID: u32 = 2
+priv const INVALID: u32 = 3
+priv const ABORTED: u32 = 4
+priv const UNDEFINED: u32 = 0xFFFF_FFFF
+
+/// `esp_partition_pos_t`, `esp_image_metadata_t` and `esp_app_desc_t`.
+@repr(C) @derive(Copy)
+pub struct Place { offset: u32, size: u32 }
+@repr(C)
+pub struct Metadata { words: [u32; 66] }
+@repr(C)
+pub struct AppDesc { magic: u32, secure_version: u32, rest: [u32; 62] }
+priv const APP_DESC_BYTES: u32 = 256
+priv const APP_MAGIC: u32 = 0xABCD_5432
+priv const BOOTLOADER_DESC_BYTES: u32 = 80
+priv const BOOTLOADER_MAGIC: u32 = 80
+/// Where a description starts in an image: after `esp_image_header_t` and `esp_image_segment_header_t`.
+priv const DESC_OFFSET: u32 = 32
+/// `ESP_IMAGE_HEADER_MAGIC`, `ESP_IMAGE_VERIFY` and `ESP_IMAGE_VERIFY_SILENT`.
+priv const IMAGE_MAGIC: u32 = 0xE9
+priv const LOUD: u32 = 0
+priv const SILENT: u32 = 1
+
+/// `OTA_SIZE_UNKNOWN` and `OTA_WITH_SEQUENTIAL_WRITES`: sizes that aren't one.
+priv const SIZE_UNKNOWN: u32 = 0xFFFF_FFFF
+priv const SEQUENTIAL: u32 = 0xFFFF_FFFE
+
+/// `ESP_FAIL` and `esp_ota_ops.h`'s own codes.
+priv const FAILED: i32 = -1
+priv const CONFLICT: i32 = 0x1501
+priv const VALIDATE_FAILED: i32 = 0x1503
+priv const SMALL_SEC_VER: i32 = 0x1504
+priv const ROLLBACK_FAILED: i32 = 0x1505
+priv const ROLLBACK_INVALID_STATE: i32 = 0x1506
+
+priv extern service Os {
+    /// `s_ota_ops_entries_head`, `s_ota_ops_last_handle` and `curr_partition`, the partition this app runs from.
+    @c_static("blood_ota_updates", init: [0]) fn updates() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_ota_last_handle", init: [0]) fn last_handle() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_ota_running", init: [0]) fn running() -> std.ffi.MutPtr<u32>;
+    @c_symbol("esp_flash_default_chip") fn default_chip() -> std.ffi.Ptr<u32>;
+    @c_symbol("esp_ota_get_running_partition") fn code_here() -> std.ffi.Ptr<u32>;
+    fn physical(at: u32) -> u32 = "spi_flash_cache2phys";
+    fn encryption_enabled() -> bool = "esp_flash_encryption_enabled";
+    fn restart() = "esp_restart";
+}
+
+priv extern service Part {
+    fn find(kind: u32, subtype: u32, label: u32) -> u32 = "esp_partition_find";
+    fn next(iterator: u32) -> u32 = "esp_partition_next";
+    fn get(iterator: u32) -> u32 = "esp_partition_get";
+    fn release(iterator: u32) = "esp_partition_iterator_release";
+    fn find_first(kind: u32, subtype: u32, label: u32) -> u32 = "esp_partition_find_first";
+    fn verify(partition: u32) -> u32 = "esp_partition_verify";
+    fn erase(partition: u32, offset: u32, bytes: u32) -> i32 = "esp_partition_erase_range";
+    fn write(partition: u32, offset: u32, from: u32, bytes: u32) -> i32 = "esp_partition_write";
+    fn write_select(partition: u32, offset: u32, from: Select, bytes: u32) -> i32 = "esp_partition_write";
+    fn read(partition: u32, offset: u32, to: u32, bytes: u32) -> i32 = "esp_partition_read";
+    fn read_of(partition: Partition, offset: u32, to: u32, bytes: u32) -> i32 = "esp_partition_read";
+    fn map(partition: u32, offset: u32, bytes: u32, memory: u32, mut out: u32, mut handle: u32) -> i32 = "esp_partition_mmap";
+    fn unmap(handle: u32) = "esp_partition_munmap";
+}
+
+priv extern service Boot {
+    fn verify_image(mode: u32, place: Place, mut data: Metadata) -> i32 = "esp_image_verify";
+    fn crc(entry: Select) -> u32 = "bootloader_common_ota_select_crc";
+    fn is_valid(entry: Select) -> bool = "bootloader_common_ota_select_valid";
+    fn is_invalid(entry: Select) -> bool = "bootloader_common_ota_select_invalid";
+    fn active(two: Selects) -> i32 = "bootloader_common_get_active_otadata";
+    fn choose(two: Selects, among: Pair, highest: bool) -> i32 = "bootloader_common_select_otadata";
+    fn check_secure_version(version: u32) -> bool = "esp_efuse_check_secure_version";
+    fn update_secure_version(version: u32) -> i32 = "esp_efuse_update_secure_version";
+}
+
+/// This file's own exports, called by name: a direct call would bring in a second copy of the body.
+priv extern service Own {
+    fn count() -> u8 = "esp_ota_get_app_partition_count";
+    fn running() -> u32 = "esp_ota_get_running_partition";
+    fn state(partition: u32, mut state: u32) -> i32 = "esp_ota_get_state_partition";
+    fn describe(partition: u32, mut desc: AppDesc) -> i32 = "esp_ota_get_partition_description";
+    fn can_roll_back() -> bool = "esp_ota_check_rollback_is_possible";
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"esp_ota_ops.c", line, func, expr) }
+
+// `ESP_LOGE` and `ESP_LOGD`, in line, since a function that is handed a `CStr` checks it. The ones
+// for a number take the whole line, without and with `CONFIG_LOG_COLORS`.
+@inline(always)
+priv fn complain(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"esp_ota_ops", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp_ota_ops", text) }
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { idf.Log.text(idf.DEBUG, c"esp_ota_ops", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp_ota_ops", text) }
+}
+@inline(always)
+priv fn log_number(level: u32, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= level { idf.Log.number(level, c"esp_ota_ops", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"esp_ota_ops", n) }
+}
+
+// The two entries of otadata
+
+@inline
+priv fn pick(two: Selects, which: i32) -> Select { if which == 0 { two.first } else { two.second } }
+/// The entry that isn't `which`.
+@inline @overflow(wrap)
+priv fn other(which: i32) -> i32 { ~which & 1 }
+/// The slot an entry boots, of `count`.
+@inline @overflow(wrap)
+priv fn slot_of(entry: Select, count: u32) -> u32 { (entry.seq - 1) % count }
+@inline
+priv fn no_selects() -> Selects { Selects { first: Select { seq: 0, label: [0; 5], state: 0, crc: 0 }, second: Select { seq: 0, label: [0; 5], state: 0, crc: 0 } } }
+
+@inline @overflow(wrap)
+priv fn read_select(at: u32) -> Select needs { std.Unsafe } {
+    Select { seq: idf.load(at), label: [idf.load(at + 4), idf.load(at + 8), idf.load(at + 12), idf.load(at + 16), idf.load(at + 20)], state: idf.load(at + 24), crc: idf.load(at + 28) }
+}
+
+/// Reads both entries, and answers their partition, or 0.
+@inline(never) @overflow(wrap)
+priv fn read_selects(mut two: Selects) -> u32 needs { std.Unsafe, Part, idf.Log } {
+    let partition = Part.find_first(DATA, DATA_OTA, 0)
+    if partition == 0 {
+        complain(c"not found otadata")
+        return 0
+    }
+    let (at, handle): (u32, u32) = (0, 0)
+    let e = Part.map(partition, 0, idf.load(partition + PART_SIZE), 0, mut at, mut handle)
+    if e != idf.OK {
+        log_number(idf.ERROR, c"E (%lu) %s: mmap otadata filed. Err=0x%8x\n", c"\u{1b}[0;31mE (%lu) %s: mmap otadata filed. Err=0x%8x\u{1b}[0m\n", e.to_u32())
+        return 0
+    }
+    two.first = read_select(at)
+    two.second = read_select(at + idf.load(partition + PART_ERASE_SIZE))
+    Part.unmap(handle)
+    partition
+}
+
+/// Writes entry `which` with a new `seq` and state, after erasing its sector. The other one stays as it is.
+@inline(never) @overflow(wrap)
+priv fn write_select(entry: Select, seq: u32, state: u32, which: i32, partition: u32) -> i32 needs { std.Unsafe, Part, Boot } {
+    let written = Select { seq, label: entry.label, state, crc: 0 }
+    written.crc = Boot.crc(written)
+    let sector = idf.load(partition + PART_ERASE_SIZE)
+    let e = Part.erase(partition, which.to_u32() * sector, sector)
+    if e != idf.OK { return e }
+    Part.write_select(partition, which.to_u32() * sector, written, SELECT_BYTES)
+}
+
+/// The state an entry gets when an update makes it the one to boot.
+@inline
+priv fn new_state() -> u32 needs { idf.Log } {
+    if !ROLLBACK { return UNDEFINED }
+    debug(c"Monitoring the first boot of the app is enabled.")
+    NEW
+}
+
+/// Makes otadata boot the slot of `subtype`.
+@inline(never) @overflow(wrap)
+priv fn boot_slot(subtype: u32) -> i32 needs { std.Unsafe, Part, Boot, Own, idf.Log } {
+    let two = no_selects()
+    let partition = read_selects(mut two)
+    if partition == 0 { return idf.NOT_FOUND }
+    let count = Own.count().to_u32()
+    let slot = subtype & 0x0F
+    if slot >= count { return idf.INVALID_ARG }
+    let active = Boot.active(two)
+    // Neither entry is any good, most likely because nothing was ever written.
+    if active == -1 { return write_select(two.first, slot + 1, new_state(), 0, partition) }
+    // The least number at or above the active one that comes to this slot.
+    let seq = (slot + 1) % count
+    while pick(two, active).seq > seq { seq += count }
+    write_select(pick(two, other(active)), seq, new_state(), other(active), partition)
+}
+
+// Partitions
+
+@inline @overflow(wrap)
+priv fn is_slot(partition: u32) -> bool needs { std.Unsafe } {
+    let subtype = idf.load(partition + PART_SUBTYPE)
+    idf.load(partition + PART_TYPE) == APP && subtype >= OTA_MIN && subtype < OTA_MAX
+}
+
+/// Whether the partition holds an image that is whole and may run.
+@inline(never) @overflow(wrap)
+priv fn holds_image(partition: u32, mode: u32) -> bool needs { std.Unsafe, Boot } {
+    let data = Metadata { words: [0; 66] }
+    Boot.verify_image(mode, Place { offset: idf.load(partition + PART_ADDRESS), size: idf.load(partition + PART_SIZE) }, mut data) == idf.OK
+}
+
+/// What the bootloader starts when otadata doesn't say: the factory app, else the first slot there is, else the
+/// test app.
+priv fn default_partition() -> u32 needs { Part, idf.Log } {
+    let factory = Part.find_first(APP, FACTORY, 0)
+    if factory != 0 { return factory }
+    // `TEST` is the number after the last slot's.
+    for subtype in OTA_MIN..TEST + 1 {
+        let found = Part.find_first(APP, subtype, 0)
+        if found != 0 { return found }
+    }
+    complain(c"invalid partition table, no app partitions")
+    0
+}
+
+@export("esp_ota_get_app_partition_count")
+@overflow(wrap)
+pub fn app_partition_count() -> u8 {
+    provide { Part, idf.Libc } {
+        let count: u32 = 0
+        while Part.find_first(APP, OTA_MIN + count, 0) != 0 {
+            check(count < 16, 436, c"esp_ota_get_app_partition_count", c"ota_app_count < 16 && \"must erase the partition before writing to it\"")
+            count += 1
+        }
+        count.to_u8()
+    }
+}
+
+@export("esp_ota_get_running_partition")
+@overflow(wrap)
+pub fn running_partition() -> u32 {
+    provide { std.Unsafe, Os, Part, idf.Libc } {
+        let known = Os.running().raw().to_u32()
+        if idf.load(known) != 0 { return idf.load(known) }
+        // Where this function's own code is in flash says which app is running.
+        let at = Os.physical(Os.code_here().raw().to_u32())
+        check(at != 0xFFFF_FFFF, 606, c"esp_ota_get_running_partition", c"phys_offs != SPI_FLASH_CACHE2PHYS_FAIL")
+        let it = Part.find(APP, ANY, 0)
+        check(it != 0, 611, c"esp_ota_get_running_partition", c"it != NULL")
+        while it != 0 {
+            let p = Part.get(it)
+            let start = idf.load(p + PART_ADDRESS)
+            if start <= at && start + idf.load(p + PART_SIZE) > at {
+                Part.release(it)
+                idf.store(known, p)
+                return p
+            }
+            it = Part.next(it)
+        }
+        idf.Libc.abort()
+        0
+    }
+}
+
+@export("esp_ota_get_next_update_partition")
+pub fn next_update_partition(given: u32) -> u32 {
+    provide { Part, Own, idf.Libc } {
+        let from = if given == 0 { Own.running() } else { Part.verify(given) }
+        check(from != 0, 636, c"esp_ota_get_next_update_partition", c"start_from != NULL")
+        // The slot after `from`, or the first when there is none or `from` is no slot.
+        let first: u32 = 0
+        let passed = false
+        for subtype in OTA_MIN..OTA_MAX {
+            let p = Part.find_first(APP, subtype, 0)
+            if p == 0 { continue }
+            if first == 0 { first = p }
+            if p == from { passed = true } else if passed { return p }
+        }
+        first
+    }
+}
+
+@export("esp_ota_get_boot_partition")
+@overflow(wrap)
+pub fn boot_partition() -> u32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        if read_selects(mut two) == 0 { return 0 }
+        let count = Own.count().to_u32()
+        log_number(idf.DEBUG, c"D (%lu) %s: found ota app max = %d\n", c"D (%lu) %s: found ota app max = %d\u{1b}[0m\n", count)
+        if count == 0 || Boot.is_invalid(two.first) && Boot.is_invalid(two.second) {
+            debug(c"finding factory app...")
+            return default_partition()
+        }
+        let active = Boot.active(two)
+        if active == -1 {
+            complain(c"ota data invalid, no current app. Assuming factory")
+            return default_partition()
+        }
+        let subtype = OTA_MIN + slot_of(pick(two, active), count)
+        log_number(idf.DEBUG, c"D (%lu) %s: finding ota_%d app...\n", c"D (%lu) %s: finding ota_%d app...\u{1b}[0m\n", subtype)
+        Part.find_first(APP, subtype, 0)
+    }
+}
+
+// Writing an update
+
+/// Opens an update of a partition that has passed the checks [[begin]] and [[resume]] share, and answers it in
+/// `update`.
+@inline(never) @overflow(wrap)
+priv fn open(given: u32, resuming: bool, out: u32, mut update: u32) -> i32 needs { std.Unsafe, Os, Part, Own, idf.Libc, idf.Log } {
+    let partition = Part.verify(given)
+    if partition == 0 { return idf.NOT_FOUND }
+    if !is_slot(partition) { return idf.INVALID_ARG }
+    let running = Own.running()
+    if partition == running { return CONFLICT }
+    if ROLLBACK && !resuming {
+        let state: u32 = 0
+        if Own.state(running, mut state) == idf.OK && state == PENDING_VERIFY {
+            complain(c"Running app has not confirmed state (ESP_OTA_IMG_PENDING_VERIFY)")
+            return ROLLBACK_INVALID_STATE
+        }
+    }
+    let made = idf.Libc.calloc_r(0, 1, UPDATE_BYTES)
+    if made == 0 { return idf.NO_MEM }
+    let (updates, last) = (Os.updates().raw().to_u32(), Os.last_handle().raw().to_u32())
+    idf.store(last, idf.load(last) + 1)
+    idf.store(made + HANDLE, idf.load(last))
+    idf.store(made + PART, partition)
+    idf.store(made + NEXT, idf.load(updates))
+    idf.store(updates, made)
+    idf.store(out, idf.load(last))
+    update = made
+    idf.OK
+}
+
+/// The link that names the update of `handle`: the list's head or the `NEXT` of the one before. It holds 0 when there
+/// is none.
+@inline(never) @overflow(wrap)
+priv fn link_of(handle: u32) -> u32 needs { std.Unsafe, Os } {
+    let link = Os.updates().raw().to_u32()
+    while idf.load(link) != 0 && idf.load(idf.load(link) + HANDLE) != handle { link = idf.load(link) + NEXT }
+    link
+}
+
+/// Takes out and frees the update a link names.
+@inline @overflow(wrap)
+priv fn close(link: u32) needs { std.Unsafe, idf.Libc } {
+    let update = idf.load(link)
+    idf.store(link, idf.load(update + NEXT))
+    idf.Libc.free(update)
+}
+
+@export("esp_ota_begin")
+@overflow(wrap)
+pub fn begin(partition: u32, bytes: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, Part, Own, idf.Libc, idf.Log } {
+        if partition == 0 || out == 0 { return idf.INVALID_ARG }
+        let update: u32 = 0
+        let e = open(partition, false, out, mut update)
+        if e != idf.OK { return e }
+        if bytes == SEQUENTIAL {
+            idf.store(update + NEED_ERASE, 1)
+            return idf.OK
+        }
+        // The update stays open when erasing fails, as in C: `esp_ota_abort` closes it.
+        let own = idf.load(update + PART)
+        let sector = idf.load(own + PART_ERASE_SIZE)
+        Part.erase(own, 0, if bytes == 0 || bytes == SIZE_UNKNOWN { idf.load(own + PART_SIZE) } else { (bytes + sector - 1) & ~(sector - 1) })
+    }
+}
+
+@export("esp_ota_resume")
+@overflow(wrap)
+pub fn resume(partition: u32, erase_size: u32, offset: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, Part, Own, idf.Libc, idf.Log } {
+        if partition == 0 || out == 0 || offset > idf.load(partition + PART_SIZE) { return idf.INVALID_ARG }
+        let update: u32 = 0
+        let e = open(partition, true, out, mut update)
+        if e != idf.OK { return e }
+        idf.store(update + WROTE, offset)
+        idf.store(update + NEED_ERASE, if erase_size == SEQUENTIAL { 1 } else { 0 })
+        idf.OK
+    }
+}
+
+/// Erases the sectors that `bytes` more bytes reach first. The one the last write ended in is erased already.
+@inline @overflow(wrap)
+priv fn erase_ahead(partition: u32, wrote: u32, bytes: u32) -> i32 needs { std.Unsafe, Part } {
+    let sector = idf.load(partition + PART_ERASE_SIZE)
+    let (first, last) = (wrote / sector, (wrote + bytes - 1) / sector)
+    if wrote % sector == 0 { return Part.erase(partition, wrote, (last - first + 1) * sector) }
+    if first != last { return Part.erase(partition, (first + 1) * sector, (last - first) * sector) }
+    idf.OK
+}
+
+@export("esp_ota_write")
+@overflow(wrap)
+pub fn write(handle: u32, data: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Os, Part, idf.Libc, idf.Log } {
+        if data == 0 {
+            complain(c"write data is invalid")
+            return idf.INVALID_ARG
+        }
+        if bytes == 0 {
+            debug(c"write data size is 0")
+            return idf.OK
+        }
+        let update = idf.load(link_of(handle))
+        if update == 0 {
+            complain(c"not found the handle")
+            return idf.INVALID_ARG
+        }
+        let partition = idf.load(update + PART)
+        if idf.load(update + NEED_ERASE) != 0 {
+            let e = erase_ahead(partition, idf.load(update + WROTE), bytes)
+            if e != idf.OK { return e }
+        }
+        if idf.load(update + WROTE) == 0 && idf.load(update + HELD) == 0 && idf.load_u8(data) != IMAGE_MAGIC {
+            log_number(idf.ERROR, c"E (%lu) %s: OTA image has invalid magic byte (expected 0xE9, saw 0x%02x)\n",
+                c"\u{1b}[0;31mE (%lu) %s: OTA image has invalid magic byte (expected 0xE9, saw 0x%02x)\u{1b}[0m\n", idf.load_u8(data))
+            return VALIDATE_FAILED
+        }
+        let (from, left) = (data, bytes)
+        if Os.encryption_enabled() {
+            let held = idf.load(update + HELD)
+            if held != 0 {
+                let taken = if BLOCK_BYTES - held < left { BLOCK_BYTES - held } else { left }
+                let _ = idf.Libc.copy(update + BLOCK + held, from, taken)
+                idf.store(update + HELD, held + taken)
+                if held + taken != BLOCK_BYTES { return idf.OK }
+                let e = Part.write(partition, idf.load(update + WROTE), update + BLOCK, BLOCK_BYTES)
+                if e != idf.OK { return e }
+                idf.store(update + HELD, 0)
+                let _ = idf.Libc.fill(update + BLOCK, 0xFF, BLOCK_BYTES)
+                idf.store(update + WROTE, idf.load(update + WROTE) + BLOCK_BYTES)
+                from += taken
+                left -= taken
+            }
+            let trailing = left % BLOCK_BYTES
+            idf.store(update + HELD, trailing)
+            if trailing != 0 {
+                left -= trailing
+                let _ = idf.Libc.copy(update + BLOCK, from + left, trailing)
+            }
+        }
+        let e = Part.write(partition, idf.load(update + WROTE), from, left)
+        if e == idf.OK { idf.store(update + WROTE, idf.load(update + WROTE) + left) }
+        e
+    }
+}
+
+@export("esp_ota_write_with_offset")
+@overflow(wrap)
+pub fn write_with_offset(handle: u32, data: u32, bytes: u32, offset: u32) -> i32 {
+    provide { std.Unsafe, Os, Part, idf.Libc, idf.Log } {
+        if data == 0 {
+            complain(c"write data is invalid")
+            return idf.INVALID_ARG
+        }
+        let update = idf.load(link_of(handle))
+        if update == 0 {
+            complain(c"OTA handle not found")
+            return idf.INVALID_ARG
+        }
+        check(idf.load(update + NEED_ERASE) == 0, 326, c"esp_ota_write_with_offset", c"it->need_erase == 0 && \"must erase the partition before writing to it\"")
+        // Bytes that come in any order can't wait for the rest of their 16.
+        if Os.encryption_enabled() && bytes % BLOCK_BYTES != 0 {
+            complain(c"Size should be 16byte aligned for flash encryption case")
+            return idf.INVALID_ARG
+        }
+        let e = Part.write(idf.load(update + PART), offset, data, bytes)
+        if e == idf.OK { idf.store(update + WROTE, idf.load(update + WROTE) + bytes) }
+        e
+    }
+}
+
+@export("esp_ota_abort")
+pub fn abort(handle: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        let link = link_of(handle)
+        if idf.load(link) == 0 { return idf.NOT_FOUND }
+        close(link)
+        idf.OK
+    }
+}
+
+/// What is left to do of an update: its last bytes, then a look at the whole image.
+@inline @overflow(wrap)
+priv fn finish(update: u32) -> i32 needs { std.Unsafe, Part, Boot } {
+    let wrote = idf.load(update + WROTE)
+    let partition = idf.load(update + PART)
+    if wrote == 0 { return idf.INVALID_ARG }
+    if idf.load(update + HELD) != 0 && Part.write(partition, wrote, update + BLOCK, BLOCK_BYTES) != idf.OK { return idf.INVALID_STATE }
+    if holds_image(partition, LOUD) { idf.OK } else { VALIDATE_FAILED }
+}
+
+@export("esp_ota_end")
+pub fn end(handle: u32) -> i32 {
+    provide { std.Unsafe, Os, Part, Boot, idf.Libc } {
+        let link = link_of(handle)
+        if idf.load(link) == 0 { return idf.NOT_FOUND }
+        let e = finish(idf.load(link))
+        // Found again: checking the image takes a second or more, in which another task may have closed an update.
+        close(link_of(handle))
+        e
+    }
+}
+
+@export("esp_ota_set_boot_partition")
+@overflow(wrap)
+pub fn set_boot_partition(partition: u32) -> i32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        if partition == 0 { return idf.INVALID_ARG }
+        if !holds_image(partition, LOUD) { return VALIDATE_FAILED }
+        if idf.load(partition + PART_TYPE) != APP { return idf.INVALID_ARG }
+        if idf.load(partition + PART_SUBTYPE) == FACTORY {
+            // With no entry in otadata the bootloader starts the factory app.
+            let selects = Part.find_first(DATA, DATA_OTA, 0)
+            return if selects != 0 { Part.erase(selects, 0, idf.load(selects + PART_SIZE)) } else { idf.NOT_FOUND }
+        }
+        if ANTI_ROLLBACK {
+            let desc = AppDesc { magic: 0, secure_version: 0, rest: [0; 62] }
+            let e = Own.describe(partition, mut desc)
+            if e != idf.OK { return e }
+            if !Boot.check_secure_version(desc.secure_version) {
+                complain(c"This a new partition can not be booted due to a secure version is lower than stored in efuse. Partition will be erased.")
+                let erased = Part.erase(partition, 0, idf.load(partition + PART_SIZE))
+                return if erased != idf.OK { erased } else { SMALL_SEC_VER }
+            }
+        }
+        boot_slot(idf.load(partition + PART_SUBTYPE))
+    }
+}
+
+// Descriptions
+
+@export("esp_ota_get_bootloader_description")
+pub fn bootloader_description(partition: u32, desc: u32) -> i32 {
+    provide { std.Unsafe, Os, Part } {
+        if desc == 0 { return idf.INVALID_ARG }
+        let e = if partition != 0 { Part.read(partition, DESC_OFFSET, desc, BOOTLOADER_DESC_BYTES) } else {
+            let bootloader = Partition {
+                chip: Os.default_chip().read_unchecked(), kind: 0, subtype: 0, address: sdkconfig.BOOTLOADER_OFFSET_IN_FLASH,
+                size: sdkconfig.PARTITION_TABLE_OFFSET - sdkconfig.BOOTLOADER_OFFSET_IN_FLASH, erase_size: 0, label: [0; 4], flags: if Os.encryption_enabled() { 1 << 8 } else { 0 }
+            }
+            Part.read_of(bootloader, DESC_OFFSET, desc, BOOTLOADER_DESC_BYTES)
+        }
+        if e != idf.OK { e } else if idf.load_u8(desc) != BOOTLOADER_MAGIC { idf.NOT_FOUND } else { idf.OK }
+    }
+}
+
+@export("esp_ota_get_partition_description")
+@overflow(wrap)
+pub fn partition_description(partition: u32, desc: u32) -> i32 {
+    provide { std.Unsafe, Part } {
+        if partition == 0 || desc == 0 { return idf.INVALID_ARG }
+        if idf.load(partition + PART_TYPE) != APP { return idf.NOT_SUPPORTED }
+        let e = Part.read(partition, DESC_OFFSET, desc, APP_DESC_BYTES)
+        if e != idf.OK { e } else if idf.load(desc) != APP_MAGIC { idf.NOT_FOUND } else { idf.OK }
+    }
+}
+
+// Rolling back
+
+/// Whether there is an app to go back to: the other entry's, or the factory one when no other entry is valid.
+@export("esp_ota_check_rollback_is_possible")
+@overflow(wrap)
+pub fn rollback_is_possible() -> bool {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        if read_selects(mut two) == 0 { return false }
+        let count = Own.count().to_u32()
+        if count == 0 { return false }
+        let valid = Pair { first: Boot.is_valid(two.first), second: Boot.is_valid(two.second) }
+        let active = Boot.choose(two, valid, true)
+        if active == -1 { return false }
+        let last = other(active)
+        if !(if last == 0 { valid.first } else { valid.second }) {
+            if ANTI_ROLLBACK { return false }
+            let factory = Part.find_first(APP, FACTORY, 0)
+            return factory != 0 && holds_image(factory, SILENT)
+        }
+        let before = Part.find_first(APP, OTA_MIN + slot_of(pick(two, last), count), 0)
+        if before == 0 || !holds_image(before, SILENT) { return false }
+        if !ANTI_ROLLBACK { return true }
+        let desc = AppDesc { magic: 0, secure_version: 0, rest: [0; 62] }
+        Own.describe(before, mut desc) == idf.OK && Boot.check_secure_version(desc.secure_version)
+    }
+}
+
+@export("esp_ota_mark_app_valid_cancel_rollback")
+pub fn mark_app_valid() -> i32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        let partition = read_selects(mut two)
+        if partition == 0 { return idf.NOT_FOUND }
+        let active = Boot.active(two)
+        if active == -1 || Own.count() == 0 {
+            complain(c"Running firmware is factory")
+            return FAILED
+        }
+        let entry = pick(two, active)
+        if entry.state == VALID { return idf.OK }
+        debug(c"OTA[current] partition is marked as VALID")
+        let e = write_select(entry, entry.seq, VALID, active, partition)
+        if !ANTI_ROLLBACK || e != idf.OK { return e }
+        // Now that this app works, no older one may run again.
+        let desc = AppDesc { magic: 0, secure_version: 0, rest: [0; 62] }
+        let described = Own.describe(Own.running(), mut desc)
+        if described != idf.OK { described } else { Boot.update_secure_version(desc.secure_version) }
+    }
+}
+
+@export("esp_ota_mark_app_invalid_rollback_and_reboot")
+pub fn mark_app_invalid() -> i32 {
+    provide { std.Unsafe, Os, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        let partition = read_selects(mut two)
+        if partition == 0 { return idf.NOT_FOUND }
+        let active = Boot.active(two)
+        if active == -1 || Own.count() == 0 {
+            complain(c"Running firmware is factory")
+            return FAILED
+        }
+        if !Own.can_roll_back() {
+            complain(c"Rollback is not possible, do not have any suitable apps in slots")
+            return ROLLBACK_FAILED
+        }
+        debug(c"OTA[current] partition is marked as INVALID")
+        let entry = pick(two, active)
+        let e = write_select(entry, entry.seq, INVALID, active, partition)
+        if e != idf.OK { return e }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+            idf.Log.text(idf.INFO, c"esp_ota_ops", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp_ota_ops",
+                c"Rollback to previously worked partition. Restart.")
+        }
+        Os.restart()
+        idf.OK
+    }
+}
+
+/// Whether an entry is whole and marks an app that failed.
+@inline
+priv fn failed(entry: Select) -> bool needs { Boot } { entry.seq != NO_SEQ && entry.crc == Boot.crc(entry) && (entry.state == INVALID || entry.state == ABORTED) }
+
+@export("esp_ota_get_last_invalid_partition")
+@overflow(wrap)
+pub fn last_invalid_partition() -> u32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        if read_selects(mut two) == 0 { return 0 }
+        let which = Boot.choose(two, Pair { first: failed(two.first), second: failed(two.second) }, false)
+        log_number(idf.DEBUG, c"D (%lu) %s: Invalid otadata[%d]\n", c"D (%lu) %s: Invalid otadata[%d]\u{1b}[0m\n", which.to_u32())
+        let count = Own.count().to_u32()
+        if which == -1 || count == 0 { return 0 }
+        let subtype = OTA_MIN + slot_of(pick(two, which), count)
+        log_number(idf.DEBUG, c"D (%lu) %s: Find invalid ota_%d app\n", c"D (%lu) %s: Find invalid ota_%d app\u{1b}[0m\n", subtype)
+        let partition = Part.find_first(APP, subtype, 0)
+        if partition != 0 && !holds_image(partition, SILENT) {
+            debug(c"Last invalid partition has corrupted app")
+            return 0
+        }
+        partition
+    }
+}
+
+@export("esp_ota_get_state_partition")
+@overflow(wrap)
+pub fn state_partition(partition: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        if partition == 0 || out == 0 { return idf.INVALID_ARG }
+        if !is_slot(partition) { return idf.NOT_SUPPORTED }
+        let count = Own.count().to_u32()
+        let two = no_selects()
+        if read_selects(mut two) == 0 || count == 0 { return idf.NOT_FOUND }
+        let slot = idf.load(partition + PART_SUBTYPE) - OTA_MIN
+        for entry in [two.first, two.second] {
+            if slot_of(entry, count) == slot && entry.crc == Boot.crc(entry) {
+                idf.store(out, entry.state)
+                return idf.OK
+            }
+        }
+        idf.NOT_FOUND
+    }
+}
+
+@export("esp_ota_erase_last_boot_app_partition")
+@overflow(wrap)
+pub fn erase_last_boot_app_partition() -> i32 {
+    provide { std.Unsafe, Part, Boot, Own, idf.Log } {
+        let two = no_selects()
+        let selects = read_selects(mut two)
+        if selects == 0 { return FAILED }
+        let active = Boot.active(two)
+        let count = Own.count().to_u32()
+        if active == -1 || count == 0 { return FAILED }
+        let which = other(active)
+        let entry = pick(two, which)
+        if entry.seq == NO_SEQ || entry.crc != Boot.crc(entry) { return FAILED }
+        let subtype = OTA_MIN + slot_of(entry, count)
+        log_number(idf.DEBUG, c"D (%lu) %s: finding last_boot_app_partition ota_%d app...\n", c"D (%lu) %s: finding last_boot_app_partition ota_%d app...\u{1b}[0m\n", subtype)
+        let before = Part.find_first(APP, subtype, 0)
+        if before == 0 { return FAILED }
+        let running = Own.running()
+        if running == 0 || before == running { return FAILED }
+        let e = Part.erase(before, 0, idf.load(before + PART_SIZE))
+        if e != idf.OK { return e }
+        let sector = idf.load(selects + PART_ERASE_SIZE)
+        Part.erase(selects, which.to_u32() * sector, sector)
+    }
+}
+
+pub fn root() {}
