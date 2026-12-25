@@ -1,0 +1,207 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_partition/partition_target.c.
+
+/// Reading, writing, erasing and mapping a partition: every function `components/esp_partition/partition_target.c`
+/// exports. Each checks its range against the partition and hands an address in flash to the driver.
+namespace partition_target;
+
+/// `esp_partition_t`, by byte offset.
+priv const CHIP: u32 = 0
+priv const TYPE: u32 = 4
+priv const ADDRESS: u32 = 12
+priv const SIZE: u32 = 16
+priv const ENCRYPTED: u32 = 41
+priv const READONLY: u32 = 42
+
+/// `ESP_PARTITION_TYPE_ANY` and `ESP_PARTITION_SUBTYPE_ANY`, `SPI_FLASH_SEC_SIZE`, `SPI_FLASH_MMAP_DATA`,
+/// `ESP_PARTITION_TABLE_MAX_LEN`, `ESP_ERR_INVALID_SIZE` and `ESP_ERR_NOT_ALLOWED`.
+priv const ANY: u32 = 0xFF
+priv const SECTOR: u32 = 4096
+priv const MAP_DATA: u32 = 0
+priv const TABLE_MAX_BYTES: u32 = 0xC00
+priv const INVALID_SIZE: i32 = 0x104
+priv const NOT_ALLOWED: i32 = 0x10D
+
+/// A SHA-256 digest.
+@repr(C) @derive(Copy, Eq)
+pub struct Digest { words: [u32; 8] }
+
+priv extern service Flash {
+    @c_symbol("esp_flash_default_chip") fn default_chip() -> std.ffi.Ptr<u32>;
+    fn read(chip: u32, to: u32, at: u32, bytes: u32) -> i32 = "esp_flash_read";
+    fn write(chip: u32, from: u32, at: u32, bytes: u32) -> i32 = "esp_flash_write";
+    fn write_encrypted(chip: u32, at: u32, from: u32, bytes: u32) -> i32 = "esp_flash_write_encrypted";
+    fn erase(chip: u32, at: u32, bytes: u32) -> i32 = "esp_flash_erase_region";
+    fn map(at: u32, bytes: u32, memory: u32, out: u32, handle: u32) -> i32 = "spi_flash_mmap";
+    fn unmap(handle: u32) = "spi_flash_munmap";
+    fn sha256(at: u32, bytes: u32, kind: u32, out: u32) -> i32 = "bootloader_common_get_sha256_of_partition";
+}
+
+priv extern service Partition {
+    fn find(wanted_type: u32, subtype: u32, label: u32) -> u32 = "esp_partition_find";
+    fn next(iterator: u32) -> u32 = "esp_partition_next";
+    fn get(iterator: u32) -> u32 = "esp_partition_get";
+    fn running() -> u32 = "esp_ota_get_running_partition";
+}
+
+/// This file's own exports, called by name: a direct call would bring in a second copy of the body.
+priv extern service Own {
+    fn map(partition: u32, offset: u32, bytes: u32, memory: u32, mut out: u32, mut handle: u32) -> i32 = "esp_partition_mmap";
+    fn digest(partition: u32, mut digest: Digest) -> i32 = "esp_partition_get_sha256";
+}
+
+@inline(always)
+priv fn check(partition: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(partition != 0, c"partition_target.c", line, func, c"partition != NULL") }
+
+/// `ESP_OK` when `offset` and `bytes` lie within the partition.
+@inline @overflow(wrap)
+priv fn within(partition: u32, offset: u32, bytes: u32) -> i32 needs { std.Unsafe } {
+    let size = idf.load(partition + SIZE)
+    if offset > size { idf.INVALID_ARG } else if bytes > size - offset { INVALID_SIZE } else { idf.OK }
+}
+/// The same, for a partition that is to be written.
+@inline @overflow(wrap)
+priv fn writable(partition: u32, offset: u32, bytes: u32) -> i32 needs { std.Unsafe } {
+    if idf.load_u8(partition + READONLY) != 0 { NOT_ALLOWED } else { within(partition, offset, bytes) }
+}
+
+@inline @overflow(wrap)
+priv fn on_main_chip(partition: u32) -> bool needs { std.Unsafe, Flash } { idf.load(partition + CHIP) == Flash.default_chip().read_unchecked() }
+
+@export("esp_partition_read")
+@overflow(wrap)
+pub fn read(partition: u32, offset: u32, to: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Flash, Own, idf.Libc } {
+        check(partition, 29, c"esp_partition_read")
+        let e = within(partition, offset, bytes)
+        if e != idf.OK { return e }
+        if idf.load_u8(partition + ENCRYPTED) == 0 { return Flash.read(idf.load(partition + CHIP), to, idf.load(partition + ADDRESS) + offset, bytes) }
+        if sdkconfig.SPI_FLASH_ENABLE_ENCRYPTED_READ_WRITE == 0 || !on_main_chip(partition) { return idf.NOT_SUPPORTED }
+        // Only the cache decrypts.
+        let (mapped, handle): (u32, u32) = (0, 0)
+        e = Own.map(partition, offset, bytes, MAP_DATA, mut mapped, mut handle)
+        if e != idf.OK { return e }
+        let _ = idf.Libc.copy(to, mapped, bytes)
+        Flash.unmap(handle)
+        idf.OK
+    }
+}
+
+@export("esp_partition_write")
+@overflow(wrap)
+pub fn write(partition: u32, offset: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Flash, idf.Libc } {
+        check(partition, 66, c"esp_partition_write")
+        let e = writable(partition, offset, bytes)
+        if e != idf.OK { return e }
+        let (chip, at) = (idf.load(partition + CHIP), idf.load(partition + ADDRESS) + offset)
+        if idf.load_u8(partition + ENCRYPTED) == 0 { return Flash.write(chip, from, at, bytes) }
+        if sdkconfig.SPI_FLASH_ENABLE_ENCRYPTED_READ_WRITE == 0 || !on_main_chip(partition) { return idf.NOT_SUPPORTED }
+        Flash.write_encrypted(chip, at, from, bytes)
+    }
+}
+
+@export("esp_partition_read_raw")
+@overflow(wrap)
+pub fn read_raw(partition: u32, offset: u32, to: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Flash, idf.Libc } {
+        check(partition, 94, c"esp_partition_read_raw")
+        let e = within(partition, offset, bytes)
+        if e != idf.OK { return e }
+        Flash.read(idf.load(partition + CHIP), to, idf.load(partition + ADDRESS) + offset, bytes)
+    }
+}
+
+@export("esp_partition_write_raw")
+@overflow(wrap)
+pub fn write_raw(partition: u32, offset: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Flash, idf.Libc } {
+        check(partition, 108, c"esp_partition_write_raw")
+        let e = writable(partition, offset, bytes)
+        if e != idf.OK { return e }
+        Flash.write(idf.load(partition + CHIP), from, idf.load(partition + ADDRESS) + offset, bytes)
+    }
+}
+
+@export("esp_partition_erase_range")
+@overflow(wrap)
+pub fn erase_range(partition: u32, offset: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Flash, idf.Libc } {
+        check(partition, 126, c"esp_partition_erase_range")
+        let e = writable(partition, offset, bytes)
+        if e != idf.OK { return e }
+        if bytes % SECTOR != 0 { return INVALID_SIZE }
+        if offset % SECTOR != 0 { return idf.INVALID_ARG }
+        Flash.erase(idf.load(partition + CHIP), idf.load(partition + ADDRESS) + offset, bytes)
+    }
+}
+
+@export("esp_partition_mmap")
+@overflow(wrap)
+pub fn map(partition: u32, offset: u32, bytes: u32, memory: u32, out: u32, handle: u32) -> i32 {
+    provide { std.Unsafe, Flash, idf.Libc } {
+        check(partition, 158, c"esp_partition_mmap")
+        let e = within(partition, offset, bytes)
+        if e != idf.OK { return e }
+        if !on_main_chip(partition) { return idf.NOT_SUPPORTED }
+        // Whole pages are mapped, and the address moved up to where the range starts in the first.
+        let at = idf.load(partition + ADDRESS) + offset
+        let into = at & (sdkconfig.MMU_PAGE_SIZE - 1)
+        e = Flash.map(at - into, bytes + into, memory, out, handle)
+        if e == idf.OK { idf.store(out, idf.load(out) + into) }
+        e
+    }
+}
+
+@export("esp_partition_munmap")
+pub fn unmap(handle: u32) { provide { Flash } { Flash.unmap(handle) } }
+
+@export("esp_partition_get_sha256")
+@overflow(wrap)
+pub fn get_sha256(partition: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Flash } { Flash.sha256(idf.load(partition + ADDRESS), idf.load(partition + SIZE), idf.load(partition + TYPE), out) }
+}
+
+@export("esp_partition_check_identity")
+pub fn check_identity(one: u32, other: u32) -> bool {
+    provide { Own } {
+        let (a, b) = (Digest { words: [0; 8] }, Digest { words: [0; 8] })
+        Own.digest(one, mut a) == idf.OK && Own.digest(other, mut b) == idf.OK && a == b
+    }
+}
+
+@export("esp_partition_is_flash_region_writable")
+@overflow(wrap)
+pub fn is_flash_region_writable(at: u32, bytes: u32) -> bool {
+    provide { std.Unsafe, Partition } {
+        let it = Partition.find(ANY, ANY, 0)
+        while it != 0 {
+            let p = Partition.get(it)
+            // As in C, the iterator is left behind when a read-only partition is hit: 20 bytes each time.
+            if idf.load_u8(p + READONLY) != 0 && touches(at, bytes, p) { return false }
+            it = Partition.next(it)
+        }
+        true
+    }
+}
+
+/// Whether `bytes` from `at` reach into the partition.
+@inline @overflow(wrap)
+priv fn touches(at: u32, bytes: u32, partition: u32) -> bool needs { std.Unsafe } {
+    let start = idf.load(partition + ADDRESS)
+    at >= start && at < start + idf.load(partition + SIZE) || at < start && at + bytes > start
+}
+
+@export("esp_partition_main_flash_region_safe")
+@overflow(wrap)
+pub fn main_flash_region_safe(at: u32, bytes: u32) -> bool {
+    provide { std.Unsafe, Partition } { at > sdkconfig.PARTITION_TABLE_OFFSET + TABLE_MAX_BYTES && !touches(at, bytes, Partition.running()) }
+}
+
+@export("esp_partition_get_main_flash_sector_size")
+pub fn sector_size() -> u32 { SECTOR }
+
+pub fn root() {}
