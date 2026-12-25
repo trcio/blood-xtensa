@@ -182,6 +182,16 @@ pub fn check(ok: bool, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: 
     }
 }
 
+/// [[check]], for functions whose stack counts. C knows that `__assert_func` never returns, and an extern can't say so: without the loop, which nothing ever
+/// reaches, LLVM keeps every value the code after the assert needs in a callee-saved register or on the stack, and code to go on.
+@inline(always)
+pub fn check_or_stop(ok: bool, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {
+    if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 && !ok {
+        if sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_SILENT != 0 { Libc.assert_failed_silent(0, 0, 0, 0) } else { Libc.assert_failed(file, line, func, expr) }
+        while true {}
+    }
+}
+
 /// `ESP_ERROR_CHECK(expr)`, in each of the same three forms.
 @inline(always)
 pub fn check_error(code: i32, file: std.ffi.CStr, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { Libc } {

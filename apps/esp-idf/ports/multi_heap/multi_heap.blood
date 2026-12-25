@@ -97,7 +97,7 @@ priv fn unlock(heap: u32) needs { idf.Words, idf.Rtos } {
 }
 
 @inline(always)
-priv fn not_null(heap: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(heap != 0, c"multi_heap.c", line, func, c"heap != NULL") }
+priv fn not_null(heap: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check_or_stop(heap != 0, c"multi_heap.c", line, func, c"heap != NULL") }
 
 @inline(always) @overflow(wrap)
 priv fn block_bytes(block: u32) -> u32 needs { idf.Words } { get(block, BLOCK_SIZE) & ~BLOCK_FLAGS }
@@ -131,7 +131,7 @@ pub fn allocated_size(heap: u32, p: u32) -> u32 { provide { Tlsf } { Tlsf.block_
 @overflow(wrap)
 pub fn register(start: u32, size: u32) -> u32 {
     provide { idf.Words, Tlsf, idf.Libc } {
-        idf.check(start != 0, c"multi_heap.c", 133, c"multi_heap_register_impl", c"start_ptr")
+        idf.check_or_stop(start != 0, c"multi_heap.c", 133, c"multi_heap_register_impl", c"start_ptr")
         if size < BYTES { return 0 }
         let rest = size - BYTES
         let tlsf = Tlsf.create(start + BYTES, rest, 0)
@@ -169,7 +169,7 @@ pub fn next_block(heap: u32, block: u32) -> u32 {
         not_null(heap, 183, c"multi_heap_get_next_block")
         assert_valid_block(heap, block)
         let bytes = block_bytes(block)
-        idf.check(bytes != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
+        idf.check_or_stop(bytes != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
         let next = block + BLOCK_OVERHEAD + bytes
         // A pool ends in a block of no bytes.
         if block_bytes(next) == 0 { 0 } else { next }

@@ -1,4 +1,4 @@
-# The functions heap_caps_base.c marks HEAP_IRAM_ATTR.
+# The functions heap_caps_base.c marks HEAP_IRAM_ATTR, and three helpers.
 [mapping:blood_heap_caps_base]
 archive: libheap.a
 entries:
@@ -8,3 +8,6 @@ entries:
         heap_caps_base:heap_caps_malloc_base (noflash)
         heap_caps_base:heap_caps_realloc_base (noflash)
         heap_caps_base:heap_caps_calloc_base (noflash)
+        heap_caps_base:bytes_at (noflash)
+        heap_caps_base:handed_out (noflash)
+        heap_caps_base:next_place (noflash)

@@ -74,7 +74,7 @@ priv fn tell_allocated(p: u32, size: u32, caps: u32) needs { Hooks, Callback } {
 }
 
 @inline(always)
-priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"heap_caps_base.c", line, func, expr) }
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check_or_stop(ok, c"heap_caps_base.c", line, func, expr) }
 
 /// `esp_ptr_in_diram_dram`, `esp_ptr_in_diram_iram`, `esp_ptr_in_rtc_dram_fast` and
 /// `esp_ptr_in_rtc_iram_fast`.
@@ -105,6 +105,8 @@ priv fn containing(p: u32) -> u32 needs { idf.Words, Data } {
     0
 }
 
+@inline(always)
+priv fn has_two_addresses(p: u32) -> bool { in_diram(p) || in_rtc(p) }
 /// Turns `bytes` of D/IRAM at the data address `at` into one word less at an instruction address, which
 /// has `at` in the word in front: C's `dram_alloc_to_iram_addr`.
 @inline(always) @overflow(wrap)
@@ -144,6 +146,39 @@ pub fn free(p: u32) {
     } }
 }
 
+/// How much of the heap at `place` a block of `size` bytes takes.
+@inline(never) @overflow(wrap)
+priv fn bytes_at(place: u32, size: u32, caps: u32) -> u32 needs { idf.Words } {
+    size + OWNER + (if caps & CAP_EXEC != 0 && has_two_addresses(idf.word_at(place & ~3, START)) { 4 } else { 0 })
+}
+/// Makes a new block the caller's: its owner, its address to run from when it is for code and has one, and a word to the hook.
+@inline(never) @overflow(wrap)
+priv fn handed_out(block: u32, size: u32, caps: u32) -> u32 needs { std.Unsafe, idf.Words, Heap, Hooks, Callback, idf.Libc } {
+    let at = owned(block)
+    let p = if caps & CAP_EXEC != 0 && has_two_addresses(at) { to_code(at, size + 4) } else { at }
+    tell_allocated(p, size, caps)
+    p
+}
+
+/// The next heap to try after `last`, or the first for 0: one with all of `caps`, of which it has one among its choices of this rank. All heaps are tried for
+/// their first choices, then for their second ones. A place is a heap's address with the rank in its two low bits, and 0 is no more.
+///
+/// This and the two above are calls beside the allocation's, not code around it: the allocator keeps four numbers and has a stack frame as small as C's.
+@inline(never) @overflow(wrap)
+priv fn next_place(last: u32, caps: u32) -> u32 needs { idf.Words, Data } {
+    let (rank, heap) = (last & 3, if last == 0 { first_heap() } else { idf.word_at(last & ~3, NEXT) })
+    while true {
+        while heap != 0 {
+            if idf.word_at(heap, HEAP) != 0 && idf.word(heap + CAPS + 4 * rank) & caps != 0 && all_caps(heap) & caps == caps { return heap | rank }
+            heap = idf.word_at(heap, NEXT)
+        }
+        rank += 1
+        if rank == CHOICES { return 0 }
+        heap = first_heap()
+    }
+    0
+}
+
 /// The allocator itself: `size` bytes with every capability of `caps`, from the heap that has one of
 /// them in the best place. It answers 0 with no word to `heap_caps_alloc_failed`, which its callers tell.
 @export("heap_caps_aligned_alloc_base")
@@ -160,24 +195,15 @@ pub fn aligned_alloc(wanted_alignment: u32, wanted_size: u32, wanted_caps: u32) 
             caps |= CAP_32BIT
         }
         if caps & CAP_32BIT != 0 { size = (size + 3) & ~3 }
-        for choice in 0..CHOICES {
-            let entry = first_heap()
-            while entry != 0 {
-                let heap = idf.word_at(entry, HEAP)
-                if heap != 0 && idf.word(entry + CAPS + 4 * choice) & caps != 0 && all_caps(entry) & caps == caps {
-                    let start = idf.word_at(entry, START)
-                    let as_code = caps & CAP_EXEC != 0 && (in_diram(start) || in_rtc(start))
-                    let bytes = size + OWNER + (if as_code { 4 } else { 0 })
-                    let block = if alignment <= ALIGNED { Heap.malloc(heap, bytes) } else { Heap.aligned_alloc_offs(heap, bytes, alignment, OWNER) }
-                    if block != 0 {
-                        let at = owned(block)
-                        let p = if as_code { to_code(at, size + 4) } else { at }
-                        tell_allocated(p, size, caps)
-                        return p
-                    }
-                }
-                entry = idf.word_at(entry, NEXT)
-            }
+        // 0 for none asks nothing of a register.
+        if alignment <= ALIGNED { alignment = 0 }
+        let place = next_place(0, caps)
+        while place != 0 {
+            let bytes = bytes_at(place, size, caps)
+            let heap = idf.word_at(place & ~3, HEAP)
+            let block = if alignment == 0 { Heap.malloc(heap, bytes) } else { Heap.aligned_alloc_offs(heap, bytes, alignment, OWNER) }
+            if block != 0 { return handed_out(block, size, caps) }
+            place = next_place(place, caps)
         }
         0
     } }

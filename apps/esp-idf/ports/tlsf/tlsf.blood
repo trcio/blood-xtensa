@@ -73,9 +73,9 @@ priv fn set(at: u32, field: u32, value: u32) needs { idf.Words } { idf.set_word_
 // The file names are literals, not `const`s: a `const` string is a record in flash that is read before the
 // condition is, and these functions run with the flash cache off.
 @inline(always)
-priv fn in_control(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"tlsf_control_functions.h", line, func, expr) }
+priv fn in_control(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check_or_stop(ok, c"tlsf_control_functions.h", line, func, expr) }
 @inline(always)
-priv fn in_tlsf(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"tlsf.c", line, func, expr) }
+priv fn in_tlsf(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check_or_stop(ok, c"tlsf.c", line, func, expr) }
 
 /// `control_t`'s packed word: `fl_index_count`, `fl_index_shift`, `fl_index_max`, `sl_index_count`,
 /// `sl_index_count_log2` and `small_block_size`, from the lowest bit up.
@@ -154,7 +154,7 @@ priv fn first_of(pool: u32) -> u32 { pool - OVERHEAD }
 /// on, and written once: under the heap's lock nobody can tell.
 @inline(always) @overflow(wrap)
 priv fn after(block: u32, word: u32) -> u32 needs { idf.Libc } {
-    idf.check(word & ~FLAGS != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
+    idf.check_or_stop(word & ~FLAGS != 0, c"tlsf_block_functions.h", 161, c"block_next", c"!block_is_last(block)")
     block + OVERHEAD + (word & ~FLAGS)
 }
 @inline(always)
@@ -295,10 +295,10 @@ priv fn locate_free(control: u32, size: u32) -> u32 needs { idf.Words, idf.Bits,
     block
 }
 
-/// Trims a free block, in no list, to `size` bytes, marks it used and answers its memory.
+/// Trims a free block, in no list, to `size` bytes and marks it used. Answers what is left of it, a free block that is in no list yet, or 0. [[used]] puts that
+/// in one: a call beside this one, not inside it, for the caller's stack.
 @inline(never) @overflow(wrap)
-priv fn prepare_used(control: u32, block: u32, size: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
-    if block == 0 { return 0 }
+priv fn prepare_used(block: u32, size: u32) -> u32 needs { idf.Words, idf.Libc } {
     let word = get(block, SIZE)
     in_control(size != 0, 630, c"block_prepare_used", c"size && \"size must be non-zero\"")
     in_control(word & IS_FREE != 0, 548, c"block_trim_free", c"block_is_free(block) && \"block must be free\"")
@@ -306,11 +306,18 @@ priv fn prepare_used(control: u32, block: u32, size: u32) -> u32 needs { idf.Wor
         // The rest follows a used block, once this one is marked.
         let rest = split(block, word & ~IS_FREE, size, IS_FREE)
         set(rest, PREV_PHYSICAL, block)
-        insert(control, rest, get(rest, SIZE) & ~FLAGS)
-    } else {
-        lower(after(block, word), PREV_IS_FREE)
-        set(block, SIZE, word & ~IS_FREE)
+        return rest
     }
+    lower(after(block, word), PREV_IS_FREE)
+    set(block, SIZE, word & ~IS_FREE)
+    0
+}
+/// The memory of a block that [[prepare_used]] has trimmed, or 0 for no block: C's `block_prepare_used`.
+@inline(always) @overflow(wrap)
+priv fn used(control: u32, block: u32, size: u32) -> u32 needs { idf.Words, idf.Bits, idf.Libc } {
+    if block == 0 { return 0 }
+    let rest = prepare_used(block, size)
+    if rest != 0 { insert(control, rest, get(rest, SIZE) & ~FLAGS) }
     block + START
 }
 
@@ -514,7 +521,7 @@ pub fn malloc(control: u32, size: u32) -> u32 {
         if whole == 0 { return 0 }
         // C trims the block to the size it searched for, not to the one asked for.
         let searched = rounded(control, whole)
-        prepare_used(control, locate_free(control, searched), searched)
+        used(control, locate_free(control, searched), searched)
     }
 }
 
@@ -542,7 +549,7 @@ pub fn malloc_at(control: u32, size: u32, address: u32) -> u32 {
         remove(control, block, size_of(block))
         // Space in front becomes a block of its own, or goes with the allocation when it is too small.
         let front = start - (block + START)
-        if front >= SMALLEST { prepare_used(control, trim_leading(control, block, front), wanted) } else { prepare_used(control, block, wanted + front) }
+        if front >= SMALLEST { used(control, trim_leading(control, block, front), wanted) } else { used(control, block, wanted + front) }
     }
 }
 
@@ -573,7 +580,7 @@ pub fn memalign_offs(control: u32, align: u32, size: u32, offset: u32) -> u32 {
                 block = trim_leading(control, block, gap - before)
             }
         }
-        prepare_used(control, block, whole)
+        used(control, block, whole)
     }
 }
 
@@ -615,10 +622,29 @@ pub fn free(control: u32, p: u32) {
     } }
 }
 
-/// Resizes in place when the block, with the free one after it, has the room, and moves otherwise. No
-/// memory is lost when that fails.
+/// What [[resized]] answers for a block that can't have its new size where it is.
+priv const MUST_MOVE: u32 = 1
+
+/// Resizes a block in place when it, with the free one after it, has the room: its memory, 0 for a size nothing can have, or [[MUST_MOVE]].
+@inline(never) @overflow(wrap)
+priv fn resized(control: u32, p: u32, size: u32) -> u32 needs { std.Unsafe, idf.Words, idf.Bits, Hooks, Callback, idf.Libc } {
+    let block = p - START
+    let word = get(block, SIZE)
+    let next_word = get(after(block, word), SIZE)
+    let now = word & ~FLAGS
+    let whole = adjusted(control, size, ALIGN)
+    if whole == 0 { return 0 }
+    in_tlsf(word & IS_FREE == 0, 681, c"tlsf_realloc", c"!block_is_free(block) && \"block already marked as free\"")
+    if whole > now {
+        if next_word & IS_FREE == 0 || whole > now + (next_word & ~FLAGS) + OVERHEAD { return MUST_MOVE }
+        word = merge_next(control, block, word)
+        lower(after(block, word), PREV_IS_FREE)
+    }
+    trim_used(control, block, word, whole)
+    p
+}
+/// Resizes in place, or moves. No memory is lost when that fails. What it calls, it calls one after the other, for the stack.
 @export("tlsf_realloc")
-@overflow(wrap)
 pub fn realloc(control: u32, p: u32, size: u32) -> u32 {
     provide { std.Unsafe, idf.Words, idf.Bits, Own, Hooks, idf.Libc } { provide { Callback } {
         if p == 0 { return Own.malloc(control, size) }
@@ -626,29 +652,19 @@ pub fn realloc(control: u32, p: u32, size: u32) -> u32 {
             Own.free(control, p)
             return 0
         }
-        let block = p - START
-        let word = get(block, SIZE)
-        let next_word = get(after(block, word), SIZE)
-        let now = word & ~FLAGS
-        let whole = adjusted(control, size, ALIGN)
-        if whole == 0 { return 0 }
-        in_tlsf(word & IS_FREE == 0, 681, c"tlsf_realloc", c"!block_is_free(block) && \"block already marked as free\"")
-        if whole > now {
-            if next_word & IS_FREE == 0 || whole > now + (next_word & ~FLAGS) + OVERHEAD {
-                let moved = Own.malloc(control, size)
-                if moved != 0 {
-                    let _ = idf.Libc.copy(moved, p, if now < size { now } else { size })
-                    Own.free(control, p)
-                }
-                return moved
-            }
-            word = merge_next(control, block, word)
-            lower(after(block, word), PREV_IS_FREE)
+        let there = resized(control, p, size)
+        if there != MUST_MOVE { return there }
+        let moved = Own.malloc(control, size)
+        if moved != 0 {
+            // A block that has to move is one that has to grow.
+            let _ = idf.Libc.copy(moved, p, least_of(size_of(p.wrapping_sub(START)), size))
+            Own.free(control, p)
         }
-        trim_used(control, block, word, whole)
-        p
+        moved
     } }
 }
+@inline(always)
+priv fn least_of(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 
 @export("tlsf_find_containing_block")
 @overflow(wrap)
