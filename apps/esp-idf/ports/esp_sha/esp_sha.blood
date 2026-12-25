@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: 2018-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/sha/esp_sha.c.
+
+/// A hash of one piece of memory, in one call: `esp_sha`, all `esp_sha.c` exports on the ESP32.
+namespace esp_sha;
+
+/// `esp_sha_type`.
+priv const SHA1: u32 = 0
+priv const SHA256: u32 = 1
+priv const SHA384: u32 = 2
+priv const SHA512: u32 = 3
+
+/// Room for the largest of mbedTLS's three contexts, in 64-bit words as that one has them.
+@repr(C)
+pub struct Context { words: [u64; 27] }
+
+priv extern service Sha1 {
+    fn init(mut context: Context) = "mbedtls_sha1_init";
+    fn start(mut context: Context) -> i32 = "mbedtls_sha1_starts";
+    fn update(mut context: Context, input: u32, bytes: u32) -> i32 = "mbedtls_sha1_update";
+    fn finish(mut context: Context, out: u32) -> i32 = "mbedtls_sha1_finish";
+    fn free(mut context: Context) = "mbedtls_sha1_free";
+}
+priv extern service Sha256 {
+    fn init(mut context: Context) = "mbedtls_sha256_init";
+    fn start(mut context: Context, is_224: i32) -> i32 = "mbedtls_sha256_starts";
+    fn update(mut context: Context, input: u32, bytes: u32) -> i32 = "mbedtls_sha256_update";
+    fn finish(mut context: Context, out: u32) -> i32 = "mbedtls_sha256_finish";
+    fn free(mut context: Context) = "mbedtls_sha256_free";
+}
+priv extern service Sha512 {
+    fn init(mut context: Context) = "mbedtls_sha512_init";
+    fn start(mut context: Context, is_384: i32) -> i32 = "mbedtls_sha512_starts";
+    fn update(mut context: Context, input: u32, bytes: u32) -> i32 = "mbedtls_sha512_update";
+    fn finish(mut context: Context, out: u32) -> i32 = "mbedtls_sha512_finish";
+    fn free(mut context: Context) = "mbedtls_sha512_free";
+}
+
+@inline(always)
+priv fn check(code: i32, line: i32) needs { idf.Libc } { idf.check(code == 0, c"esp_sha.c", line, c"esp_sha", c"ret == 0") }
+
+@export("esp_sha")
+@overflow(wrap)
+pub fn hash(kind: u32, input: u32, bytes: u32, out: u32) {
+    provide { Sha1, Sha256, Sha512, idf.Libc, idf.Log } {
+        idf.check(input != 0 && out != 0, c"esp_sha.c", 44, c"esp_sha", c"input != NULL && output != NULL")
+        let context = Context { words: [0; 27] }
+        if kind == SHA1 {
+            Sha1.init(mut context)
+            let _ = Sha1.start(mut context)
+            check(Sha1.update(mut context, input, bytes), 51)
+            check(Sha1.finish(mut context, out), 53)
+            Sha1.free(mut context)
+        } else if kind == SHA256 {
+            Sha256.init(mut context)
+            let _ = Sha256.start(mut context, 0)
+            check(Sha256.update(mut context, input, bytes), 77)
+            check(Sha256.finish(mut context, out), 79)
+            Sha256.free(mut context)
+        } else if kind == SHA384 || kind == SHA512 {
+            Sha512.init(mut context)
+            let _ = Sha512.start(mut context, if kind == SHA384 { 1 } else { 0 })
+            check(Sha512.update(mut context, input, bytes), if kind == SHA384 { 90 } else { 103 })
+            check(Sha512.finish(mut context, out), if kind == SHA384 { 92 } else { 105 })
+            Sha512.free(mut context)
+        } else {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.number(idf.ERROR, c"esp_sha", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: SHA type %d not supported\u{1b}[0m\n" } else { c"E (%lu) %s: SHA type %d not supported\n" }, idf.Log.timestamp(), c"esp_sha", kind) }
+            idf.Libc.abort()
+        }
+    }
+}
+
+pub fn root() {}

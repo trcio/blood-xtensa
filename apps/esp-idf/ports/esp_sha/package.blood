@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/sha/esp_sha.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_sha", entry: "esp_sha.root", ffi: Ffi { symbols: ["*", "@asm"] } }

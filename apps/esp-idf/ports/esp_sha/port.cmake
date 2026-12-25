@@ -1,0 +1,5 @@
+if(NOT CONFIG_IDF_TARGET_ESP32)
+    message(STATUS "Blood: esp_sha is for the ESP32's hardware, so it stays out")
+    return()
+endif()
+blood_replace(COMPONENT mbedtls TARGET mbedcrypto OBJECT esp_sha SOURCES esp_sha.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
