@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_dac/dac_cosine.c, with parts of
+// components/hal/esp32/include/hal/dac_ll.h.
+
+/// The DAC's cosine wave: every function `components/esp_driver_dac/dac_cosine.c` exports. Both channels take
+/// the wave from one generator, so they share its frequency, and each has an amplitude, phase and offset.
+namespace dac_cosine;
+
+/// A handle: its channel, and whether the channel is started.
+priv const CHANNEL: u32 = 0
+priv const STARTED: u32 = 4
+priv const BYTES: u32 = 8
+
+/// How many channels are started, and the generator's frequency, 0 when no handle has set one.
+priv const USERS: u32 = 0
+priv const HERTZ: u32 = 4
+
+priv const CHANNELS: u32 = 2
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
+priv const CAPS: u32 = 0x804
+
+/// `dac_cosine_config_t`: `offset` is the `int8_t` in the last word's low byte, and `force_set_freq` its bit 8.
+@repr(C) @derive(Copy)
+pub struct Config { channel: u32, hertz: u32, clock: u32, attenuation: u32, phase: u32, offset_and_flags: u32 }
+priv const FORCE_HERTZ: u32 = 1 << 8
+
+/// The generator's step, and its switch.
+priv const SAR_DAC1: u32 = 0x3FF4_8898
+priv const STEP: u32 = 0xFFFF
+priv const TONE: u32 = 1 << 16
+/// Channel 0's offset, attenuation, phase and switch to the generator; channel 1's are 8, 2, 2 and 1 bits up.
+priv const SAR_DAC2: u32 = 0x3FF4_889C
+priv const ATTENUATION_AT: u32 = 16
+priv const PHASE_AT: u32 = 20
+priv const FROM_COSINE_AT: u32 = 24
+/// `DAC_LL_CW_PHASE_180`: the wave upside down.
+priv const INVERTED: u32 = 3
+
+/// `RTC_CNTL_CK8M_DIV_SEL`, three bits, is the 8 MHz oscillator's divider less one.
+priv const RTC_CLOCK_CONF: u32 = 0x3FF4_8070
+/// `SOC_CLK_RC_FAST_FREQ_APPROX`.
+priv const ABOUT_8_MEGAHERTZ: u32 = 8_500_000
+
+priv extern service Data {
+    @c_static("blood_dac_cosine", init: [0; 2]) fn state() -> std.ffi.MutPtr<u32>;
+    @c_symbol("rtc_spinlock") fn rtc_mux() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Driver {
+    fn register(channel: u32, mode: std.ffi.CStr) -> i32 = "dac_priv_register_channel";
+    fn deregister(channel: u32) -> i32 = "dac_priv_deregister_channel";
+    fn enable(channel: u32) -> i32 = "dac_priv_enable_channel";
+    fn disable(channel: u32) -> i32 = "dac_priv_disable_channel";
+    fn rc_fast_enable() -> bool = "periph_rtc_dig_clk8m_enable";
+    fn rc_fast_disable() = "periph_rtc_dig_clk8m_disable";
+    fn rc_fast_hertz() -> u32 = "periph_rtc_dig_clk8m_get_freq";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv const TAG: std.ffi.CStr = c"dac_cosine"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn state() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline(always)
+priv fn rtc_mux() -> u32 needs { Data } { Data.rtc_mux().raw().to_u32() }
+
+@inline(always) @overflow(wrap)
+priv fn rc_fast_divider() -> u32 needs { std.Unsafe } { (idf.reg_read(RTC_CLOCK_CONF) >> 12 & 7) + 1 }
+
+/// The generator's own clock, the 8 MHz oscillator divided, measured with the oscillator on.
+@overflow(wrap)
+priv fn measure() -> u32 needs { std.Unsafe, Driver, idf.Log } {
+    let _ = Driver.rc_fast_enable()
+    let hertz = Driver.rc_fast_hertz() / rc_fast_divider()
+    Driver.rc_fast_disable()
+    if hertz != 0 { return hertz }
+    idf.log_text(idf.WARN, TAG, c"RTC clock calibration failed, using the approximate value as default")
+    ABOUT_8_MEGAHERTZ
+}
+
+/// Writes one of the two-bit fields of a channel.
+@inline(always) @overflow(wrap)
+priv fn set_pair(at: u32, channel: u32, value: u32) needs { std.Unsafe } { idf.reg_field(SAR_DAC2, 3u32 << (at + 2 * channel & 31), value << (at + 2 * channel & 31)) }
+
+/// Sets the generator, unless another channel has and this one doesn't insist, and the channel's share.
+@overflow(wrap)
+priv fn set_wave(c: Config, clock_hertz: u32) needs { std.Unsafe, Data } {
+    if get(state(), HERTZ) == 0 || c.offset_and_flags & FORCE_HERTZ != 0 {
+        let step = ((c.hertz.to_u64() << 16) / clock_hertz.to_u64()).to_u32()
+        idf.reg_field(SAR_DAC1, STEP, if step > STEP { STEP } else { step })
+        set(state(), HERTZ, c.hertz)
+    }
+    set_pair(ATTENUATION_AT, c.channel, c.attenuation)
+    set_pair(PHASE_AT, c.channel, c.phase)
+    // The hardware turns the offset upside down with the wave.
+    let inverted = idf.reg_read(SAR_DAC2) >> (PHASE_AT + 2 * c.channel & 31) & 3 == INVERTED
+    let offset = (if inverted { 0 - c.offset_and_flags } else { c.offset_and_flags }) & 0xFF
+    idf.reg_field(SAR_DAC2, 0xFFu32 << (8 * c.channel & 31), offset << (8 * c.channel & 31))
+}
+
+@export("dac_cosine_new_channel")
+@overflow(wrap)
+pub fn new_channel(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"dac_cosine_new_channel", 44, c"input parameter 'cos_cfg' is NULL") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"dac_cosine_new_channel", 45, c"input parameter 'ret_handle' is NULL") }
+        let c = given.read()
+        if c.channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_cosine_new_channel", 46, c"invalid dac channel id") }
+        if c.hertz < 130 / rc_fast_divider() { return refuse(idf.NOT_SUPPORTED, c"dac_cosine_new_channel", 47, c"The cosine wave frequency is too low") }
+        let now = get(state(), HERTZ)
+        if now != 0 && c.offset_and_flags & FORCE_HERTZ == 0 && c.hertz != now {
+            return refuse(idf.INVALID_STATE, c"dac_cosine_new_channel", 48, c"The cosine wave frequency has set already, not allowed to update unless `force_set_freq` is set")
+        }
+        let handle = idf.Libc.calloc(1, BYTES, CAPS)
+        if handle == 0 { return refuse(idf.NO_MEM, c"dac_cosine_new_channel", 54, c"no memory for the dac cosine handle") }
+        set(handle, CHANNEL, c.channel)
+        let e = Driver.register(c.channel, c"dac cosine")
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_cosine_new_channel", 58, c"E (%lu) %s: %s(%d): register dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): register dac channel %d failed\u{1b}[0m\n", c.channel)
+            idf.Libc.free(handle)
+            return e
+        }
+        let clock_hertz = measure()
+        idf.enter_from_task(rtc_mux())
+        set_wave(c, clock_hertz)
+        idf.exit_from_task(rtc_mux())
+        idf.store(out, handle)
+        idf.OK
+    }
+}
+
+@export("dac_cosine_del_channel")
+@overflow(wrap)
+pub fn del_channel(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        if handle == 0 { return refuse(idf.INVALID_ARG, c"dac_cosine_del_channel", 92, c"input parameter 'handle' is NULL") }
+        if get(handle, STARTED) != 0 { return refuse(idf.INVALID_STATE, c"dac_cosine_del_channel", 93, c"the dac cosine generator is not stopped yet") }
+        let e = Driver.deregister(get(handle, CHANNEL))
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_cosine_del_channel", 96, c"E (%lu) %s: %s(%d): deregister dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): deregister dac channel %d failed\u{1b}[0m\n", get(handle, CHANNEL))
+            return e
+        }
+        if get(state(), USERS) == 0 { set(state(), HERTZ, 0) }
+        idf.Libc.free(handle)
+        idf.OK
+    }
+}
+
+/// As in C, a channel that cannot be enabled leaves the oscillator on.
+@export("dac_cosine_start")
+@overflow(wrap)
+pub fn start(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Log } {
+        if handle == 0 { return refuse(idf.INVALID_ARG, c"dac_cosine_start", 109, c"input parameter 'handle' is NULL") }
+        if get(handle, STARTED) != 0 { return refuse(idf.INVALID_STATE, c"dac_cosine_start", 110, c"the dac channel has already started") }
+        let channel = get(handle, CHANNEL)
+        let _ = Driver.rc_fast_enable()
+        let e = Driver.enable(channel)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_cosine_start", 115, c"E (%lu) %s: %s(%d): enable dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): enable dac channel %d failed\u{1b}[0m\n", channel)
+            return e
+        }
+        idf.enter_from_task(rtc_mux())
+        let users = get(state(), USERS)
+        if users == 0 { idf.reg_set(SAR_DAC1, TONE) }
+        idf.reg_set(SAR_DAC2, 1u32 << (FROM_COSINE_AT + channel & 31))
+        set(state(), USERS, users + 1)
+        set(handle, STARTED, 1)
+        idf.exit_from_task(rtc_mux())
+        idf.OK
+    }
+}
+
+@export("dac_cosine_stop")
+@overflow(wrap)
+pub fn stop(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Log } {
+        if handle == 0 { return refuse(idf.INVALID_ARG, c"dac_cosine_stop", 133, c"input parameter 'handle' is NULL") }
+        if get(handle, STARTED) == 0 { return refuse(idf.INVALID_STATE, c"dac_cosine_stop", 134, c"the dac channel has already stopped") }
+        let channel = get(handle, CHANNEL)
+        let e = Driver.disable(channel)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_cosine_stop", 138, c"E (%lu) %s: %s(%d): disable dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): disable dac channel %d failed\u{1b}[0m\n", channel)
+            return e
+        }
+        idf.enter_from_task(rtc_mux())
+        idf.reg_clear(SAR_DAC2, 1u32 << (FROM_COSINE_AT + channel & 31))
+        let users = get(state(), USERS) - 1
+        set(state(), USERS, users)
+        if users == 0 { idf.reg_clear(SAR_DAC1, TONE) }
+        set(handle, STARTED, 0)
+        idf.exit_from_task(rtc_mux())
+        Driver.rc_fast_disable()
+        idf.OK
+    }
+}
+
+pub fn root() {}
