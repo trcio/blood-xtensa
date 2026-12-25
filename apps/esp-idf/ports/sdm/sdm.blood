@@ -1,0 +1,355 @@
+// SPDX-FileCopyrightText: 2022-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_sdm/src/sdm.c, with parts of
+// components/hal/esp32/include/hal/sdm_ll.h.
+
+/// The sigma-delta modulator driver: every function `components/esp_driver_sdm/src/sdm.c` exports on the
+/// ESP32. The one group of eight channels and the channels in it are this file's own; a caller holds a
+/// channel only by its address. `sdm_channel_set_duty` is a second name of [[set_pulse_density]].
+///
+/// With `CONFIG_SDM_CTRL_FUNC_IN_IRAM` IDF's `linker.lf` puts [[set_pulse_density]] in IRAM.
+namespace sdm;
+
+/// A channel, by byte offset. The power lock's name is there only with `CONFIG_PM_ENABLE`.
+priv const GROUP: u32 = 0
+priv const ID: u32 = 4
+priv const PAD: u32 = 8
+priv const SAMPLE_RATE: u32 = 12
+priv const MUX: u32 = 16
+priv const PM_LOCK: u32 = 24
+priv const STATE: u32 = 28
+priv const PM_NAME: u32 = 32
+priv const BYTES: u32 = 32 + 16 * sdkconfig.PM_ENABLE
+
+/// Its states.
+priv const INIT: u32 = 0
+priv const ENABLED: u32 = 1
+
+/// The group.
+priv const GROUP_MUX: u32 = 0
+priv const GROUP_CLOCK: u32 = 8
+priv const GROUP_CHANNELS: u32 = 12
+priv const GROUP_BYTES: u32 = GROUP_CHANNELS + 4 * CHANNELS
+priv const CHANNELS: u32 = 8
+
+/// `s_platform`: its lock, the group once there is one, and how many hold it.
+priv const PLATFORM_GROUP: u32 = 4
+priv const PLATFORM_HOLDERS: u32 = 8
+
+/// Channel 0's register: the density in its low byte, the prescaler less one in the next.
+priv const SIGMADELTA: u32 = 0x3FF4_4F00
+priv const DENSITY: u32 = 0xFF
+priv const PRESCALE: u32 = 0xFF00
+priv const PRESCALE_MAX: u32 = 256
+
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const FUNC_GPIO: u32 = 2
+priv const CLOCK_APB: u32 = 4
+/// `esp_pm_lock_type_t`.
+priv const PM_APB_FREQ_MAX: u32 = 1
+priv const PM_NO_LIGHT_SLEEP: u32 = 2
+/// `HAL_DIV_ROUND`.
+priv const TO_NEAREST: u32 = 2
+
+/// `SDM_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.SDM_CTRL_FUNC_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+
+/// `sdm_config_t`.
+@repr(C) @derive(Copy)
+pub struct Config { pad: u32, clock: u32, sample_rate: u32, flags: u32 }
+priv const INVERT_OUT: u32 = 1
+priv const LOOP_BACK: u32 = 2
+
+/// `hal_utils_clk_info_t`.
+@repr(C) @derive(Copy)
+pub struct Clock { source_hz: u32, wanted_hz: u32, most: u32, least: u32, rounding: u32 }
+
+priv extern service Data {
+    @c_static("blood_sdm_platform", init: [0; 3]) fn platform() -> std.ffi.MutPtr<u32>;
+    @c_symbol("sigma_delta_periph_signals") fn signals() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Driver {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn clock_hertz(source: u32, precision: u32, mut hertz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn pads_clock(source: u32) -> i32 = "io_mux_set_clock_source";
+    fn divide(mut clock: Clock, mut divider: u32) -> u32 = "hal_utils_calc_clk_div_integer";
+    fn pm_create(kind: u32, arg: i32, name: u32, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn func_sel(pad: u32, func: u32) -> i32 = "gpio_func_sel";
+    fn input_enable(pad: u32) -> i32 = "gpio_input_enable";
+    fn output_disable(pad: u32) -> i32 = "gpio_output_disable";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+    fn name(to: u32, format: std.ffi.CStr, ...group: u32, channel: u32) -> i32 = "sprintf";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv extern service Out {
+    fn no_lock(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, name: u32) = "esp_log_write";
+    fn out_of_range(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, least: u32, most: u32) = "esp_log_write";
+    fn imprecise(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, wanted: u32, real: u32) = "esp_log_write";
+    fn one(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, other: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn created(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, group: u32, channel: u32, at: u32, pad: u32, rate: u32, end: std.ffi.CStr) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"sdm"
+priv const DEBUGS: bool = sdkconfig.SDM_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+priv const ERRORS: bool = sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+/// `LOG_RESET_COLOR`, which ends every line, a debug one too.
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn platform() -> u32 needs { Data } { Data.platform().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn reg(channel: u32) -> u32 { SIGMADELTA + 4 * channel }
+
+/// The group, made for its first channel; 0 without memory for it. The ESP32's modulator has no clock
+/// switch of its own to turn on.
+@overflow(wrap)
+priv fn acquire_group() -> u32 needs { std.Unsafe, Data, Driver, Out, idf.Libc, idf.Log } {
+    let made = false
+    Driver.lock(platform())
+    let group = get(platform(), PLATFORM_GROUP)
+    if group == 0 {
+        group = idf.Libc.calloc(1, GROUP_BYTES, CAPS)
+        if group != 0 {
+            made = true
+            set(platform(), PLATFORM_GROUP, group)
+            set(group, GROUP_MUX, idf.MUX_FREE)
+        }
+    }
+    if group != 0 { set(platform(), PLATFORM_HOLDERS, get(platform(), PLATFORM_HOLDERS) + 1) }
+    Driver.unlock(platform())
+    if DEBUGS && made { Out.two(idf.DEBUG, TAG, c"D (%lu) %s: new group (%d) at %p%s\n", idf.Log.timestamp(), TAG, 0, group, END) }
+    group
+}
+
+@overflow(wrap)
+priv fn release_group(group: u32) needs { std.Unsafe, Data, Driver, Out, idf.Libc, idf.Log } {
+    Driver.lock(platform())
+    let holders = get(platform(), PLATFORM_HOLDERS) - 1
+    set(platform(), PLATFORM_HOLDERS, holders)
+    if holders == 0 {
+        idf.check(get(platform(), PLATFORM_GROUP) != 0, c"sdm.c", 129, c"sdm_release_group_handle", c"s_platform.groups[group_id]")
+        set(platform(), PLATFORM_GROUP, 0)
+    }
+    Driver.unlock(platform())
+    if holders == 0 {
+        idf.Libc.free(group)
+        if DEBUGS { Out.one(idf.DEBUG, TAG, c"D (%lu) %s: del group (%d)%s\n", idf.Log.timestamp(), TAG, 0, END) }
+    }
+}
+
+/// Gives the channel the group's first free place.
+@overflow(wrap)
+priv fn join_group(channel: u32) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+    let group = acquire_group()
+    if group == 0 {
+        idf.refused_number(TAG, c"sdm_register_to_group", 148, c"E (%lu) %s: %s(%d): no mem for group (%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no mem for group (%d)\u{1b}[0m\n", 0)
+        return idf.NO_MEM
+    }
+    let place: u32 = CHANNELS
+    idf.enter_from_task(group + GROUP_MUX)
+    for i in 0..CHANNELS {
+        if get(group, GROUP_CHANNELS + 4 * i) == 0 {
+            set(group, GROUP_CHANNELS + 4 * i, channel)
+            place = i
+            break
+        }
+    }
+    idf.exit_from_task(group + GROUP_MUX)
+    if place < CHANNELS {
+        set(channel, GROUP, group)
+        set(channel, ID, place)
+        return idf.OK
+    }
+    release_group(group)
+    refuse(idf.NOT_FOUND, c"sdm_register_to_group", 167, c"no free channels")
+}
+
+@overflow(wrap)
+priv fn destroy(channel: u32) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+    if get(channel, PM_LOCK) != 0 {
+        let e = Driver.pm_delete(get(channel, PM_LOCK))
+        if e != idf.OK { return refuse(e, c"sdm_destroy", 185, c"delete pm lock failed") }
+    }
+    let group = get(channel, GROUP)
+    if group != 0 {
+        idf.enter_from_task(group + GROUP_MUX)
+        set(group, GROUP_CHANNELS + 4 * get(channel, ID), 0)
+        idf.exit_from_task(group + GROUP_MUX)
+        release_group(group)
+    }
+    idf.Libc.free(channel)
+    idf.OK
+}
+
+/// Makes the lock that keeps the clock from slowing while the channel is enabled.
+@overflow(wrap)
+priv fn create_pm_lock(channel: u32, source: u32) -> i32 needs { std.Unsafe, Driver, Out, idf.Log } {
+    let _ = Driver.name(channel + PM_NAME, c"sdm_%d_%d", 0, get(channel, ID))
+    let e = Driver.pm_create(if source == CLOCK_APB { PM_APB_FREQ_MAX } else { PM_NO_LIGHT_SLEEP }, 0, channel + PM_NAME, channel + PM_LOCK)
+    if e != idf.OK && ERRORS {
+        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): create %s lock failed\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): create %s lock failed\n" }
+        Out.no_lock(idf.ERROR, TAG, format, idf.Log.timestamp(), TAG, c"sdm_new_channel", 226, channel + PM_NAME)
+    }
+    e
+}
+
+/// Sets the prescaler nearest to the rate asked for.
+@overflow(wrap)
+priv fn set_rate(channel: u32, source_hz: u32, wanted: u32) -> i32 needs { std.Unsafe, Driver, Out, idf.Log } {
+    let clock = Clock { source_hz: source_hz, wanted_hz: wanted, most: PRESCALE_MAX + 1, least: 1, rounding: TO_NEAREST }
+    let divider: u32 = 0
+    let real = Driver.divide(mut clock, mut divider)
+    if real == 0 {
+        if ERRORS {
+            let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): sample rate out of range [%lu, %lu] Hz\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): sample rate out of range [%lu, %lu] Hz\n" }
+            Out.out_of_range(idf.ERROR, TAG, format, idf.Log.timestamp(), TAG, c"sdm_new_channel", 252, source_hz / PRESCALE_MAX, source_hz)
+        }
+        return idf.INVALID_ARG
+    }
+    if real != wanted && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: precision loss, expected sample rate %lu Hz runs at %lu Hz\u{1b}[0m\n" } else { c"W (%lu) %s: precision loss, expected sample rate %lu Hz runs at %lu Hz\n" }
+        Out.imprecise(idf.WARN, TAG, format, idf.Log.timestamp(), TAG, wanted, real)
+    }
+    // `sdm_ll_set_prescale`, whose HAL_ASSERT the bounds given above already keep.
+    idf.reg_field(reg(get(channel, ID)), PRESCALE, (divider - 1) << 8)
+    // The rate the prescaler gives, which C divides out again.
+    set(channel, SAMPLE_RATE, real)
+    idf.OK
+}
+
+/// Sets up a channel already in the group: its clock, its pad and its register.
+@overflow(wrap)
+priv fn set_up(channel: u32, c: Config) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Log } {
+    let group = get(channel, GROUP)
+    let id = get(channel, ID)
+    let now = get(group, GROUP_CLOCK)
+    if now != 0 && now != c.clock { return refuse(idf.INVALID_ARG, c"sdm_new_channel", 212, c"clock source conflict") }
+    let hertz: u32 = 0
+    let e = Driver.clock_hertz(c.clock, 0, mut hertz)
+    if e != idf.OK { return refuse(e, c"sdm_new_channel", 214, c"get source clock frequency failed") }
+    if sdkconfig.PM_ENABLE != 0 {
+        let e = create_pm_lock(channel, c.clock)
+        if e != idf.OK { return e }
+    }
+    set(group, GROUP_CLOCK, c.clock)
+    // The modulator runs on the pads' clock, which others share.
+    let e = Driver.pads_clock(c.clock)
+    if e != idf.OK { return refuse(e, c"sdm_new_channel", 231, c"set IO MUX clock source failed") }
+    let _ = Driver.func_sel(c.pad, FUNC_GPIO)
+    if c.flags & LOOP_BACK != 0 { let _ = Driver.input_enable(c.pad) }
+    Driver.connect_out(c.pad, get(Data.signals().raw().to_u32(), 4 * id), c.flags & INVERT_OUT != 0, false)
+    set(channel, PAD, c.pad)
+    let e = set_rate(channel, hertz, c.sample_rate)
+    if e != idf.OK { return e }
+    idf.reg_field(reg(id), DENSITY, 0)
+    set(channel, MUX, idf.MUX_FREE)
+    set(channel, MUX + 4, 0)
+    set(channel, STATE, INIT)
+    idf.OK
+}
+
+@export("sdm_new_channel")
+@overflow(wrap)
+pub fn new_channel(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.SDM_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"sdm_new_channel", 201, c"invalid argument") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"sdm_new_channel", 201, c"invalid argument") }
+        let c = given.read()
+        if c.pad >= 40 || VALID_OUTPUT >> c.pad.to_u64() & 1 == 0 { return refuse(idf.INVALID_ARG, c"sdm_new_channel", 202, c"invalid GPIO number") }
+        let channel = idf.Libc.calloc(1, BYTES, CAPS)
+        if channel == 0 { return refuse(idf.NO_MEM, c"sdm_new_channel", 205, c"no mem for channel") }
+        let joined = join_group(channel)
+        let ready = if joined != idf.OK { refuse(joined, c"sdm_new_channel", 207, c"register to group failed") } else { set_up(channel, c) }
+        if ready != idf.OK {
+            let _ = destroy(channel)
+            return ready
+        }
+        if DEBUGS {
+            Out.created(idf.DEBUG, TAG, c"D (%lu) %s: new sdm channel (%d,%d) at %p, gpio=%d, sample rate=%luHz%s\n", idf.Log.timestamp(), TAG, 0, get(channel, ID), channel, c.pad, get(channel, SAMPLE_RATE), END)
+        }
+        idf.store(out, channel)
+        idf.OK
+    }
+}
+
+@export("sdm_del_channel")
+@overflow(wrap)
+pub fn del_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"sdm_del_channel", 278, c"invalid argument") }
+        if get(channel, STATE) != INIT { return refuse(idf.INVALID_STATE, c"sdm_del_channel", 279, c"channel not in init state") }
+        let _ = Driver.output_disable(get(channel, PAD))
+        if DEBUGS { Out.two(idf.DEBUG, TAG, c"D (%lu) %s: del channel (%d,%d)%s\n", idf.Log.timestamp(), TAG, 0, get(channel, ID), END) }
+        let e = destroy(channel)
+        if e != idf.OK { refuse(e, c"sdm_del_channel", 286, c"destroy channel failed") } else { idf.OK }
+    }
+}
+
+@export("sdm_channel_enable")
+@overflow(wrap)
+pub fn enable(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"sdm_channel_enable", 292, c"invalid argument") }
+        if get(channel, STATE) != INIT { return refuse(idf.INVALID_STATE, c"sdm_channel_enable", 293, c"channel not in init state") }
+        if get(channel, PM_LOCK) != 0 {
+            let e = Driver.pm_acquire(get(channel, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"sdm_channel_enable", 297, c"acquire pm_lock failed") }
+        }
+        set(channel, STATE, ENABLED)
+        idf.OK
+    }
+}
+
+@export("sdm_channel_disable")
+@overflow(wrap)
+pub fn disable(channel: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"sdm_channel_disable", 305, c"invalid argument") }
+        if get(channel, STATE) != ENABLED { return refuse(idf.INVALID_STATE, c"sdm_channel_disable", 306, c"channel not in enable state") }
+        if get(channel, PM_LOCK) != 0 {
+            let e = Driver.pm_release(get(channel, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"sdm_channel_disable", 310, c"release pm_lock failed") }
+        }
+        set(channel, STATE, INIT)
+        idf.OK
+    }
+}
+
+/// `density` is an `int8_t`, of which the register holds the eight bits.
+@export("sdm_channel_set_pulse_density")
+@overflow(wrap)
+pub fn set_pulse_density(channel: u32, density: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log, idf.Early } {
+        if channel == 0 {
+            idf.refused_isr(TAG, c"sdm_channel_set_pulse_density", 318, c"invalid argument")
+            return idf.INVALID_ARG
+        }
+        idf.enter(channel + MUX)
+        idf.reg_field(reg(get(channel, ID)), DENSITY, density)
+        idf.exit(channel + MUX)
+        idf.OK
+    }
+}
+
+pub fn root() {}
