@@ -1,0 +1,18 @@
+# What spi_flash_os_func_app.c marks IRAM_ATTR and DRAM_ATTR, by the names the functions have here.
+[mapping:blood_spi_flash_os_func_app]
+archive: libspi_flash.a
+entries:
+    spi_flash_os_func_app: blood_flash_spi1_functions (noflash)
+    spi_flash_os_func_app: blood_flash_spi1_start (noflash)
+    spi_flash_os_func_app: blood_flash_spi1_end (noflash)
+    spi_flash_os_func_app: blood_flash_spi23_start (noflash)
+    spi_flash_os_func_app: blood_flash_spi23_end (noflash)
+    spi_flash_os_func_app: blood_flash_bg_enable (noflash)
+    spi_flash_os_func_app: blood_flash_bg_disable (noflash)
+    spi_flash_os_func_app: blood_flash_check_yield (noflash)
+    spi_flash_os_func_app: blood_flash_yield (noflash)
+    spi_flash_os_func_app: blood_flash_delay_us (noflash)
+    spi_flash_os_func_app: blood_flash_get_buffer (noflash)
+    spi_flash_os_func_app: blood_flash_release_buffer (noflash)
+    spi_flash_os_func_app: blood_flash_region_protected (noflash)
+    spi_flash_os_func_app: blood_flash_op_status (noflash)

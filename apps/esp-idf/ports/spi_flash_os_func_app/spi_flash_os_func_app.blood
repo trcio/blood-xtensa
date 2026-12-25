@@ -1,0 +1,298 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/spi_flash_os_func_app.c.
+
+/// What the flash driver needs of the system: every function `components/spi_flash/spi_flash_os_func_app.c`
+/// exports, and the two tables of functions a flash chip gets by the bus it is on.
+///
+/// The main flash is on SPI1, which it shares with the cache, so starting an operation there turns the cache off and
+/// ending it turns it on. In between only IRAM may run and only RAM may be read. `linker.lf` places what C marks
+/// `IRAM_ATTR` and `DRAM_ATTR`. A chip on SPI2 or SPI3 only takes its bus.
+///
+/// An erase takes long, and other tasks have to get a turn. The driver asks [[check_yield]] between its steps: once flash work
+/// has gone on for `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS`, with no pause as long as `CONFIG_SPI_FLASH_ERASE_YIELD_TICKS`,
+/// it is time.
+namespace spi_flash_os_func_app;
+
+/// `app_func_arg_t`, what these functions get: the chip's place on the bus, whether to leave the regions of the
+/// running app unprotected (a `bool`), and in microseconds when flash work began and when an operation last ended.
+priv const DEVICE: u32 = 0
+priv const NO_PROTECT: u32 = 4
+priv const ACQUIRED: u32 = 8
+priv const RELEASED: u32 = 12
+priv const CONTEXT_BYTES: u32 = 16
+
+/// `esp_flash_t.os_func` and `.os_func_data`.
+priv const OS_FUNC: u32 = 8
+priv const OS_FUNC_DATA: u32 = 12
+
+/// `SPI1_HOST`, and how many hosts there are.
+priv const SPI1: i32 = 0
+priv const HOSTS: i32 = 3
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+/// `taskSCHEDULER_RUNNING`, `SPI_FLASH_YIELD_REQ_YIELD`, `SPI_FLASH_OS_IS_ERASING_STATUS_FLAG`, `ESP_ERR_TIMEOUT` and
+/// `ESP_ERR_NOT_ALLOWED`.
+priv const RUNNING: i32 = 2
+priv const REQUEST_YIELD: u32 = 1
+priv const IS_ERASING: u32 = 1
+priv const TIMEOUT: i32 = 0x107
+priv const NOT_ALLOWED: i32 = 0x10D
+
+priv const SHARED_BUS: bool = sdkconfig.SPI_FLASH_SHARE_SPI1_BUS != 0
+/// `SPI_FLASH_CACHE_NO_DISABLE`: an app that runs from RAM alone leaves the cache on.
+priv const CACHE_STAYS: bool = sdkconfig.APP_BUILD_TYPE_RAM != 0
+priv const YIELDS: bool = sdkconfig.SPI_FLASH_YIELD_DURING_ERASE != 0
+/// The two times above, in microseconds and ticks. Without `CONFIG_SPI_FLASH_YIELD_DURING_ERASE` a yield is one tick.
+priv const YIELD_TICKS: u32 = if sdkconfig.SPI_FLASH_YIELD_DURING_ERASE != 0 { sdkconfig.SPI_FLASH_ERASE_YIELD_TICKS } else { 1 }
+priv const PAUSE_US: u32 = sdkconfig.SPI_FLASH_ERASE_YIELD_TICKS * (1000 / sdkconfig.FREERTOS_HZ) * 1000
+priv const WORK_US: u32 = sdkconfig.SPI_FLASH_ERASE_YIELD_DURATION_MS * 1000
+
+priv extern service Os {
+    /// `esp_flash_os_functions_t`: start, end, region_protected, delay_us, get_temp_buffer, release_temp_buffer, check_yield,
+    /// yield, get_system_time and set_flash_op_status. C leaves the last one out without `CONFIG_SPI_FLASH_BROWNOUT_RESET`; here
+    /// it does nothing then.
+    @c_static("blood_flash_spi1_functions", init: ["blood_flash_spi1_start", "blood_flash_spi1_end", "blood_flash_region_protected", "blood_flash_delay_us", "blood_flash_get_buffer",
+        "blood_flash_release_buffer", "blood_flash_check_yield", "blood_flash_yield", 0, "blood_flash_op_status"], const: true) fn spi1_functions() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_spi23_functions", init: ["blood_flash_spi23_start", "blood_flash_spi23_end", 0, "blood_flash_delay_us", "blood_flash_get_buffer", "blood_flash_release_buffer",
+        "blood_flash_check_yield", "blood_flash_yield", 0, 0], const: true) fn spi23_functions() -> std.ffi.Ptr<u32>;
+    /// `main_flash_arg`: the main flash's own [[DEVICE]] and so on.
+    @c_static("blood_flash_main_context", init: [0; 4]) fn main_context() -> std.ffi.MutPtr<u32>;
+    /// `s_spi1_flash_mutex`, for an app that runs from RAM.
+    @c_static("blood_flash_spi1_mutex", init: [0]) fn mutex() -> std.ffi.MutPtr<u32>;
+    fn acquire(lock: u32) = "_lock_acquire";
+    fn release(lock: u32) = "_lock_release";
+    fn cache_off() = "spi_flash_disable_interrupts_caches_and_other_cpu";
+    fn cache_on() = "spi_flash_enable_interrupts_caches_and_other_cpu";
+    fn time() -> i64 = "esp_system_get_time";
+    fn delay_us(us: u32) = "esp_rom_delay_us";
+    fn scheduler() -> i32 = "xTaskGetSchedulerState";
+    fn delay(ticks: u32) = "vTaskDelay";
+    fn largest_free(caps: u32) -> u32 = "heap_caps_get_largest_free_block";
+    fn allocate(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn is_writable(at: u32, bytes: u32) -> bool = "esp_partition_is_flash_region_writable";
+    fn is_safe(at: u32, bytes: u32) -> bool = "esp_partition_main_flash_region_safe";
+    fn set_erasing(on: bool) = "spi_flash_set_erasing_flag";
+    fn log_buffer(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, buffer: u32, bytes: u32) = "esp_log_write";
+}
+
+priv extern service Bus {
+    @c_symbol("g_main_spi_bus_lock") fn main_lock() -> std.ffi.Ptr<u32>;
+    @c_symbol("g_spi_lock_main_flash_dev") fn main_device() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_flash_bg_enable") fn cache_on() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_flash_bg_disable") fn cache_off() -> std.ffi.Ptr<u32>;
+    fn acquire(device: u32, ticks: u32) -> i32 = "spi_bus_lock_acquire_start";
+    fn touch(device: u32) -> bool = "spi_bus_lock_touch";
+    fn release(device: u32) -> i32 = "spi_bus_lock_acquire_end";
+    fn set_background(lock: u32, on: u32, off: u32, arg: u32) = "spi_bus_lock_set_bg_control";
+    fn init_main_device() -> i32 = "spi_bus_lock_init_main_dev";
+}
+
+@inline(always) @overflow(wrap)
+priv fn now() -> u32 needs { Os } { Os.time().to_u32() }
+
+// The bus and the cache
+
+@inline(always) @overflow(wrap)
+priv fn take_bus(context: u32) -> i32 needs { std.Unsafe, Bus } {
+    let device = idf.load(context + DEVICE)
+    let e = Bus.acquire(device, idf.FOREVER)
+    if e == idf.OK { let _ = Bus.touch(device) }
+    e
+}
+
+/// Notes when an operation ended.
+@inline(always) @overflow(wrap)
+priv fn ended(context: u32) needs { std.Unsafe, Os } { if YIELDS { idf.store(context + RELEASED, now()) } }
+
+@export("blood_flash_spi23_start")
+pub fn spi23_start(context: u32) -> i32 { provide { std.Unsafe, Bus } { take_bus(context) } }
+@export("blood_flash_spi23_end")
+@overflow(wrap)
+pub fn spi23_end(context: u32) -> i32 {
+    provide { std.Unsafe, Os, Bus } {
+        let e = Bus.release(idf.load(context + DEVICE))
+        ended(context)
+        e
+    }
+}
+
+/// With the bus shared, the bus lock itself turns the cache off and on, by the two functions below.
+@export("blood_flash_spi1_start")
+pub fn spi1_start(context: u32) -> i32 {
+    provide { std.Unsafe, Os, Bus } {
+        if SHARED_BUS { return take_bus(context) }
+        if CACHE_STAYS { Os.acquire(Os.mutex().raw().to_u32()) } else { Os.cache_off() }
+        idf.OK
+    }
+}
+@export("blood_flash_spi1_end")
+@overflow(wrap)
+pub fn spi1_end(context: u32) -> i32 {
+    provide { std.Unsafe, Os, Bus } {
+        let e: i32 = idf.OK
+        if SHARED_BUS { e = Bus.release(idf.load(context + DEVICE)) } else if CACHE_STAYS { Os.release(Os.mutex().raw().to_u32()) } else { Os.cache_on() }
+        ended(context)
+        e
+    }
+}
+
+@export("blood_flash_bg_enable")
+pub fn background_enable(_arg: u32) { provide { Os } { Os.cache_on() } }
+@export("blood_flash_bg_disable")
+pub fn background_disable(_arg: u32) { provide { Os } { Os.cache_off() } }
+
+// Waiting
+
+@export("blood_flash_check_yield")
+@overflow(wrap)
+pub fn check_yield(context: u32, chip_status: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        idf.check(chip_status == 0, c"spi_flash_os_func_app.c", 174, c"spi_flash_os_check_yield", c"chip_status == 0")
+        let due = false
+        if YIELDS {
+            let time = now()
+            // A pause that was long enough counts as a yield.
+            if time - idf.load(context + RELEASED) >= PAUSE_US { idf.store(context + ACQUIRED, time) } else { due = time - idf.load(context + ACQUIRED) >= WORK_US }
+        }
+        if out != 0 { idf.store(out, if due { REQUEST_YIELD } else { 0 }) }
+        if due { idf.OK } else { TIMEOUT }
+    }
+}
+
+@export("blood_flash_yield")
+@overflow(wrap)
+pub fn yield_now(context: u32, _status: u32) -> i32 {
+    provide { std.Unsafe, Os } {
+        if Os.scheduler() == RUNNING { Os.delay(YIELD_TICKS) }
+        idf.store(context + ACQUIRED, now())
+        idf.OK
+    }
+}
+
+@export("blood_flash_delay_us")
+pub fn delay_us(_context: u32, us: u32) -> i32 {
+    provide { Os } { Os.delay_us(us) }
+    idf.OK
+}
+
+// Buffers in internal memory
+
+/// A buffer of `wanted` bytes, or of what the largest free block holds. Another task may take that first, so it tries
+/// five times.
+@export("blood_flash_get_buffer")
+@overflow(wrap)
+pub fn get_buffer(_context: u32, wanted: u32, out: u32) -> u32 {
+    provide { std.Unsafe, Os, idf.Log } {
+        let (buffer, bytes, tries): (u32, u32, u32) = (0, wanted, 5)
+        while buffer == 0 && tries != 0 {
+            let largest = Os.largest_free(CAP_INTERNAL_8BIT)
+            bytes = ((if bytes < largest { bytes } else { largest }) + 3) & ~3u32
+            buffer = Os.allocate(bytes, CAP_INTERNAL_8BIT)
+            tries -= 1
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE {
+            Os.log_buffer(idf.VERBOSE, c"spi_flash", if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: allocate temp buffer: %p (%d)\u{1b}[0m\n" } else { c"V (%lu) %s: allocate temp buffer: %p (%d)\n" },
+                idf.Log.timestamp(), c"spi_flash", buffer, bytes)
+        }
+        idf.store(out, if buffer != 0 { bytes } else { 0 })
+        buffer
+    }
+}
+@export("blood_flash_release_buffer")
+pub fn release_buffer(_context: u32, buffer: u32) { provide { idf.Libc } { idf.Libc.free(buffer) } }
+
+// What may be written
+
+@export("blood_flash_region_protected")
+@overflow(wrap)
+pub fn region_protected(context: u32, at: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Os } {
+        if !Os.is_writable(at, bytes) { return NOT_ALLOWED }
+        if sdkconfig.SPI_FLASH_DANGEROUS_WRITE_ALLOWED != 0 || idf.load_u8(context + NO_PROTECT) != 0 || Os.is_safe(at, bytes) { idf.OK } else { idf.NOT_SUPPORTED }
+    }
+}
+
+/// Tells `flash_brownout_hook.c` whether the flash is being erased, for when the power fails.
+@export("blood_flash_op_status")
+pub fn op_status(status: u32) { provide { Os } { if sdkconfig.SPI_FLASH_BROWNOUT_RESET != 0 { Os.set_erasing(status & IS_ERASING != 0) } } }
+
+// Setting a chip up
+
+@inline
+priv fn uses_bus_lock(host: i32) -> bool { host != SPI1 || SHARED_BUS }
+
+@export("esp_flash_init_os_functions")
+@overflow(wrap)
+pub fn init_os_functions(chip: u32, host: i32, device: u32) -> i32 {
+    provide { std.Unsafe, Os } {
+        if uses_bus_lock(host) && device == 0 { return idf.INVALID_ARG }
+        let context = Os.allocate(CONTEXT_BYTES, CAP_INTERNAL_8BIT)
+        idf.store(chip + OS_FUNC_DATA, context)
+        if context == 0 { return idf.NO_MEM }
+        // Before the host is looked at. C does it after, so for one that doesn't exist its clean-up takes the lock's
+        // address out of memory nobody wrote.
+        idf.store(context + DEVICE, device)
+        idf.store(context + NO_PROTECT, 1)
+        idf.store(context + ACQUIRED, 0)
+        idf.store(context + RELEASED, 0)
+        if host < 0 || host >= HOSTS { return idf.INVALID_ARG }
+        idf.store(chip + OS_FUNC, (if host == SPI1 { Os.spi1_functions() } else { Os.spi23_functions() }).raw().to_u32())
+        idf.OK
+    }
+}
+
+@export("esp_flash_deinit_os_functions")
+@overflow(wrap)
+pub fn deinit_os_functions(chip: u32, out_device: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        let context = idf.load(chip + OS_FUNC_DATA)
+        if context != 0 {
+            idf.store(out_device, idf.load(context + DEVICE))
+            idf.Libc.free(context)
+        }
+        idf.store(chip + OS_FUNC, 0)
+        idf.store(chip + OS_FUNC_DATA, 0)
+        idf.OK
+    }
+}
+
+@export("esp_flash_init_main_bus_lock")
+pub fn init_main_bus_lock() -> i32 {
+    provide { std.Unsafe, Bus } {
+        if !SHARED_BUS { return idf.NOT_SUPPORTED }
+        Bus.set_background(Bus.main_lock().read_unchecked(), Bus.cache_on().raw().to_u32(), Bus.cache_off().raw().to_u32(), 0)
+        Bus.init_main_device()
+    }
+}
+
+@export("esp_flash_app_enable_os_functions")
+@overflow(wrap)
+pub fn enable_os_functions(chip: u32) -> i32 {
+    provide { std.Unsafe, Os, Bus } {
+        let context = Os.main_context().raw().to_u32()
+        idf.store(context + DEVICE, Bus.main_device().read_unchecked())
+        idf.store(context + NO_PROTECT, 0)
+        idf.store(context + ACQUIRED, 0)
+        idf.store(context + RELEASED, 0)
+        idf.store(chip + OS_FUNC, Os.spi1_functions().raw().to_u32())
+        idf.store(chip + OS_FUNC_DATA, context)
+        idf.OK
+    }
+}
+
+@export("esp_flash_set_dangerous_write_protection")
+@overflow(wrap)
+pub fn set_dangerous_write_protection(chip: u32, protect: bool) -> i32 {
+    provide { std.Unsafe } {
+        if sdkconfig.SPI_FLASH_DANGEROUS_WRITE_ALLOWED != 0 { return idf.OK }
+        if chip == 0 { return idf.INVALID_ARG }
+        let context = idf.load(chip + OS_FUNC_DATA)
+        if context != 0 { idf.store_u8(context + NO_PROTECT, if protect { 0 } else { 1 }) }
+        idf.OK
+    }
+}
+
+pub fn root() {}
