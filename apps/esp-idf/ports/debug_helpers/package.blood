@@ -1,0 +1,2 @@
+/// `components/esp_system/port/arch/xtensa/debug_helpers.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "debug_helpers", entry: "debug_helpers.root", ffi: Ffi { symbols: ["*", "@asm"] } }

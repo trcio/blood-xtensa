@@ -1,0 +1,250 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/arch/xtensa/debug_helpers.c, with parts of
+// components/esp_hw_support/include/esp_memory_utils.h and esp_cpu_utils.h.
+
+/// Backtraces: every function `components/esp_system/port/arch/xtensa/debug_helpers.c` exports. Each frame's registers are
+/// saved just under the stack pointer of the function it called, so a walk needs the memory of the stack and no more.
+///
+/// The panic handler prints one, with the other core stopped. `linker.lf` puts these functions in IRAM, as C has them; their
+/// texts are in flash, as gcc leaves them, and the handler turns the cache on before it prints.
+namespace debug_helpers;
+
+priv const ONE_CORE: bool = sdkconfig.FREERTOS_UNICORE != 0
+priv const FAIL: i32 = -1
+
+/// `esp_backtrace_frame_t`: a function's address and stack pointer, its caller's address, and the exception's frame.
+@repr(C) @derive(Copy)
+pub struct Frame { pc: u32, sp: u32, next_pc: u32, exception: u32 }
+
+/// Fields of `XtExcFrame`, and `EXCCAUSE_INSTR_PROHIBITED`.
+priv const SAVED_PC: u32 = 4
+priv const SAVED_A0: u32 = 12
+priv const SAVED_A1: u32 = 16
+priv const CAUSE: u32 = 80
+priv const NO_INSTRUCTION: u32 = 20
+
+/// `TaskSnapshot_t`: the task, the top of its stack and the end of it.
+priv const SNAPSHOT_BYTES: u32 = 12
+priv const TOP: u32 = 4
+
+/// `cur_task_backtrace_ctrl_t`: what the two cores tell each other, and for each its task and where that starts.
+@repr(C) @derive(Copy)
+pub struct Control { ready: u32, finished: u32, task_0: u32, pc_0: u32, sp_0: u32, next_0: u32, task_1: u32, pc_1: u32, sp_1: u32, next_1: u32 }
+priv const FINISHED: u32 = 4
+priv const TASKS: u32 = 8
+priv const TASK_BYTES: u32 = 16
+
+priv extern service Data {
+    /// `DEBUG_HELPER_TAG`, which C exports: a pointer to "DBG HLPR".
+    @c_static("blood_debug_helper_tag", init: [0x20474244, 0x52504C48, 0], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("DEBUG_HELPER_TAG", init: ["blood_debug_helper_tag"]) fn exported_tag() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Os {
+    fn executable(p: u32) -> bool = "esp_ptr_executable";
+    fn in_external(sp: u32) -> bool = "esp_stack_ptr_in_extram";
+    fn start(pc_at: u32, sp_at: u32, next_at: u32) = "esp_backtrace_get_start";
+    fn start_here(mut pc: u32, mut sp: u32, mut next_pc: u32) = "esp_backtrace_get_start";
+    fn suspend_all() = "vTaskSuspendAll";
+    fn resume_all() -> i32 = "xTaskResumeAll";
+    fn current() -> u32 = "xTaskGetCurrentTaskHandle";
+    fn count() -> u32 = "uxTaskGetNumberOfTasks";
+    fn snapshots(at: u32, most: u32, stack_size: u32) -> u32 = "uxTaskGetSnapshotAll";
+    fn name(task: u32) -> u32 = "pcTaskGetName";
+    fn on_core(core: u32, function: u32, arg: u32) -> i32 = "esp_ipc_call";
+    @c_symbol("blood_backtrace_other_core") fn other_core() -> std.ffi.CFn<u64>;
+    /// This file's [[print_from]], for the functions here that call it.
+    fn print(depth: i32, mut frame: Frame, panic: bool) -> i32 = "esp_backtrace_print_from_frame";
+    /// Clears it, and answers its address, which the other core needs.
+    fn clear(mut control: Control, byte: u32, bytes: u32) -> u32 = "memset";
+}
+
+priv extern service Out {
+    fn panic_text(text: std.ffi.CStr) = "panic_print_str";
+    fn panic_hex(n: u32) = "panic_print_hex";
+    fn text(format: std.ffi.CStr) = "esp_rom_printf";
+    fn name(format: u32) = "esp_rom_printf";
+    fn entry(format: std.ffi.CStr, ...pc: u32, sp: u32) = "esp_rom_printf";
+}
+
+/// `esp_cpu_process_stack_pc`: a return address carries the size of the call in its top two bits, and is that of the
+/// instruction after it.
+@inline(always) @overflow(wrap)
+priv fn call_of(pc: u32) -> u32 { (if pc & 0x8000_0000 != 0 { pc & 0x3FFF_FFFF | 0x4000_0000 } else { pc }) - 3 }
+
+/// `esp_stack_ptr_is_sane`.
+@inline(always)
+priv fn is_stack(sp: u32) -> bool needs { Os } {
+    sp >= 0x3FFA_E010 && sp <= 0x3FFF_FFF0 && sp & 15 == 0 || sdkconfig.FREERTOS_TASK_CREATE_ALLOW_EXT_MEM != 0 && Os.in_external(sp) || sdkconfig.ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP != 0 && sp >= 0x3FF8_0000 && sp < 0x3FF8_2000
+}
+
+/// Goes up to `frame`'s caller, whose stack pointer and own caller are in the 16 bytes below `frame`'s stack pointer.
+@inline(always) @overflow(wrap)
+priv fn up(mut frame: Frame) -> bool needs { std.Unsafe, Os } {
+    let saved = frame.sp - 16
+    frame.pc = frame.next_pc
+    frame.next_pc = idf.load(saved)
+    frame.sp = idf.load(saved + 4)
+    is_stack(frame.sp) && Os.executable(call_of(frame.pc))
+}
+
+@export("esp_backtrace_get_next_frame")
+@overflow(wrap)
+pub fn next_frame(at: u32) -> bool {
+    provide { std.Unsafe, Os } {
+        let frame = Frame { pc: 0, sp: idf.load(at + 4), next_pc: idf.load(at + 8), exception: 0 }
+        let sane = up(mut frame)
+        idf.store(at, frame.pc)
+        idf.store(at + 4, frame.sp)
+        idf.store(at + 8, frame.next_pc)
+        sane
+    }
+}
+
+@inline(never)
+priv fn blood_backtrace_entry(pc: u32, sp: u32, panic: bool) needs { Out } {
+    if panic {
+        Out.panic_text(c" 0x")
+        Out.panic_hex(pc)
+        Out.panic_text(c":0x")
+        Out.panic_hex(sp)
+    } else {
+        Out.entry(c" 0x%08lX:0x%08lX", pc, sp)
+    }
+}
+
+@inline(always)
+priv fn say(at: std.ffi.CStr, panic: bool) needs { Out } { if panic { Out.panic_text(at) } else { Out.text(at) } }
+
+/// Prints up to `depth` callers of the frame at `at`, through the panic handler's own output or the ROM's.
+@export("esp_backtrace_print_from_frame")
+@overflow(wrap)
+pub fn print_from(depth: i32, at: u32, panic: bool) -> i32 {
+    provide { std.Unsafe, Os, Out } {
+        if depth <= 0 { return idf.INVALID_ARG }
+        let frame = Frame { pc: idf.load(at), sp: idf.load(at + 4), next_pc: idf.load(at + 8), exception: idf.load(at + 12) }
+        say(c"\r\n\r\nBacktrace:", panic)
+        blood_backtrace_entry(call_of(frame.pc), frame.sp, panic)
+        // A jump to nowhere leaves the first address wrong and the rest right.
+        let corrupted = !(is_stack(frame.sp) && (Os.executable(call_of(frame.pc)) || frame.exception != 0 && idf.load(frame.exception + CAUSE) == NO_INSTRUCTION))
+        let left = depth
+        while left > 0 && frame.next_pc != 0 && !corrupted {
+            left -= 1
+            if !up(mut frame) { corrupted = true }
+            blood_backtrace_entry(call_of(frame.pc), frame.sp, panic)
+        }
+        let code = idf.OK
+        if corrupted {
+            say(c" |<-CORRUPTED", panic)
+            code = FAIL
+        } else if frame.next_pc != 0 {
+            say(c" |<-CONTINUES", panic)
+        }
+        say(c"\r\n\r\n", panic)
+        code
+    }
+}
+
+@export("esp_backtrace_print")
+pub fn print(depth: i32) -> i32 {
+    provide { Os } {
+        let pc: u32 = 0
+        let sp: u32 = 0
+        let next_pc: u32 = 0
+        Os.start_here(mut pc, mut sp, mut next_pc)
+        let frame = Frame { pc: pc, sp: sp, next_pc: next_pc, exception: 0 }
+        Os.print(depth, mut frame, false)
+    }
+}
+
+/// What this core runs, and where its caller is: that can't change while the scheduler is suspended.
+@inline(always) @overflow(wrap)
+priv fn note_current(control: u32) needs { std.Unsafe, Os, idf.Cpu } {
+    let at = control + TASKS + TASK_BYTES * idf.core_id()
+    idf.store(at, Os.current())
+    Os.start(at + 4, at + 8, at + 12)
+}
+
+/// The other core's part of [[print_all]]: it stands still until that is done.
+@export("blood_backtrace_other_core")
+@overflow(wrap)
+pub fn other_core(control: u32) {
+    provide { std.Unsafe, Os, idf.Cpu } {
+        Os.suspend_all()
+        note_current(control)
+        idf.reg_write(control, 1)
+        while idf.reg_read(control + FINISHED) == 0 {}
+        let _ = Os.resume_all()
+    }
+}
+
+/// `ESP_GOTO_ON_FALSE` in [[print_all]].
+@inline(always)
+priv fn refuse(line: i32, reason: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.check(idf.ERROR, c"DBG HLPR", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"DBG HLPR", c"esp_backtrace_print_all_tasks", line, reason)
+    }
+}
+
+/// Prints a backtrace of every task. One that runs now starts at the caller of the function that asked it, any other where
+/// it was when it stopped.
+@export("esp_backtrace_print_all_tasks")
+@overflow(wrap)
+pub fn print_all(depth: i32) -> i32 {
+    provide { std.Unsafe, Os, Out, idf.Cpu, idf.Libc, idf.Log } {
+        let shared = Control { ready: 0, finished: 0, task_0: 0, pc_0: 0, sp_0: 0, next_0: 0, task_1: 0, pc_1: 0, sp_1: 0, next_1: 0 }
+        let control = Os.clear(mut shared, 0, 40)
+        let count = Os.count()
+        let snapshots = idf.Libc.calloc_r(0, count, SNAPSHOT_BYTES)
+        if snapshots == 0 {
+            refuse(164, c"Task snapshot alloc failed")
+            return idf.NO_MEM
+        }
+        if !ONE_CORE {
+            let asked = Os.on_core(if idf.core_id() == 0 { 1 } else { 0 }, std.ffi.CFn.raw(Os.other_core()).to_u32(), control)
+            if asked != idf.OK {
+                refuse(168, c"IPC call failed")
+                idf.Libc.free(snapshots)
+                return asked
+            }
+            while idf.reg_read(control) == 0 {}
+        }
+        Os.suspend_all()
+        note_current(control)
+        let seen = Os.snapshots(snapshots, count, 0)
+        if seen > count { seen = count }
+        let code = idf.OK
+        let i: u32 = 0
+        while i != seen {
+            let snapshot = snapshots + SNAPSHOT_BYTES * i
+            let task = idf.load(snapshot)
+            let frame = Frame { pc: 0, sp: 0, next_pc: 0, exception: 0 }
+            // C starts a task that runs on either core where this core's starts, and so does this.
+            if task == idf.load(control + TASKS) || !ONE_CORE && task == idf.load(control + TASKS + TASK_BYTES) {
+                let at = control + TASKS + TASK_BYTES * idf.core_id()
+                frame.pc = idf.load(at + 4)
+                frame.sp = idf.load(at + 8)
+                frame.next_pc = idf.load(at + 12)
+            } else {
+                let saved = idf.load(snapshot + TOP)
+                frame.pc = idf.load(saved + SAVED_PC)
+                frame.sp = idf.load(saved + SAVED_A1)
+                frame.next_pc = idf.load(saved + SAVED_A0)
+            }
+            let name = Os.name(task)
+            if name != 0 { Out.name(name) } else { Out.text(c"No Name") }
+            let printed = Os.print(depth, mut frame, false)
+            if printed != idf.OK { code = printed }
+            i += 1
+        }
+        let _ = Os.resume_all()
+        if !ONE_CORE { idf.reg_write(control + FINISHED, 1) }
+        idf.Libc.free(snapshots)
+        code
+    }
+}
+
+pub fn root() {}

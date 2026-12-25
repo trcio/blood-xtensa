@@ -1,0 +1,9 @@
+# debug_helpers.c marks its functions IRAM_ATTR, but for the one the other core runs. The last is its print_entry.
+[mapping:blood_debug_helpers]
+archive: libesp_system.a
+entries:
+    debug_helpers: esp_backtrace_get_next_frame (noflash)
+    debug_helpers: esp_backtrace_print_from_frame (noflash)
+    debug_helpers: esp_backtrace_print (noflash)
+    debug_helpers: esp_backtrace_print_all_tasks (noflash)
+    debug_helpers: blood_backtrace_entry (noflash)
