@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/panic_handler.c, with parts of
+// components/esp_hw_support/include/esp_cpu.h and components/xtensa/include/xt_utils.h.
+
+/// The way into a panic: everything `components/esp_system/port/panic_handler.c` exports. The assembly calls [[panicked]]
+/// for a watchdog, a cache error or a double exception and [[unhandled]] for an exception nobody took, with the frame of
+/// what ran. One core goes on: the other is stopped, the watchdogs give way to the RTC's, and `panic.c` prints.
+///
+/// The two that the assembly calls are in IRAM, by `linker.lf`, and turn the flash cache on first; the rest is in flash,
+/// unless `CONFIG_ESP_PANIC_HANDLER_IRAM` has IDF's own `linker.lf` move it. No check in here may trap.
+namespace panic_handler;
+
+priv const ONE_CORE: bool = sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0
+priv const IN_RAM: bool = sdkconfig.APP_BUILD_TYPE_PURE_RAM_APP != 0
+
+/// `PANIC_RSN_INTWDT_CPU0`, `_CPU1` and `PANIC_RSN_CACHEERR`, which the assembly puts where an exception's cause goes.
+priv const WATCHDOG_0: u32 = 5
+priv const WATCHDOG_1: u32 = 6
+priv const CACHE_ERROR: u32 = 7
+
+/// `panic_info_t`; `PANIC_EXCEPTION_FAULT` is the exception until something says better.
+@repr(C) @derive(Copy)
+pub struct Info { core: u32, exception: u32, reason: u32, description: u32, details: u32, state: u32, address: u32, frame: u32, pseudo: u32 }
+priv const FAULT: u32 = 4
+
+/// How long the RTC's watchdog leaves the panic: ten seconds, and those a restart waits.
+priv const TIME_MS: u32 = (sdkconfig.ESP_SYSTEM_PANIC_REBOOT_DELAY_SECONDS + 10) * 1000
+
+priv extern service Data {
+    /// The frame each core came with.
+    @c_static("g_exc_frames", init: [0, 0]) fn frames() -> std.ffi.MutPtr<u32>;
+    @c_symbol("g_panic_abort") fn aborted() -> std.ffi.Ptr<u8>;
+    /// The linker's: an address that says it is none.
+    @c_symbol("_invalid_pc_placeholder") fn nowhere() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_panic_print_state") fn print_state() -> std.ffi.CFn<u64>;
+    /// "Unknown".
+    @c_static("blood_panic_unknown", init: [0x6E6B6E55, 0x006E776F], const: true) fn unknown() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Panic {
+    fn handle(mut info: Info) = "esp_panic_handler";
+    fn count_entry() = "esp_panic_handler_increment_entry_count";
+    fn feed_watchdogs() = "esp_panic_handler_feed_wdts";
+    fn watch(ms: u32) = "esp_panic_handler_enable_rtc_wdt";
+    fn stop_watchdogs() = "esp_panic_handler_disable_timg_wdts";
+    fn registers(frame: u32, core: i32) = "panic_print_registers";
+    fn backtrace(frame: u32, core: i32) = "panic_print_backtrace";
+    fn print(text: std.ffi.CStr) = "panic_print_str";
+    fn cause(frame: u32) -> u32 = "panic_get_cause";
+    fn address(frame: u32) -> u32 = "panic_get_address";
+    fn set_address(frame: u32, address: u32) = "panic_set_address";
+    fn is_pseudo(frame: u32, mut info: Info) -> bool = "panic_soc_check_pseudo_cause";
+    fn describe_pseudo(frame: u32, mut info: Info) = "panic_soc_fill_info";
+    fn describe(frame: u32, mut info: Info) = "panic_arch_fill_info";
+}
+
+priv extern service Chip {
+    fn who_missed_cache() -> i32 = "esp_cache_err_get_cpuid";
+    fn stall(core: i32) = "esp_cpu_stall";
+    fn delay(us: u32) = "esp_rom_delay_us";
+    fn forget_stall() = "esp_ipc_isr_stall_abort";
+    fn cache_on() -> bool = "spi_flash_cache_enabled";
+    fn turn_cache_on(core: u32) = "spi_flash_enable_cache";
+    fn executable(p: u32) -> bool = "esp_ptr_executable";
+    fn restart() = "esp_restart_noos";
+    fn restart_digital() = "esp_restart_noos_dig";
+    /// `DSRSET`, by which the debug module says whether a debugger is there.
+    @asm("rer %0, %1") fn external(at: u32) -> u32;
+}
+priv const DEBUG_STATUS: u32 = 0x10_200C
+
+@inline(always) @overflow(wrap)
+priv fn frame_of(core: u32) -> u32 needs { Data } { Data.frames().raw().to_u32() + 4 * core }
+
+/// A core's registers, but for an abort, whose place its backtrace says, and its backtrace.
+@inline(never)
+priv fn print_core(frame: u32, core: i32) needs { std.Unsafe, Data, Panic } {
+    if idf.load_u8(Data.aborted().raw().to_u32()) == 0 {
+        Panic.registers(frame, core)
+        Panic.print(c"\r\n")
+    }
+    Panic.backtrace(frame, core)
+    Panic.print(c"\r\n")
+}
+
+/// `print_state`, which `panic.c` calls: the core that failed, then the other if it came here too.
+@export("blood_panic_print_state")
+pub fn print_state(frame: u32) {
+    provide { std.Unsafe, Data, Panic } {
+        let failed = if ONE_CORE || frame == idf.load(frame_of(0)) { 0 } else { 1 }
+        print_core(frame, failed)
+        if !ONE_CORE {
+            let other = if failed == 0 { 1 } else { 0 }
+            let its = idf.load(frame_of(other.to_u32()))
+            if its != 0 { print_core(its, other) }
+        }
+    }
+}
+
+/// Whether this core only waits: the watchdog names one core, and so may a cache error, whose interrupt comes to both.
+@inline(always)
+priv fn is_bystander(frame: u32, core: u32) -> bool needs { std.Unsafe, Data, Panic, Chip } {
+    let cause = Panic.cause(frame)
+    if cause == WATCHDOG_0 { return core == 1 }
+    if cause == WATCHDOG_1 { return core == 0 }
+    if cause != CACHE_ERROR { return false }
+    let who = Chip.who_missed_cache()
+    // Nobody knows: core 0 prints both.
+    if who == -1 { return core != 0 }
+    if who == core.to_i32() { return false }
+    idf.store(frame_of(core), 0)
+    true
+}
+
+@inline(never)
+priv fn blood_panic(frame: u32, pseudo: bool) needs { std.Unsafe, Data, Panic, Chip, idf.Cpu } {
+    // With two cores the watchdogs wait until only one core is left to see to them.
+    if ONE_CORE { Panic.feed_watchdogs() }
+    Panic.count_entry()
+    let core = idf.core_id()
+    idf.store(frame_of(core), frame)
+    if !ONE_CORE && pseudo && is_bystander(frame, core) { while true {} }
+    // The RTC's watchdog can reset all of the chip, which the others can't: with the other core stopped, a reset of theirs
+    // would leave it stopped.
+    Panic.watch(TIME_MS)
+    Panic.stop_watchdogs()
+    if !ONE_CORE {
+        Chip.delay(1)
+        Chip.stall(if core == 0 { 1 } else { 0 })
+    }
+    if !ONE_CORE { Chip.forget_stall() }
+    if Chip.external(DEBUG_STATUS) & 1 != 0 {
+        // GDB can't name an address that isn't code.
+        let at = Panic.address(frame)
+        if !(Chip.executable(at & 0x3FFF_FFFF | 0x4000_0000) && at & 0xC000_0000 != 0) { Panic.set_address(frame, Data.nowhere().raw().to_u32()) }
+    }
+    let info = Info { core: core, exception: FAULT, reason: Data.unknown().raw().to_u32(), description: 0, details: 0, state: 0, address: 0, frame: 0, pseudo: 0 }
+    let is_pseudo = Panic.is_pseudo(frame, mut info) || pseudo
+    info.pseudo = if is_pseudo { 1 } else { 0 }
+    if is_pseudo { Panic.describe_pseudo(frame, mut info) } else { Panic.describe(frame, mut info) }
+    info.state = std.ffi.CFn.raw(Data.print_state()).to_u32()
+    info.frame = frame
+    Panic.handle(mut info)
+}
+
+@inline(always)
+priv fn open_cache() needs { Chip, idf.Cpu } {
+    if !IN_RAM && !Chip.cache_on() {
+        if !ONE_CORE { Chip.forget_stall() }
+        Chip.turn_cache_on(idf.core_id())
+    }
+}
+
+@export("panicHandler")
+pub fn panicked(frame: u32) {
+    provide { std.Unsafe, Data, Panic, Chip, idf.Cpu } {
+        open_cache()
+        blood_panic(frame, true)
+    }
+}
+
+@export("xt_unhandled_exception")
+pub fn unhandled(frame: u32) {
+    provide { std.Unsafe, Data, Panic, Chip, idf.Cpu } {
+        open_cache()
+        blood_panic(frame, false)
+    }
+}
+
+/// A cache error stays until the whole digital part is reset.
+@export("panic_restart")
+pub fn restart() {
+    provide { Chip } {
+        if Chip.who_missed_cache() != -1 { Chip.restart_digital() }
+        Chip.restart()
+        while true {}
+    }
+}
+
+pub fn root() {}

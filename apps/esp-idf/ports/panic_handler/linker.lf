@@ -1,0 +1,7 @@
+# panic_handler.c marks these IRAM_ATTR.
+[mapping:blood_panic_handler]
+archive: libesp_system.a
+entries:
+    if ESP_PANIC_HANDLER_IRAM = n:
+        panic_handler: panicHandler (noflash)
+        panic_handler: xt_unhandled_exception (noflash)
