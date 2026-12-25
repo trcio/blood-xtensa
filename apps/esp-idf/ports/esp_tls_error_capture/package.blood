@@ -1,0 +1,2 @@
+/// `components/esp-tls/esp_tls_error_capture.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_tls_error_capture", entry: "esp_tls_error_capture.root", ffi: Ffi { symbols: ["*", "@asm"] } }

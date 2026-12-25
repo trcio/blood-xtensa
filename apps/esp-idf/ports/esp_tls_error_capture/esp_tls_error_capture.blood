@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: 2020-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/esp_tls_error_capture.c.
+
+/// The last error of each kind a connection had: every function `components/esp-tls/esp_tls_error_capture.c` exports.
+namespace esp_tls_error_capture;
+
+/// `esp_tls_error_storage_t`: IDF's error, mbedTLS's, the certificate's flags, and the socket's. The first three are the
+/// public `esp_tls_last_error_t`.
+priv const STORAGE_BYTES: u32 = 16
+
+/// Where the error of an `esp_tls_error_type_t` is, or [[NOWHERE]].
+@inline(always)
+priv fn place(kind: u32) -> u32 {
+    if kind == 4 { 0 } else if kind == 2 || kind == 5 { 4 } else if kind == 3 || kind == 6 { 8 } else if kind == 1 { 12 } else { NOWHERE }
+}
+priv const NOWHERE: u32 = 16
+
+@export("esp_tls_internal_event_tracker_capture")
+@overflow(wrap)
+pub fn capture(errors: u32, kind: u32, code: u32) {
+    provide { std.Unsafe } {
+        let at = place(kind)
+        if errors != 0 && at != NOWHERE { idf.store(errors + at, code) }
+    }
+}
+
+@export("esp_tls_internal_event_tracker_create")
+pub fn new() -> u32 { provide { idf.Libc } { idf.Libc.calloc_r(0, 1, STORAGE_BYTES) } }
+@export("esp_tls_internal_event_tracker_destroy")
+pub fn destroy(errors: u32) { provide { idf.Libc } { idf.Libc.free(errors) } }
+
+@export("esp_tls_get_and_clear_error_type")
+@overflow(wrap)
+pub fn take(errors: u32, kind: u32, out: u32) -> i32 {
+    provide { std.Unsafe } {
+        let at = place(kind)
+        if errors == 0 || out == 0 || at == NOWHERE { return idf.INVALID_ARG }
+        idf.store(out, idf.load(errors + at))
+        idf.store(errors + at, 0)
+        idf.OK
+    }
+}
+
+pub fn root() {}
