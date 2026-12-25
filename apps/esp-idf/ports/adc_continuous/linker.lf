@@ -1,0 +1,5 @@
+# adc_continuous.c marks this IRAM_ATTR: with CONFIG_ADC_CONTINUOUS_ISR_IRAM_SAFE it runs with the flash cache off.
+[mapping:blood_adc_continuous]
+archive: libesp_adc.a
+entries:
+    adc_continuous: adc_dma_intr (noflash)

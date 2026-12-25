@@ -1,0 +1,474 @@
+// SPDX-FileCopyrightText: 2016-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/adc_continuous.c.
+
+/// ADC readings one after another, by DMA into a ring buffer: every function
+/// `components/esp_adc/adc_continuous.c` exports on the ESP32, and what the DMA's interrupt handler calls for
+/// a finished frame. The registers are the HAL's, and the DMA `adc_dma.c`'s or its port's. Only ADC1 reads this
+/// way on the ESP32, so C's branches for ADC2, which [[config]] refuses, are left out.
+namespace adc_continuous;
+
+/// `adc_continuous_ctx_t`, which `adc_dma.c` shares.
+priv const DMA_BUFFER: u32 = 0
+priv const HAL: u32 = 4
+/// The HAL's context starts with the DMA's descriptors.
+priv const DESCRIPTORS: u32 = 4
+priv const RING: u32 = 36
+priv const RING_STORAGE: u32 = 40
+priv const RING_STRUCT: u32 = 44
+priv const RING_BYTES: u32 = 48
+priv const LAST_DESCRIPTOR: u32 = 52
+priv const STATE: u32 = 56
+/// `use_adc1`, and three bytes that stay 0.
+priv const USES_ADC1: u32 = 60
+priv const ADC1_ATTENUATION: u32 = 64
+priv const ADC2_ATTENUATION: u32 = 68
+priv const CONTROLLER: u32 = 72
+priv const ON_FRAME: u32 = 100
+priv const ON_OVERFLOW: u32 = 104
+priv const USER: u32 = 108
+priv const PM_LOCK: u32 = 112
+priv const FLAGS: u32 = 116
+priv const DMA: u32 = 124
+priv const FRAME_DONE: u32 = 132
+priv const BYTES: u32 = 136
+priv const FLUSH_POOL: u32 = 1
+
+/// `adc_hal_digi_ctrlr_cfg_t`, within it.
+priv const PATTERN_ITEMS: u32 = CONTROLLER
+priv const PATTERN: u32 = CONTROLLER + 4
+priv const SAMPLE_HERTZ: u32 = CONTROLLER + 8
+priv const MODE: u32 = CONTROLLER + 12
+priv const CLOCK: u32 = CONTROLLER + 20
+priv const CLOCK_HERTZ: u32 = CONTROLLER + 24
+
+/// `adc_fsm_t`.
+priv const INIT: u32 = 0
+priv const STARTED: u32 = 1
+
+/// How many frames the DMA's own buffer holds, and the most one descriptor covers.
+priv const FRAMES: u32 = 5
+priv const DESCRIPTOR_MOST: u32 = 4092
+priv const DESCRIPTOR_BYTES: u32 = 12
+priv const RING_STRUCT_BYTES: u32 = 112
+priv const RING_OF_BYTES: u32 = 2
+/// `SOC_ADC_DIGI_DATA_BYTES_PER_CONV`.
+priv const READING_BYTES: u32 = 4
+priv const PATTERN_MOST: u32 = 16
+/// `adc_digi_pattern_config_t`: four bytes, on no particular boundary.
+priv const ITEM_ATTENUATION: u32 = 0
+priv const ITEM_CHANNEL: u32 = 1
+priv const ITEM_UNIT: u32 = 2
+priv const ITEM_BITS: u32 = 3
+priv const ITEM_BYTES: u32 = 4
+/// What C marks a unit's attenuation with before any item has set it.
+priv const NO_ATTENUATION: u32 = 999
+
+priv const CLOCK_DEFAULT: u32 = 6
+priv const CONTINUOUS_READ: u32 = 1
+priv const DESCRIPTOR_VALID: u32 = 0
+priv const PM_APB_FREQ_MAX: u32 = 1
+priv const TIMEOUT: i32 = 0x107
+
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`, and with `MALLOC_CAP_DMA`.
+priv const CAPS: u32 = 0x804
+priv const CAPS_DMA: u32 = 0x80C
+
+/// `adc_continuous_handle_cfg_t` and `adc_continuous_config_t`.
+@repr(C) @derive(Copy)
+pub struct HandleConfig { ring_bytes: u32, frame_bytes: u32, flags: u32 }
+@repr(C) @derive(Copy)
+pub struct Config { items: u32, pattern: u32, hertz: u32, mode: u32, format: u32 }
+/// `adc_hal_dma_config_t`.
+@repr(C) @derive(Copy)
+pub struct DmaConfig { frames: u32, descriptors: u32, readings: u32 }
+/// `gpio_config_t`.
+@repr(C) @derive(Copy)
+pub struct PadConfig { pads: u64, mode: u32, pull_up: u32, pull_down: u32, intr: u32 }
+/// `adc_continuous_evt_data_t`.
+@repr(C) @derive(Copy)
+pub struct Event { frame: u32, bytes: u32 }
+
+priv extern service Callback { @indirect fn event(callback: u64, context: u32, mut event: Event, user: u32) -> bool; }
+
+priv extern service Data {
+    @c_symbol("adc_channel_io_map") fn pads() -> std.ffi.Ptr<u32>;
+    @c_symbol("adc_dma_intr") fn frame_done() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Hal {
+    fn configure(hal: u32, mut config: DmaConfig) = "adc_hal_dma_ctx_config";
+    fn init(hal: u32) = "adc_hal_digi_init";
+    fn deinit() = "adc_hal_digi_deinit";
+    fn set_controller(unit: u32, mode: u32) = "adc_hal_set_controller";
+    fn controller_config(hal: u32, config: u32) = "adc_hal_digi_controller_config";
+    fn enable(on: bool) = "adc_hal_digi_enable";
+    fn connect(on: bool) = "adc_hal_digi_connect";
+    fn reset() = "adc_hal_digi_reset";
+    fn link(hal: u32, buffer: u32) = "adc_hal_digi_dma_link";
+    fn next_frame(hal: u32, last: u32, mut frame: u32, mut bytes: u32) -> u32 = "adc_hal_get_reading_result";
+}
+
+/// `adc_dma_t` goes by value: two words.
+priv extern service Dma {
+    fn init(dma: u32) -> i32 = "adc_dma_init";
+    fn intr_init(context: u32) -> i32 = "adc_dma_intr_event_init";
+    fn deinit(device: u32, intr: u32) -> i32 = "adc_dma_deinit";
+    fn start(device: u32, intr: u32, descriptors: u32) -> i32 = "adc_dma_start";
+    fn stop(device: u32, intr: u32) -> i32 = "adc_dma_stop";
+    fn reset(device: u32, intr: u32) -> i32 = "adc_dma_reset";
+}
+
+priv extern service Ring {
+    fn create(bytes: u32, kind: u32, storage: u32, struct_at: u32) -> u32 = "xRingbufferCreateStatic";
+    fn delete(ring: u32) = "vRingbufferDelete";
+    fn receive(ring: u32, mut bytes: u32, ticks: u32, most: u32) -> u32 = "xRingbufferReceiveUpTo";
+    fn give_back(ring: u32, item: u32) = "vRingbufferReturnItem";
+    fn send_from_isr(ring: u32, item: u32, bytes: u32, mut woken: i32) -> i32 = "xRingbufferSendFromISR";
+    fn receive_from_isr(ring: u32, mut bytes: u32, most: u32) -> u32 = "xRingbufferReceiveUpToFromISR";
+    fn give_back_from_isr(ring: u32, item: u32, mut woken: i32) = "vRingbufferReturnItemFromISR";
+}
+
+priv extern service Driver {
+    fn aligned_calloc(alignment: u32, n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_aligned_calloc";
+    fn pm_create(kind: u32, arg: i32, name: std.ffi.CStr, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn power_acquire() = "sar_periph_ctrl_adc_continuous_power_acquire";
+    fn power_release() = "sar_periph_ctrl_adc_continuous_power_release";
+    fn bus_claim() = "adc_apb_periph_claim";
+    fn bus_free() = "adc_apb_periph_free";
+    fn lock(unit: u32) -> i32 = "adc_lock_acquire";
+    fn unlock(unit: u32) -> i32 = "adc_lock_release";
+    fn clock_hertz(source: u32, precision: u32, mut hertz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn pads_config(mut config: PadConfig) -> i32 = "gpio_config";
+    fn io_to_channel(pad: u32, unit: u32, channel: u32) -> i32 = "adc_io_to_channel";
+    fn channel_to_io(unit: u32, channel: u32, pad: u32) -> i32 = "adc_channel_to_io";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn undo(context: u32) -> i32 = "adc_continuous_deinit";
+}
+
+priv const TAG: std.ffi.CStr = c"adc_continuous"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// The two checks most functions open with, on two lines of the C that follow each other.
+@overflow(wrap)
+priv fn check_state(context: u32, func: std.ffi.CStr, line: i32, state: u32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log } {
+    if context == 0 { return refuse(idf.INVALID_STATE, func, line, c"The driver isn't initialised") }
+    if get(context, STATE) != state { return refuse(idf.INVALID_STATE, func, line + 1, text) }
+    idf.OK
+}
+
+@inline(always)
+priv fn tell(callback: u32, context: u32, event: Event) -> bool needs { std.Unsafe, Callback } {
+    let told = event
+    callback != 0 && Callback.event(callback.to_u64(), context, mut told, get(context, USER))
+}
+
+/// Moves each frame the DMA has finished into the ring, from the DMA's interrupt; whether a task switch is
+/// due. A full ring drops the frame, or with `flush_pool` everything older.
+@export("adc_dma_intr")
+@overflow(wrap)
+pub fn frame_done(context: u32) -> bool {
+    provide { std.Unsafe, Hal, Ring } { provide { Callback } {
+        let ring = get(context, RING)
+        let woken: i32 = 0
+        let switches = false
+        let frame: u32 = 0
+        let bytes: u32 = 0
+        while Hal.next_frame(context + HAL, get(context, LAST_DESCRIPTOR), mut frame, mut bytes) == DESCRIPTOR_VALID {
+            let kept = Ring.send_from_isr(ring, frame, bytes, mut woken) != idf.FALSE
+            if tell(get(context, ON_FRAME), context, Event { frame: frame, bytes: bytes }) { switches = true }
+            if !kept {
+                if get(context, FLAGS) & FLUSH_POOL != 0 {
+                    let old_bytes: u32 = 0
+                    let old = Ring.receive_from_isr(ring, mut old_bytes, get(context, RING_BYTES))
+                    // Nothing comes out of a ring a task is reading, and then this frame is lost.
+                    if old != 0 {
+                        Ring.give_back_from_isr(ring, old, mut woken)
+                        let _ = Ring.send_from_isr(ring, frame, bytes, mut woken)
+                    }
+                }
+                if tell(get(context, ON_OVERFLOW), context, Event { frame: 0, bytes: 0 }) { switches = true }
+            }
+        }
+        switches || woken == idf.TRUE
+    } }
+}
+
+/// Allocates all a handle has, into `context`, which `adc_continuous_deinit` undoes after an error.
+@overflow(wrap)
+priv fn allocate(context: u32, c: HandleConfig, descriptors: u32) -> i32 needs { std.Unsafe, Data, Dma, Ring, Driver, idf.Libc } {
+    set(context, RING_BYTES, c.ring_bytes)
+    set(context, RING_STORAGE, idf.Libc.calloc(1, c.ring_bytes, CAPS))
+    set(context, RING_STRUCT, idf.Libc.calloc(1, RING_STRUCT_BYTES, CAPS))
+    if get(context, RING_STORAGE) == 0 || get(context, RING_STRUCT) == 0 { return idf.NO_MEM }
+    set(context, RING, Ring.create(c.ring_bytes, RING_OF_BYTES, get(context, RING_STORAGE), get(context, RING_STRUCT)))
+    if get(context, RING) == 0 { return idf.NO_MEM }
+    set(context, DMA_BUFFER, idf.Libc.calloc(FRAMES, c.frame_bytes, CAPS_DMA))
+    if get(context, DMA_BUFFER) == 0 { return idf.NO_MEM }
+    set(context, DESCRIPTORS, Driver.aligned_calloc(4, FRAMES * descriptors, DESCRIPTOR_BYTES, CAPS_DMA))
+    if get(context, DESCRIPTORS) == 0 { return idf.NO_MEM }
+    set(context, PATTERN, idf.Libc.calloc(1, PATTERN_MOST * ITEM_BYTES, idf.CAP_DEFAULT))
+    if get(context, PATTERN) == 0 { return idf.NO_MEM }
+    if sdkconfig.PM_ENABLE != 0 {
+        let e = Driver.pm_create(PM_APB_FREQ_MAX, 0, c"adc_dma", context + PM_LOCK)
+        if e != idf.OK { return e }
+    }
+    let e = Dma.init(context + DMA)
+    set(context, FRAME_DONE, std.ffi.CFn.raw(Data.frame_done()).to_u32())
+    e
+}
+
+/// As in C: an error in the middle also gives up the I2S port and the bus clock, had or not, and a ring that
+/// cannot be made leaves its two blocks taken; the interrupt's own error is answered, but the handle is made.
+@export("adc_continuous_new_handle")
+@overflow(wrap)
+pub fn new_handle(config: std.ffi.Ptr<HandleConfig>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Dma, Ring, Driver, idf.Libc, idf.Log } {
+        if sdkconfig.ADC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let c = config.read()
+        if c.frame_bytes % READING_BYTES != 0 {
+            return refuse(idf.INVALID_ARG, c"adc_continuous_new_handle", 173, c"conv_frame_size should be in multiples of `SOC_ADC_DIGI_DATA_BYTES_PER_CONV`")
+        }
+        let descriptors = (c.frame_bytes + DESCRIPTOR_MOST - 1) / DESCRIPTOR_MOST
+        let context = idf.Libc.calloc(1, BYTES, CAPS)
+        let e = if context == 0 { idf.NO_MEM } else { allocate(context, c, descriptors) }
+        if e != idf.OK {
+            let _ = Driver.undo(context)
+            return e
+        }
+        let e = Dma.intr_init(context)
+        let dma = DmaConfig { frames: FRAMES, descriptors: descriptors, readings: c.frame_bytes / READING_BYTES }
+        Hal.configure(context + HAL, mut dma)
+        set(context, FLAGS, c.flags & FLUSH_POOL)
+        set(context, STATE, INIT)
+        idf.store(out, context)
+        Driver.bus_claim()
+        e
+    }
+}
+
+@export("adc_continuous_start")
+@overflow(wrap)
+pub fn start(context: u32) -> i32 {
+    provide { std.Unsafe, Hal, Dma, Driver, idf.Log } {
+        let e = check_state(context, c"adc_continuous_start", 268, INIT, c"ADC continuous mode isn't in the init state, it's started already")
+        if e != idf.OK { return e }
+        if get(context, PM_LOCK) != 0 {
+            let e = Driver.pm_acquire(get(context, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"adc_continuous_start", 277, c"acquire pm_lock failed") }
+        }
+        set(context, STATE, STARTED)
+        Driver.power_acquire()
+        if get(context, USES_ADC1) != 0 {
+            let _ = Driver.lock(0)
+            Hal.set_controller(0, CONTINUOUS_READ)
+        }
+        let (hal, device, intr) = (context + HAL, get(context, DMA), get(context, DMA + 4))
+        Hal.init(hal)
+        Hal.controller_config(hal, context + CONTROLLER)
+        Hal.enable(false)
+        let _ = Dma.stop(device, intr)
+        Hal.connect(false)
+        let _ = Dma.reset(device, intr)
+        Hal.reset()
+        Hal.link(hal, get(context, DMA_BUFFER))
+        let _ = Dma.start(device, intr, get(context, DESCRIPTORS))
+        Hal.connect(true)
+        Hal.enable(true)
+        idf.OK
+    }
+}
+
+@export("adc_continuous_stop")
+@overflow(wrap)
+pub fn stop(context: u32) -> i32 {
+    provide { std.Unsafe, Hal, Dma, Driver, idf.Log } {
+        let e = check_state(context, c"adc_continuous_stop", 356, STARTED, c"The driver is already stopped")
+        if e != idf.OK { return e }
+        set(context, STATE, INIT)
+        let _ = Dma.stop(get(context, DMA), get(context, DMA + 4))
+        Hal.enable(false)
+        Hal.connect(false)
+        Hal.deinit()
+        if get(context, USES_ADC1) != 0 { let _ = Driver.unlock(0) }
+        Driver.power_release()
+        if get(context, PM_LOCK) != 0 {
+            let e = Driver.pm_release(get(context, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"adc_continuous_stop", 381, c"release pm_lock failed") }
+        }
+        idf.OK
+    }
+}
+
+@export("adc_continuous_read")
+@overflow(wrap)
+pub fn read(context: u32, buffer: u32, most: u32, out_bytes: u32, timeout_ms: u32) -> i32 {
+    provide { std.Unsafe, Ring, idf.Libc, idf.Log } {
+        let e = check_state(context, c"adc_continuous_read", 389, STARTED, c"The driver is already stopped")
+        if e != idf.OK { return e }
+        let ticks = if timeout_ms == idf.FOREVER { idf.FOREVER } else { timeout_ms / (1000 / sdkconfig.FREERTOS_HZ) }
+        let bytes: u32 = 0
+        let data = Ring.receive(get(context, RING), mut bytes, ticks, most)
+        if data == 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE && sdkconfig.ADC_ENABLE_DEBUG_LOG == 0 {
+                idf.Log.text(idf.VERBOSE, TAG, c"V (%lu) %s: %s\n", idf.Log.timestamp(), TAG, c"No data, increase timeout")
+            }
+            idf.store(out_bytes, 0)
+            return TIMEOUT
+        }
+        let _ = idf.Libc.copy(buffer, data, bytes)
+        Ring.give_back(get(context, RING), data)
+        idf.check(bytes % 4 == 0, c"adc_continuous.c", 412, c"adc_continuous_read", c"(size % 4) == 0")
+        idf.store(out_bytes, bytes)
+        idf.OK
+    }
+}
+
+@export("adc_continuous_deinit")
+@overflow(wrap)
+pub fn deinit(context: u32) -> i32 {
+    provide { std.Unsafe, Dma, Ring, Driver, idf.Libc, idf.Log } {
+        let e = check_state(context, c"adc_continuous_deinit", 420, INIT, c"The driver is still running")
+        if e != idf.OK { return e }
+        if get(context, RING) != 0 {
+            Ring.delete(get(context, RING))
+            idf.Libc.free(get(context, RING_STORAGE))
+            idf.Libc.free(get(context, RING_STRUCT))
+        }
+        if get(context, PM_LOCK) != 0 { let _ = Driver.pm_delete(get(context, PM_LOCK)) }
+        idf.Libc.free(get(context, DMA_BUFFER))
+        idf.Libc.free(get(context, DESCRIPTORS))
+        idf.Libc.free(get(context, PATTERN))
+        let _ = Dma.deinit(get(context, DMA), get(context, DMA + 4))
+        idf.Libc.free(context)
+        Driver.bus_free()
+        idf.OK
+    }
+}
+
+/// Leaves the pads of ADC1's channels in `mask` to the ADC: neither input nor output, and without pulls. A
+/// channel ADC1 lacks leaves them all as they are, as in C.
+@overflow(wrap)
+priv fn free_pads(mask: u32) needs { std.Unsafe, Data, Driver } {
+    if mask & ~0xFF != 0 { return }
+    let pads: u64 = 0
+    for channel in 0..8u32 {
+        if mask >> channel & 1 != 0 { pads = pads | 1u64 << (idf.load(Data.pads().raw().to_u32() + 4 * channel) & 63).to_u64() }
+    }
+    let config = PadConfig { pads: pads, mode: 0, pull_up: 0, pull_down: 0, intr: 0 }
+    let _ = Driver.pads_config(mut config)
+}
+
+@inline(always) @overflow(wrap)
+priv fn item(c: Config, index: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(c.pattern + ITEM_BYTES * index + field) }
+
+/// Whether the ESP32 can do what is asked.
+@overflow(wrap)
+priv fn check_config(c: Config) -> i32 needs { std.Unsafe, idf.Log } {
+    if c.items > PATTERN_MOST {
+        idf.refused_number(TAG, c"adc_continuous_config", 455, c"E (%lu) %s: %s(%d): Max pattern num is %d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): Max pattern num is %d\u{1b}[0m\n", PATTERN_MOST)
+        return idf.INVALID_ARG
+    }
+    for i in 0..c.items {
+        // As in C, only the first item's width is held to the most there is.
+        if item(c, i, ITEM_BITS) < 9 || item(c, 0, ITEM_BITS) > 12 { return refuse(idf.INVALID_ARG, c"adc_continuous_config", 457, c"ADC bitwidth not supported") }
+    }
+    for i in 0..c.items {
+        if item(c, i, ITEM_UNIT) != 0 { return refuse(idf.INVALID_ARG, c"adc_continuous_config", 473, c"Only support using ADC1 DMA mode") }
+    }
+    if c.hertz > 2_000_000 || c.hertz < 20_000 { return refuse(idf.INVALID_ARG, c"adc_continuous_config", 477, c"ADC sampling frequency out of range") }
+    if c.format != 0 { return refuse(idf.INVALID_ARG, c"adc_continuous_config", 480, c"Please use type1") }
+    idf.OK
+}
+
+@export("adc_continuous_config")
+@overflow(wrap)
+pub fn config(context: u32, config: std.ffi.Ptr<Config>) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Libc, idf.Log } {
+        let e = check_state(context, c"adc_continuous_config", 451, INIT, c"ADC continuous mode isn't in the init state, it's started already")
+        if e != idf.OK { return e }
+        let c = config.read()
+        let e = check_config(c)
+        if e != idf.OK { return e }
+        let hertz: u32 = 0
+        let _ = Driver.clock_hertz(CLOCK_DEFAULT, 0, mut hertz)
+        set(context, PATTERN_ITEMS, c.items)
+        set(context, SAMPLE_HERTZ, c.hertz)
+        set(context, MODE, c.mode)
+        let _ = idf.Libc.copy(get(context, PATTERN), c.pattern, ITEM_BYTES * c.items)
+        set(context, CLOCK, CLOCK_DEFAULT)
+        set(context, CLOCK_HERTZ, hertz)
+        set(context, ADC1_ATTENUATION, NO_ATTENUATION)
+        set(context, ADC2_ATTENUATION, NO_ATTENUATION)
+        set(context, USES_ADC1, 0)
+        let channels: u32 = 0
+        for i in 0..c.items {
+            set(context, USES_ADC1, 1)
+            channels = channels | 1u32 << (item(c, i, ITEM_CHANNEL) & 31)
+            let attenuation = item(c, i, ITEM_ATTENUATION)
+            if i == 0 { set(context, ADC1_ATTENUATION, attenuation) }
+            // One attenuation serves the whole unit.
+            if get(context, ADC1_ATTENUATION) != attenuation { return idf.INVALID_ARG }
+        }
+        if channels != 0 { free_pads(channels) }
+        idf.OK
+    }
+}
+
+@export("adc_continuous_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(context: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if context == 0 || callbacks == 0 { return refuse(idf.INVALID_ARG, c"adc_continuous_register_event_callbacks", 543, c"invalid argument") }
+        let e = check_state(context, c"adc_continuous_register_event_callbacks", 543, INIT, c"ADC continuous mode isn't in the init state, it's started already")
+        if e != idf.OK { return e }
+        let (on_frame, on_overflow) = (get(callbacks, 0), get(callbacks, 4))
+        if sdkconfig.ADC_CONTINUOUS_ISR_IRAM_SAFE != 0 {
+            if on_frame != 0 && !idf.in_iram(on_frame) { return refuse(idf.INVALID_ARG, c"adc_continuous_register_event_callbacks", 548, c"on_conv_done callback not in IRAM") }
+            if on_overflow != 0 && !idf.in_iram(on_overflow) { return refuse(idf.INVALID_ARG, c"adc_continuous_register_event_callbacks", 551, c"on_pool_ovf callback not in IRAM") }
+        }
+        set(context, ON_FRAME, on_frame)
+        set(context, ON_OVERFLOW, on_overflow)
+        set(context, USER, user)
+        idf.OK
+    }
+}
+
+@export("adc_continuous_flush_pool")
+@overflow(wrap)
+pub fn flush_pool(context: u32) -> i32 {
+    provide { std.Unsafe, Ring, idf.Log } {
+        if context == 0 { return refuse(idf.INVALID_ARG, c"adc_continuous_flush_pool", 564, c"invalid argument") }
+        let e = check_state(context, c"adc_continuous_flush_pool", 564, INIT, c"ADC continuous mode isn't in the init state, it's started already")
+        if e != idf.OK { return e }
+        let bytes: u32 = 0
+        loop {
+            let old = Ring.receive(get(context, RING), mut bytes, 0, get(context, RING_BYTES))
+            if old == 0 { return idf.OK }
+            Ring.give_back(get(context, RING), old)
+        }
+    }
+}
+
+@export("adc_continuous_io_to_channel")
+pub fn io_to_channel(pad: u32, unit: u32, channel: u32) -> i32 { provide { Driver } { Driver.io_to_channel(pad, unit, channel) } }
+
+@export("adc_continuous_channel_to_io")
+pub fn channel_to_io(unit: u32, channel: u32, pad: u32) -> i32 { provide { Driver } { Driver.channel_to_io(unit, channel, pad) } }
+
+pub fn root() {}
