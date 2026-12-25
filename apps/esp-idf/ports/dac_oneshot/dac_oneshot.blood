@@ -1,0 +1,106 @@
+// SPDX-FileCopyrightText: 2019-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_dac/dac_oneshot.c, with parts of
+// components/hal/esp32/include/hal/dac_ll.h.
+
+/// The DAC held at one voltage: every function `components/esp_driver_dac/dac_oneshot.c` exports. A handle is
+/// one word, its channel. With `CONFIG_DAC_CTRL_FUNC_IN_IRAM` IDF's `linker.lf` puts [[output_voltage]] in
+/// IRAM.
+namespace dac_oneshot;
+
+priv const CHANNELS: u32 = 2
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`.
+priv const CAPS: u32 = 0x804
+
+/// Channel 0's RTC pad register, channel 1's 4 bytes on: the output is at bit 19.
+priv const PAD_DAC: u32 = 0x3FF4_8484
+/// Channel 0's switch to the cosine generator, and channel 1's the bit above.
+priv const SAR_DAC2: u32 = 0x3FF4_889C
+priv const FROM_COSINE: u32 = 1 << 24
+
+priv extern service Data { @c_symbol("rtc_spinlock") fn rtc_mux() -> std.ffi.MutPtr<u32>; }
+
+priv extern service Driver {
+    fn register(channel: u32, mode: std.ffi.CStr) -> i32 = "dac_priv_register_channel";
+    fn deregister(channel: u32) -> i32 = "dac_priv_deregister_channel";
+    fn enable(channel: u32) -> i32 = "dac_priv_enable_channel";
+    fn disable(channel: u32) -> i32 = "dac_priv_disable_channel";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv const TAG: std.ffi.CStr = c"dac_oneshot"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@export("dac_oneshot_new_channel")
+pub fn new_channel(config: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Libc, idf.Log } {
+        if sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        if config == 0 { return refuse(idf.INVALID_ARG, c"dac_oneshot_new_channel", 34, c"input parameter 'oneshot_cfg' is NULL") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"dac_oneshot_new_channel", 35, c"input parameter 'ret_handle' is NULL") }
+        let channel = idf.load(config)
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_oneshot_new_channel", 36, c"invalid dac channel id") }
+        let handle = idf.Libc.calloc(1, 4, CAPS)
+        if handle == 0 { return refuse(idf.NO_MEM, c"dac_oneshot_new_channel", 41, c"no memory for the dac oneshot handle") }
+        idf.store(handle, channel)
+        let e = Driver.register(channel, c"dac oneshot")
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_oneshot_new_channel", 45, c"E (%lu) %s: %s(%d): register dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): register dac channel %d failed\u{1b}[0m\n", channel)
+            idf.Libc.free(handle)
+            return e
+        }
+        let e = Driver.enable(channel)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_oneshot_new_channel", 46, c"E (%lu) %s: %s(%d): enable dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): enable dac channel %d failed\u{1b}[0m\n", channel)
+            let _ = Driver.deregister(channel)
+            idf.Libc.free(handle)
+            return e
+        }
+        idf.store(out, handle)
+        idf.OK
+    }
+}
+
+@export("dac_oneshot_del_channel")
+pub fn del_channel(handle: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Libc, idf.Log } {
+        if handle == 0 { return refuse(idf.INVALID_ARG, c"dac_oneshot_del_channel", 60, c"input parameter 'handle' is NULL") }
+        let channel = idf.load(handle)
+        let e = Driver.disable(channel)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_oneshot_del_channel", 63, c"E (%lu) %s: %s(%d): disable dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): disable dac channel %d failed\u{1b}[0m\n", channel)
+            return e
+        }
+        let e = Driver.deregister(channel)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"dac_oneshot_del_channel", 64, c"E (%lu) %s: %s(%d): deregister dac channel %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): deregister dac channel %d failed\u{1b}[0m\n", channel)
+            return e
+        }
+        idf.Libc.free(handle)
+        idf.OK
+    }
+}
+
+/// `value` is a `uint8_t`: 255 is the supply voltage.
+@export("dac_oneshot_output_voltage")
+@overflow(wrap)
+pub fn output_voltage(handle: u32, value: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        if handle == 0 { return idf.INVALID_ARG }
+        let mux = Data.rtc_mux().raw().to_u32()
+        idf.enter(mux)
+        let channel = idf.load(handle)
+        idf.reg_clear(SAR_DAC2, FROM_COSINE << (channel & 1))
+        idf.reg_field(PAD_DAC + 4 * channel, 0xFF << 19, value << 19)
+        idf.exit(mux)
+        idf.OK
+    }
+}
+
+pub fn root() {}
