@@ -1,0 +1,2 @@
+/// The Blood code in front of the gap, checked from C by ../main/test_calls.c.
+Package { name: "calls_near", entry: "calls_near.root", ffi: Ffi { symbols: ["*", "@asm"] } }

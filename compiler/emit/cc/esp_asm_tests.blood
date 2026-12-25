@@ -1,0 +1,133 @@
+/// An ESP32 object's way through GNU's assembler: what is added to the IR, what is changed in LLVM's text, and what
+/// GNU ld then makes of the calls. The last needs Espressif's clang, at `BLOOD_ESP_CLANG`.
+namespace blood.emit;
+
+test "short-call goes on every function, after its parameters and unnamed_addr, and on nothing else" {
+    let ir = "@s = private constant [9 x i8] c\"define @(\\00\"\ndeclare i32 @c(ptr dereferenceable(8), ...) nounwind\ndeclare void @llvm.trap() cold\ndefine hidden fastcc void @\"a(b\"(ptr sret({ i32, i32 }) %r) #0 section \".iram1.x\" {\nentry:\n  %n = call i32 @c(ptr %r)\n  ret void\n}\ndefine void @u() local_unnamed_addr #1 {\n  ret void\n}\ndefine i32 @last()"
+    assert emit_ir_with_short_calls(ir) == "@s = private constant [9 x i8] c\"define @(\\00\"\ndeclare i32 @c(ptr dereferenceable(8), ...) \"short-call\" nounwind\ndeclare void @llvm.trap() cold\ndefine hidden fastcc void @\"a(b\"(ptr sret({ i32, i32 }) %r) \"short-call\" #0 section \".iram1.x\" {\nentry:\n  %n = call i32 @c(ptr %r)\n  ret void\n}\ndefine void @u() local_unnamed_addr \"short-call\" #1 {\n  ret void\n}\ndefine i32 @last() \"short-call\""
+    assert emit_ir_with_short_calls("") == ""
+}
+
+test "a function's words move into it, and a name GNU's assembler would do sums with is quoted" {
+    let llvm = "\t.section\t.text.a,\"ax\",@progbits\na:\n\t.cfi_startproc\n\tretw.n\n\t.literal_position\n\t.literal .LCPI1_0, .site_x-1\n\t.literal .LCPI1_1, -7\n\t.literal .LCPI1_2, count@TPOFF\n\t.section\t.iram1.b,\"ax\",@progbits\n\t.p2align\t2\n\t.type\tb,@function\nb:\n\tl32r\ta8, .LCPI1_0\n\tcall8\t\"c-1\"\n\tretw.n"
+    assert emit_gas_text(llvm)? == "\t.section\t.text.a,\"ax\",@progbits\na:\n\tretw.n\n\t.section\t.iram1.b,\"ax\",@progbits\n\t.p2align\t2\n\t.literal .LCPI1_0, \".site_x-1\"\n\t.literal .LCPI1_1, -7\n\t.literal .LCPI1_2, count@TPOFF\n\t.type\tb,@function\nb:\n\tl32r\ta8, .LCPI1_0\n\tcall8\t\"c-1\"\n\tretw.n\n"
+    assert emit_gas_literal(".literal .LCPI0_0, a+b@TPOFF")? == "\t.literal .LCPI0_0, \"a+b\"@TPOFF\n"
+}
+
+test "inline assembly is passed on as it was written, and text that can't be read is refused" {
+    let own = "\t#APP\n\t.literal_position\n\t.literal .Lmine, x-1\n\t.cfi_undefined a0\n\t#NO_APP\n"
+    assert emit_gas_text(own)? == own
+    for bad in ["\t.literal .LCPI0_0\n", "\t.literal .LCPI0_0, \n", "\t.literal .LCPI0_0, a\"b\n", "\t.literal .LCPI0_0, 5\n\t.text\n"] {
+        assert try { let _ = emit_gas_text(bad)?; false } catch { EspTextFault { line } => line.contains(".LCPI0_0") }
+    }
+}
+
+test "only the ESP32 goes through GNU's assembler, and its object key says so" {
+    let cc = CcIdentity { version: "v", target: "xtensa-esp-unknown-elf", flags: ["-O3", "-mcpu=esp32", "--target=xtensa-esp-unknown-elf"] }
+    let argv = emit_cc_argv("cc", cc, "a.ll", "a.s", .None)
+    assert argv[1] == "-S" && argv[2] == EMIT_ESP_TEXT_FLAG
+    assert emit_gas_argv("cc", cc, "a.s", "a.o") == ["cc", "-c", "-mcpu=esp32", "--target=xtensa-esp-unknown-elf", "-fno-integrated-as", "-Wa,--longcalls", "-o", "a.o", "--", "a.s"]
+    assert !blood.Hash.of_def(emit_obj_key(cc, "ab")).eq(blood.Hash.of_def(compiler.derive_key("blood.unit.obj.v4", cc, "ab")))
+    for target in ["aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "arm64-apple-macosx15.0.0"] {
+        let other = CcIdentity { version: "v", target: target.clone(), flags: ["-O3"] }
+        assert emit_cc_argv("cc", other, "a.ll", "a.o", .None)[1] == "-c"
+        assert blood.Hash.of_def(emit_obj_key(other, "ab")).eq(blood.Hash.of_def(compiler.derive_key("blood.unit.obj.v4", other, "ab")))
+    }
+}
+
+/// Code in instruction RAM and in flash that call each other, with what surrounds a call: a word of its own, the
+/// address of a function that is called as well, a name with a sum in it, and a thread-local another unit defines.
+priv const ESP_ASM_IR: str = """
+target triple = "xtensa-esp-unknown-elf"
+@"mark-1" = hidden constant i32 11
+@mark = hidden constant [4 x i32] [i32 1, i32 2, i32 3, i32 4]
+@count = external thread_local(localexec) global i32
+@text = hidden unnamed_addr constant [2 x i8] [i8 104, i8 0], section ".rodata.str.text", align 1
+declare i32 @in_flash(i32) nounwind
+define i32 @in_iram(i32 %n) nounwind section ".iram1.in_iram" {
+  %a = call i32 @in_flash(i32 %n)
+  %b = call i32 @in_flash(i32 %a)
+  %c = call i32 @beside(i32 %b)
+  %d = mul i32 %c, 305419896
+  ret i32 %d
+}
+define hidden i32 @beside(i32 %n) noinline nounwind section ".iram1.beside" {
+  %m = load volatile i32, ptr @"mark-1"
+  %k = load volatile i32, ptr @mark
+  %t = load i32, ptr @count
+  %x = add i32 %m, %k
+  %y = add i32 %x, %t
+  ret i32 %y
+}
+"""
+
+priv const ESP_ASM_FLASH_IR: str = """
+target triple = "xtensa-esp-unknown-elf"
+@count = thread_local(localexec) global i32 5
+declare i32 @in_iram(i32) nounwind
+define i32 @in_flash(i32 %n) nounwind {
+  %a = call i32 @in_iram(i32 %n)
+  %r = add i32 %a, ptrtoint (ptr @in_iram to i32)
+  ret i32 %r
+}
+"""
+
+/// What a tool beside Espressif's clang prints: its name, then its arguments.
+priv fn esp_asm_tool(tools: str, args: Vec<str>) -> str needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let tool = std.sys.command("$tools/bin/${args[0]}")
+    for a in args[1..] { std.sys.arg(mut tool, a) }
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run_status(tool)? }
+    if !(out.status is .Code { code: 0 }) { std.os.print(out.stderr)?; fail std.sys.Nonzero { output: out } }
+    out.stdout
+}
+
+/// The disassembly of the two units linked with flash at `flash`, and their symbols.
+priv fn esp_asm_linked(tools: str, dir: str, objs: Vec<str>, flash: str) -> (str, str) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let script = "$dir/at-$flash.ld"
+    cc_test_write_script(script, "SECTIONS { .iram 0x40080000 : { *(.iram1.*) } .flash $flash : { *(.literal .literal.* .text .text.*) } .dram 0x3ffb0000 : { *(.rodata .rodata.* .data .data.*) } .tdata : { *(.tdata .tdata.*) } }\n", false)?
+    let elf = "$dir/at-$flash.elf"
+    let args: Vec<str> = ["xtensa-esp32-elf-clang-ld", "-T", script, "-e", "in_iram", "-o", elf.clone()]
+    for o in objs { args.push(o.clone()) }
+    let _ = esp_asm_tool(tools, args)?
+    (esp_asm_tool(tools, ["xtensa-esp32-elf-clang-objdump", "-d", "--no-show-raw-insn", elf.clone()])?, esp_asm_tool(tools, ["xtensa-esp32-elf-clang-objdump", "-t", "-s", "-j", ".iram", "-j", ".dram", elf])?)
+}
+
+test "GNU ld makes a call short where it reaches, both ways between IRAM and flash, and leaves it long where it does not" {
+    provide { std.os.Libc } {
+        let tools = blood.drive_core.env_text("BLOOD_ESP_CLANG")
+        if tools == "" { std.os.print("ESP32 calls not linked: BLOOD_ESP_CLANG names no esp-clang\n")?; return }
+        let dir = std.os.temp_dir("/tmp", "blood-esp-asm")?
+        defer { std.os.remove_all(dir) ?? () }
+        for level in ["-Os", "-O2", "-O0"] {
+            let cc = CcIdentity { version: "esp$level", target: "xtensa-esp-unknown-elf", flags: [level.clone(), "-mcpu=esp32", "-Wno-override-module", "-ffunction-sections", "-fdata-sections", "--target=xtensa-esp-unknown-elf"] }
+            let (plan, _) = emit_cc_test_plan("xtensa-esp-unknown-elf")
+            let one = plan.units[0].clone()
+            plan.units = [
+                EmittedUnit { name: "iram", ir: ESP_ASM_IR.clone(), bytes_hex: emit_bytes_hex(ESP_ASM_IR), ..one.clone() },
+                EmittedUnit { name: "flash", ir: ESP_ASM_FLASH_IR.clone(), bytes_hex: emit_bytes_hex(ESP_ASM_FLASH_IR), ..one },
+            ]
+            let objs = "$dir/objs$level"
+            assert compile_objects(plan, emit_cc_test_cfg("$tools/bin/clang", cc)?, objs)?.compiled == 2
+            let made = [emit_obj_path(objs, cc, u.bytes_hex) for u in plan.units]
+            // A string keeps the flags that let the linker keep one copy of it.
+            let sections = esp_asm_tool(tools, ["llvm-readelf", "-S", "-W", made[0].clone()])?
+            assert (for l in sections.lines() { if l.contains(".rodata.str.text ") && l.contains(" AMS ") { break true } } else { false })
+
+            let (near, facts) = esp_asm_linked(tools, dir, made, "0x400d0000")?
+            assert near.contains("call8") && !near.contains("callx8")
+            // The words of the calls are gone: what is left loads a number, a mark, the thread-local's offset or an address used as one.
+            let loads = [l.clone() for l in near.lines() if l.contains("\tl32r\t")]
+            assert (for l in loads { if l.contains("<in_flash>") || l.contains("<beside>") { break false } } else { true })
+            // `mark-1` is a constant of its own, holding 11, and not the word below `mark`.
+            assert facts.contains("mark-1") && loads.len() >= 4
+            let marked = for l in facts.lines() { if l.ends_with("mark-1") { break l[0..8] } } else { "" }
+            assert (for l in loads { if l.contains("($marked <mark-1>)") { break true } } else { false })
+
+            let (far, _) = esp_asm_linked(tools, dir, made, "0x40200000")?
+            assert far.contains("callx8") && far.contains("call8\t")
+            assert (for l in far.lines() { if l.contains("call8\t") && l.contains("in_") { break false } } else { true })
+            // The code in instruction RAM has its words there too: nothing it loads lies in flash.
+            assert (for l in far.lines() { if l.starts_with("4008") && l.contains("\tl32r\t") && !l.contains(", 4008") { break false } } else { true })
+        }
+    }
+}

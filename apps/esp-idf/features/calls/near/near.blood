@@ -1,0 +1,30 @@
+/// Calls from instruction RAM and from flash in its reach, to C and to Blood on both sides of the gap.
+namespace calls_near;
+
+priv extern service C {
+    fn ram(x: u32) -> u32 = "calls_c_ram";
+    fn near(x: u32) -> u32 = "calls_c_near";
+    fn far(x: u32) -> u32 = "calls_c_far";
+    /// `../far/far.blood`.
+    fn blood_far(x: u32) -> u32 = "calls_far";
+    @c_symbol("calls_c_far") fn far_address() -> std.ffi.CFn<u64>;
+}
+
+@export("calls_ram", section: ".iram1.calls_ram")
+@inline(never)
+pub fn ram(x: u32) -> u32 { provide { C } { C.far(C.near(C.ram(x))) } }
+
+@export("calls_near")
+@inline(never)
+pub fn near(x: u32) -> u32 { provide { C } { C.far(C.near(C.ram(x))) } }
+
+/// Blood to Blood: near flash, instruction RAM, far flash.
+@export("calls_ram_chain", section: ".iram1.calls_ram_chain")
+pub fn ram_chain(x: u32) -> u32 { provide { C } { C.blood_far(ram(near(x))) } }
+
+/// The one function has a word for its call and is a plain address beside it.
+@export("calls_address")
+@inline(never)
+pub fn address() -> u32 { provide { C } { if C.far(1) == 9 { std.ffi.CFn.raw(C.far_address()).to_u32() } else { 0 } } }
+
+pub fn root() {}

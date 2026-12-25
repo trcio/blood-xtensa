@@ -1,0 +1,153 @@
+/// How an ESP32 object is made: clang writes assembly, and the GNU assembler that Espressif ships beside it
+/// (`xtensa-esp32-elf-clang-as`) makes the object.
+///
+/// A `call8` is 3 bytes and reaches 512 KiB. An ESP-IDF image is larger, and where a function lands is known
+/// only at the final link, so LLVM loads every callee's address from a word and calls through a register: 10
+/// bytes. gcc writes the same long call, and its assembler marks it `R_XTENSA_ASM_EXPAND`. GNU ld makes a
+/// marked call a `call8` where the target is in reach and drops the word where nothing else reads it. It
+/// removes the bytes with the help of the property tables (`.xt.prop`) that only that assembler writes.
+///
+/// So the IR asks for `call8` ([[emit_ir_with_short_calls]]) and the assembler decides nothing: `--longcalls`
+/// makes each a marked long call again. The two go together. Assembled by LLVM, such a call that the link puts
+/// out of reach is an error there. `blood build --emit ir` therefore keeps the IR as it was.
+namespace blood.emit;
+
+/// Folded into every ESP32 object's key, so a change to what this file does leaves no old object in use.
+priv const EMIT_ESP_ASM_RECIPE: str = "gas1"
+
+/// For clang as it writes the text: which assembler will read it. Without this it leaves the merge flag out of
+/// a string's section, for assemblers before 2.35. Espressif's clang 22.1.4 comes with 2.45.
+priv const EMIT_ESP_TEXT_FLAG: str = "-fbinutils-version=2.45"
+
+/// For clang as it assembles the text: with GNU's assembler, and the long form of every call.
+priv const EMIT_ESP_AS_FLAGS: [str; 2] = ["-fno-integrated-as", "-Wa,--longcalls"]
+
+/// Assembly text this file can't hand on, with the line it stopped at.
+priv struct EspTextFault { priv line: str }
+
+/// Whether objects for `target` go through GNU's assembler.
+priv fn emit_target_assembles_with_gas(target: str) -> bool {
+    cc_parsed_target(target) is .Some(t) && t.is_esp_idf()
+}
+
+/// `ir` with LLVM's `"short-call"` on every function it defines or declares: Espressif's backend then writes a
+/// direct call as `call8 name`. It reads the attribute off the callee, so a call through a pointer, and a
+/// function's address used as a value, stay what they were. An intrinsic has no address to call.
+pub fn emit_ir_with_short_calls(ir: str) -> str {
+    let out = std.text.Builder.new()
+    out.reserve(ir.len() + ir.len() / 16 + 64)
+    let copied = 0u64
+    let at = emit_ir_next_header(ir, 0)
+    while at < ir.len() {
+        let eol = emit_ir_line_end(ir, at)
+        if !std.text.matches_at(ir, emit_define_at(ir, at, eol), "@llvm.") && emit_define_attr_span(ir, at, eol) is .Some((from, to)) {
+            // LLVM's grammar has `unnamed_addr` before the attributes.
+            let put = from
+            for word in ["local_unnamed_addr", "unnamed_addr"] {
+                if emit_attr_find_token(ir, from, to, word) is .Some(hit) { put = hit + word.len(); break }
+            }
+            out.push_str_range(ir, copied, put - copied)
+            out.push_str(" \"short-call\"")
+            copied = put
+        }
+        at = emit_ir_next_header(ir, eol + 1)
+    }
+    out.push_str_range(ir, copied, ir.len() - copied)
+    std.text.Builder.finish(move out)
+}
+
+/// The start of the first `define` or `declare` line at or after the line start `from`, or `ir.len()`.
+priv fn emit_ir_next_header(ir: str, from: u64) -> u64 {
+    let at = from
+    while at < ir.len() {
+        if std.text.matches_at(ir, at, "define ") || std.text.matches_at(ir, at, "declare ") { return at }
+        let .Some(newline) = std.text.find_sub_in(ir, at, ir.len(), "\nde") else { return ir.len() }
+        at = newline + 1
+    }
+    ir.len()
+}
+
+/// `text`, which LLVM wrote for its own assembler, as GNU's has to have it. Instructions stay as they are.
+///
+/// - **A function's words** (`.literal`) go inside it. LLVM prints them before it names the function's section,
+///   so GNU's assembler would file them with the function before: a word in flash for code in instruction RAM.
+/// - **A name in a `.literal`** gets the quotes LLVM leaves out there and nowhere else. `.site_x-1` is one name,
+///   and unquoted it is the address one below `.site_x`. LLVM writes a number or a name there, never a sum.
+/// - **`.cfi_*`** goes, since GNU's assembler has none for this chip. LLVM's only say where the frame ends.
+///
+/// Inline assembly, between `#APP` and `#NO_APP`, is the program's own and is passed on as it is.
+priv fn emit_gas_text(text: str) -> str fails { EspTextFault } {
+    let out = std.text.Builder.new()
+    out.reserve(text.len() + 64)
+    let words = ""
+    let inline = false
+    let at = 0u64
+    while at < text.len() {
+        let eol = emit_ir_line_end(text, at)
+        let line = text[at..eol].trim_view()
+        if line.starts_with("#APP") || line.starts_with("#NO_APP") { inline = line.starts_with("#APP") }
+        let drop = !inline && (line.starts_with(".cfi_") || line == ".literal_position")
+        if !inline && line.starts_with(".literal ") {
+            words.push(emit_gas_literal(line.to_owned())?)
+        } else if !drop {
+            if words.len() > 0 && line.starts_with(".type") && line.ends_with(",@function") {
+                out.push_str(words)
+                words = ""
+            }
+            out.push_str_range(text, at, eol - at)
+            out.push_str("\n")
+        }
+        at = eol + 1
+    }
+    if words.len() > 0 { fail EspTextFault { line: words } }
+    std.text.Builder.finish(move out)
+}
+
+/// One `.literal .LCPI3_0, value` line with its value as GNU's assembler reads it.
+priv fn emit_gas_literal(line: str) -> str fails { EspTextFault } {
+    let .Some(comma) = std.text.find_sub_in(line, 0, line.len(), ", ") else { fail EspTextFault { line: line.clone() } }
+    let value = line[(comma + 2)..line.len()]
+    let name = if value.ends_with("@TPOFF") { value[0..(value.len() - 6)] } else { value }
+    if name.is_empty() || name.contains("\"") || name.contains("\\") { fail EspTextFault { line: line.clone() } }
+    let first = name.byte(0)
+    let number = first >= '0' && first <= '9' || first == '-'
+    let plain = number || std.text.skip_bytes(name, 0, |b| -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '$' }) == name.len()
+    if plain { return "\t$line\n" }
+    "\t${line[0..(comma + 2)]}\"$name\"${value[name.len()..value.len()]}\n"
+}
+
+/// The command that assembles `text_path` into `obj` for `cc`'s target.
+priv fn emit_gas_argv(cc_path: str, cc: CcIdentity, text_path: str, obj: str) -> Vec<str> {
+    let argv: Vec<str> = [cc_path.clone(), "-c"]
+    for f in cc.flags { if f.starts_with("--target=") || f.starts_with("-mcpu=") { argv.push(f.clone()) } }
+    for f in EMIT_ESP_AS_FLAGS { argv.push(f.clone()) }
+    argv.push("-o"); argv.push(obj.clone()); argv.push("--"); argv.push(text_path.clone())
+    argv
+}
+
+/// Makes `objs[k]` of the assembly clang wrote to `texts[k]`, unless clang refused one of them. `codes` and `errs` hold
+/// what each clang run answered, and then the assembler's failures as well.
+priv fn emit_assemble_esp(cc_path: str, cc: CcIdentity, env: Vec<str>, width: u64, texts: Vec<str>, objs: Vec<str>, mut codes: Vec<u32>, mut errs: Vec<str>) needs { std.os.Libc } fails { EmitFault, std.sys.IoError } {
+    for code in codes { if code != 0 { return } }
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(texts.len())
+    for k in 0..texts.len() {
+        let bytes = std.bytes.Bytes.new()
+        std.os.read_file(texts[k], mut bytes) catch { std.os.Errno { code } => fail .StoreIo { path: texts[k].clone(), code } }
+        let text = bytes.to_str() catch { _ => fail .StoreCorrupt { what: "assembly from clang: ${texts[k]}", at: k } }
+        let ready = try { emit_gas_text(text)? } catch {
+            EspTextFault { line } => {
+                codes[k] = 1
+                errs[k] = "clang wrote assembly that GNU's assembler can't be given: $line"
+                return
+            }
+        }
+        let path = "${texts[k]}.gas.s"
+        emit_write_exclusive(path, ready)?
+        cmds.push(native_cc_command(emit_gas_argv(cc_path, cc, path, objs[k]), env))
+    }
+    let outs = emit_run_batch_leased(cmds, width)?
+    for k in 0..outs.len() {
+        codes[k] = blood.drive_core.exit_code(outs[k].status)
+        if outs[k].stderr.len() > 0 { errs[k] = "${errs[k]}${outs[k].stderr}" }
+    }
+}

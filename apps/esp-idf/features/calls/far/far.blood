@@ -1,0 +1,21 @@
+/// Calls from flash beyond the gap back to instruction RAM and to the flash in front of it.
+namespace calls_far;
+
+priv extern service C {
+    fn ram(x: u32) -> u32 = "calls_c_ram";
+    fn near(x: u32) -> u32 = "calls_c_near";
+    fn far(x: u32) -> u32 = "calls_c_far";
+    /// `../near/near.blood`.
+    fn blood_ram(x: u32) -> u32 = "calls_ram";
+    fn blood_near(x: u32) -> u32 = "calls_near";
+}
+
+@export("calls_far")
+@inline(never)
+pub fn far(x: u32) -> u32 { provide { C } { C.far(C.near(C.ram(x))) } }
+
+/// Blood to Blood: instruction RAM, near flash, and the function beside it.
+@export("calls_far_chain")
+pub fn far_chain(x: u32) -> u32 { provide { C } { far(C.blood_near(C.blood_ram(x))) } }
+
+pub fn root() {}

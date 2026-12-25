@@ -29,8 +29,10 @@ priv fn emit_run_batch_leased(cmds: Vec<std.sys.Command>, width: u64) -> Vec<std
     provide { std.sys.SystemProcess } { std.sys.run_batch(cmds, js_lease.width(wanted))? }
 }
 
+/// The command that compiles one unit into `tmp_obj`: its object, or for the ESP32 the assembly
+/// [[emit_assemble_esp]] makes the object of.
 priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, remarks: Option<str>) -> Vec<str> {
-    let argv: Vec<str> = [cc_path.clone(), "-c"]
+    let argv: Vec<str> = if emit_target_assembles_with_gas(cc.target) { [cc_path.clone(), "-S", EMIT_ESP_TEXT_FLAG.clone()] } else { [cc_path.clone(), "-c"] }
     for f in cc.flags { argv.push(f.clone()) }
     if remarks is Option.Some { value } { argv.push("-foptimization-record-file=$value") }
     // `-o` and its object come before `--`: a staging path that begins with `-` is then the file
@@ -71,6 +73,7 @@ priv fn emit_stage_jobs(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, pid: i32
     let n: u64 = plan.units.len()
     let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
     let dir_ready: bool = false
+    let through_gas = emit_target_assembles_with_gas(cfg.cc.target)
     let bypass = cfg.remarks || cc_is_profile(cfg.cc)
     let backing_spec_opt: Option<BackingObjSpec> = if !bypass && !pgo_use && backing_objs is Option.Some { .. } {
         let sp = emit_backing_spec_from_cc(cfg.cc, cfg.purpose, cfg.remarks)
@@ -172,7 +175,9 @@ priv fn emit_stage_jobs(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, pid: i32
             if !dir_ready { stage_dir = emit_make_stage_dir(objs_dir, pid, nonce)?; dir_ready = true }
             let path = "$stage_dir/${u.bytes_hex}.ll"
             try {
-                if libllvm_level_is_size(stage_level) {
+                if through_gas {
+                    emit_write_exclusive(path, emit_ir_with_short_calls(emit_ir_with_size_attr(u.ir, stage_level)))?
+                } else if libllvm_level_is_size(stage_level) {
                     let patched = emit_ir_with_size_attr(u.ir, stage_level)
                     emit_write_exclusive(path, patched)?
                 } else {
@@ -558,6 +563,8 @@ priv fn compile_objects_backed(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, k
     let order = emit_sort_indices_desc(sizes)
     let width: u64 = emit_cc_width()
     let tmps: Vec<str> = []
+    let through_gas = emit_target_assembles_with_gas(cfg.cc.target)
+    let texts: Vec<str> = []
     let cc_env = native_cc_env()
     let cmds: Vec<std.sys.Command> = Vec.with_capacity(total)
     for k: u64 in 0..total {
@@ -565,20 +572,29 @@ priv fn compile_objects_backed(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, k
         let tmp_o = "${job.obj}.tmp.${pid.to_i64()}.$nonce.$k"
         tmps.push(tmp_o.clone())
         let rec_tmp: Option<str> = if job.remarks is Option.Some { Option<str>.Some { value: "$stage_dir/$k.opt.yaml" } } else { Option<str>.None }
-        cmds.push(native_cc_command(emit_cc_argv(eff_cc, cfg.cc, job.ll, tmp_o, rec_tmp), cc_env))
+        if through_gas { texts.push("$stage_dir/$k.s") }
+        cmds.push(native_cc_command(emit_cc_argv(eff_cc, cfg.cc, job.ll, if through_gas { texts[k] } else { tmp_o }, rec_tmp), cc_env))
     }
     let cc_start_ns = blood.drive_core.clock_now_ns()
     let codes: Vec<u32> = []
     let errs: Vec<str> = []
-    let outs: Vec<std.sys.Output> = try { emit_run_batch_leased(cmds, width)? } catch {
+    try {
+        let outs = emit_run_batch_leased(cmds, width)?
+        for o in outs { codes.push(blood.drive_core.exit_code(o.status)); errs.push(o.stderr.clone()) }
+        if through_gas { emit_assemble_esp(eff_cc, cfg.cc, cc_env, width, texts, tmps, mut codes, mut errs)? }
+    } catch {
         std.sys.IoError { path, .. } => {
             if !keep_stage { emit_unlink_remaining_ll(st.jobs, order, 0) }
             emit_unlink_all(tmps)
             emit_finish_stage(stage_dir, keep_stage)
             fail EmitFault.CcSpawn { at: "compile", path }
         }
+        err => {
+            emit_unlink_all(tmps)
+            emit_finish_stage(stage_dir, keep_stage)
+            fail err
+        }
     }
-    for o in outs { codes.push(blood.drive_core.exit_code(o.status)); errs.push(o.stderr.clone()) }
     let cc_ns = blood.drive_core.profile_since_ns(cc_start_ns, blood.drive_core.clock_now_ns())
     if !keep_stage { emit_unlink_remaining_ll(st.jobs, order, 0) }
     for k: u64 in 0..total {

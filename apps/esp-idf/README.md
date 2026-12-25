@@ -21,7 +21,7 @@ Blood's `esp32` target builds static archives that link into an ESP-IDF 5.4.2 ap
 idf.py -DCMAKE_PROJECT_INCLUDE=$BLOOD/apps/esp-idf/cmake/blood.cmake "-DBLOOD_PORTS=ringbuf;gpio" build
 ```
 
-`BLOOD_COMPILER`, `BLOOD_ESP_CLANG` (Espressif's clang 22.1.4, with its lld) and `BLOOD_STD` (a sealed std store) name the tools, as CMake variables or in the environment. The map file shows `libesp_ringbuf.a(ringbuf.blood.o)` where `ringbuf.c.obj` was.
+`BLOOD_COMPILER`, `BLOOD_ESP_CLANG` (Espressif's clang 22.1.4, with the GNU assembler that comes in its package) and `BLOOD_STD` (a sealed std store) name the tools, as CMake variables or in the environment. The map file shows `libesp_ringbuf.a(ringbuf.blood.o)` where `ringbuf.c.obj` was.
 
 ## Building an archive
 
@@ -29,7 +29,7 @@ idf.py -DCMAKE_PROJECT_INCLUDE=$BLOOD/apps/esp-idf/cmake/blood.cmake "-DBLOOD_PO
 BLOOD_CC=<esp-clang>/bin/clang blood build PKG --target esp32 --emit staticlib -o libport.a
 ```
 
-`xtensa-esp32-elf` and `xtensa-esp-elf`, the names of ESP-IDF's gcc, mean `esp32` too. A static archive is all this target links.
+`xtensa-esp32-elf` and `xtensa-esp-elf`, the names of ESP-IDF's gcc, mean `esp32` too. A static archive is all this target links. A call in it is gcc's long call, which the image's linker makes a 3-byte `call8` where the callee is within 512 KiB: [LLVM.md](LLVM.md#from-llvms-text-to-an-object) says how, and `features/calls/` checks calls in and out of reach.
 
 What C has that Blood's [FFI guide](../../docs/guide/ffi.md) leaves out:
 
@@ -107,7 +107,7 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A function that takes a `CStr` checks it**, and so does `c"..".as_ptr()`: that brings in the runtime's trap messages, or its arena, 0.6 to 6 KB. Make the function `@inline(always)`; or export it with `u32` parameters and call it through an `extern service` that says `CStr`, as `ports/task_wdt` does; or name the string with a `const` static. An `@indirect` call checks for a null function too, unless the code around it already has.
 - **A `bool` in a struct C fills in is checked when C returns.** Read C's flags as a word, as `Post` in `ports/esp_event` does.
 - **Another component's `linker.lf` may name a C file's private functions**, and the build stops when they are gone: `esp_pm` does so to `task_wdt.c` when `CONFIG_PM_SLP_IRAM_OPT` is on. Search every `linker.lf` for the file's name.
-- **Each string has a section of its own, `.rodata.str.<hash>`,** so the linker drops the ones no linked function uses and keeps one of each in the image. The rest of `.rodata` goes by name as before.
+- **Each string has a section of its own, `.rodata.str.<hash>`,** so the linker drops the ones no linked function uses and keeps one of each in the image. The runtime's own strings do too. The rest of `.rodata` goes by name as before.
 - **An `@indirect` service is provided on its own**, `provide { Callback } { .. }` inside the `provide` of the rest, and only where that one has `std.Unsafe`. A helper that calls through it says `needs { Callback }`.
 - **A function C or another task calls by address takes a pointer as `u32`** and reads the struct with `Ptr.read_unchecked()`. A `@repr(C)` parameter of an `@export` is checked for null, with the panic.
 - **State that debuggers look for keeps its C name and type in `layout.c`**, as `ports/tasks` does with `pxCurrentTCBs`, the task lists and `TCB_t`. Variables nobody looks for are better in one `@c_static`: a function reaches them all with one address, where C loads one for each.

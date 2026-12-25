@@ -8,7 +8,7 @@
 # blood_replace(). The Blood files become one object inside the component's own archive, under the
 # name the C object had, so the component's linker.lf places it as it placed the C.
 #
-# BLOOD_COMPILER, BLOOD_ESP_CLANG (a directory holding bin/clang, bin/ld.lld) and BLOOD_STD (a sealed
+# BLOOD_COMPILER, BLOOD_ESP_CLANG (a directory holding bin/clang and the GNU assembler beside it) and BLOOD_STD (a sealed
 # std store) come from the cache or the environment.
 include_guard(GLOBAL)
 set(BLOOD_ESP_IDF_DIR ${CMAKE_CURRENT_LIST_DIR}/..)
@@ -128,9 +128,19 @@ function(blood_replace)
         set(opt s)
     endif()
 
+    # The names the object keeps: its exports and statics, and what a backtrace or a debugger shows.
+    set(names --keep-symbol blood$* --keep-symbol __blood*)
+    foreach(root ${roots})
+        if(NOT root STREQUAL "-u")
+            list(APPEND names --keep-symbol ${root})
+        endif()
+    endforeach()
     set(renames)
     foreach(rename ${arg_RENAME})
         list(APPEND renames --redefine-sym ${rename})
+        # objcopy asks for a name as it will be.
+        string(REGEX REPLACE "^.+=" "" name ${rename})
+        list(APPEND names --keep-symbol ${name})
     endforeach()
 
     # What Blood calls is the C entry, name and all, so one that is called stays the object's own.
@@ -142,14 +152,18 @@ function(blood_replace)
     set(object ${stage}/${arg_OBJECT}.blood.o)
     # One relocatable object: the port, and the parts of Blood's library and runtime it uses, with every
     # name but its exports made local. Its COMDAT groups have done their work by then, and gcc's objects have
-    # none. lld, because GNU ld refuses LLVM's untyped references to
-    # thread-local symbols. The stack note goes because one object that has it makes GNU ld warn of every one
-    # that does not, and none of gcc's do.
+    # none. The app's own linker joins it, because only GNU ld keeps Xtensa's property tables right as it drops
+    # sections, and without them the final link refuses to shorten a call. --no-relax leaves that to the final link:
+    # here ld would merge the address words of several calls, and it removes only a word one call used.
+    # Unlike lld, it keeps every undefined name the dropped code used, and one of those can pull an object out of an
+    # archive. So a name that no relocation needs goes, unless it is in the list above. The stack note goes because one
+    # object that has it makes GNU ld warn of every one that does not, and none of gcc's do.
     add_custom_command(OUTPUT ${object}
         COMMAND ${CMAKE_COMMAND} -E env BLOOD_STD_STORE=${BLOOD_STD} BLOOD_CC=${BLOOD_ESP_CLANG}/bin/clang
             ${BLOOD_COMPILER} build . --release --opt ${opt} --target esp32 --emit staticlib -o ${stage}/port.a
-        COMMAND ${BLOOD_ESP_CLANG}/bin/ld.lld -r --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
-        COMMAND ${CMAKE_OBJCOPY} --localize-hidden --remove-section .note.GNU-stack ${locals} ${aliases} ${renames} ${object}
+        COMMAND ${CMAKE_LINKER} -r --no-relax --gc-sections --force-group-allocation ${roots} --whole-archive ${stage}/port.a -o ${object}
+        COMMAND ${CMAKE_OBJCOPY} --wildcard --strip-unneeded-symbol * ${names} --localize-hidden
+            --remove-section .note.GNU-stack ${locals} ${aliases} ${renames} ${object}
         DEPENDS ${staged} ${BLOOD_COMPILER}
         WORKING_DIRECTORY ${stage}/package
         COMMENT "Building ${arg_OBJECT} of ${arg_COMPONENT} from Blood"
