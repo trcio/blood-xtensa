@@ -1,0 +1,2 @@
+/// `components/esp_partition/partition.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "partition", entry: "partition.root", ffi: Ffi { symbols: ["*", "@asm"] } }

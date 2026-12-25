@@ -1,0 +1,491 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_partition/partition.c.
+
+/// The partition table as a list in RAM: every function `components/esp_partition/partition.c` exports.
+///
+/// The table is read from flash, and its MD5 checked, at the first search. External partitions join the end
+/// of the same list. A search holds the list's lock for one step at a time, as in C, so a partition taken
+/// out between two steps leaves an iterator that points at freed memory.
+namespace partition;
+
+/// `esp_partition_t`, by byte offset. `label` is 17 bytes and the two `bool`s come after it.
+priv const CHIP: u32 = 0
+priv const TYPE: u32 = 4
+priv const SUBTYPE: u32 = 8
+priv const ADDRESS: u32 = 12
+priv const SIZE: u32 = 16
+priv const ERASE_SIZE: u32 = 20
+priv const LABEL: u32 = 24
+priv const LABEL_BYTES: u32 = 17
+priv const ENCRYPTED: u32 = 41
+priv const READONLY: u32 = 42
+
+/// `partition_list_item_t`: an `esp_partition_t`, whether an app registered it, and the next item.
+priv const REGISTERED: u32 = 44
+priv const NEXT: u32 = 48
+priv const ITEM_BYTES: u32 = 52
+
+/// `esp_partition_iterator_opaque_t`: what is searched for, the item to look at next, and the one found.
+priv const WANTED_TYPE: u32 = 0
+priv const WANTED_SUBTYPE: u32 = 4
+priv const WANTED_LABEL: u32 = 8
+priv const UPCOMING: u32 = 12
+priv const FOUND: u32 = 16
+priv const ITERATOR_BYTES: u32 = 20
+
+/// `esp_partition_type_t` and `esp_partition_subtype_t`.
+priv const APP: u32 = 0
+priv const DATA: u32 = 1
+priv const BOOTLOADER: u32 = 2
+priv const TABLE: u32 = 3
+priv const ANY: u32 = 0xFF
+priv const DATA_OTA: u32 = 0
+priv const DATA_NVS: u32 = 2
+priv const DATA_NVS_KEYS: u32 = 4
+
+/// `esp_partition_info_t`, one entry of the table in flash. `head` is the magic, the type and the subtype.
+@repr(C) @derive(Copy)
+pub struct Entry { head: u32, offset: u32, size: u32, label_0: u32, label_1: u32, label_2: u32, label_3: u32, flags: u32 }
+priv const ENTRY_BYTES: u32 = 32
+priv const MAGIC: u32 = 0x50AA
+priv const MAGIC_MD5: u32 = 0xEBEB
+priv const MD5_OFFSET: u32 = 16
+priv const FLAG_ENCRYPTED: u32 = 1
+priv const FLAG_READONLY: u32 = 2
+
+/// `md5_context_t`, and a digest.
+@repr(C)
+pub struct Md5 { words: [u32; 22] }
+@repr(C) @derive(Copy)
+pub struct Digest { a: u32, b: u32, c: u32, d: u32 }
+priv const DIGEST_BYTES: u32 = 16
+
+/// `esp_flash_t.size`, `SPI_FLASH_SEC_SIZE`, `SPI_FLASH_MMAP_DATA` and `ESP_ERR_INVALID_SIZE`.
+priv const CHIP_SIZE: u32 = 20
+priv const SECTOR: u32 = 4096
+priv const MAP_DATA: u32 = 0
+priv const INVALID_SIZE: i32 = 0x104
+
+priv extern service Os {
+    /// `s_partition_list`, the first item, and the lock over it.
+    @c_static("blood_partition_list", init: [0]) fn list() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_partition_lock", init: [0]) fn lock() -> std.ffi.MutPtr<u32>;
+    @c_symbol("esp_flash_default_chip") fn default_chip() -> std.ffi.Ptr<u32>;
+    fn acquire(lock: u32) = "_lock_acquire";
+    fn release(lock: u32) = "_lock_release";
+    fn encryption_enabled() -> bool = "esp_flash_encryption_enabled";
+    fn map(at: u32, bytes: u32, memory: u32, mut out: u32, mut handle: u32) -> i32 = "spi_flash_mmap";
+    fn unmap(handle: u32) = "spi_flash_munmap";
+    fn free_pages(memory: u32) -> u32 = "spi_flash_mmap_get_free_pages";
+    fn md5_init(mut context: Md5) = "esp_rom_md5_init";
+    fn md5_update(mut context: Md5, entry: Entry, bytes: u32) = "esp_rom_md5_update";
+    fn md5_final(mut digest: Digest, mut context: Md5) = "esp_rom_md5_final";
+    fn dump_digest(tag: std.ffi.CStr, digest: Digest, bytes: u32, level: u32) = "esp_log_buffer_hexdump_internal";
+    fn dump(tag: std.ffi.CStr, at: u32, bytes: u32, level: u32) = "esp_log_buffer_hexdump_internal";
+    fn compare(a: u32, b: u32) -> i32 = "strcmp";
+    fn copy_string(to: u32, from: u32, room: u32) -> u32 = "strlcpy";
+    fn log_two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, first: u32, second: i32) = "esp_log_write";
+}
+
+/// `esp_partition_target.c`'s functions, which [[copy]] works with.
+priv extern service Target {
+    fn erase(partition: u32, offset: u32, bytes: u32) -> i32 = "esp_partition_erase_range";
+    fn write(partition: u32, offset: u32, from: u32, bytes: u32) -> i32 = "esp_partition_write";
+    fn map(partition: u32, offset: u32, bytes: u32, memory: u32, mut out: u32, mut handle: u32) -> i32 = "esp_partition_mmap";
+    fn unmap(handle: u32) = "esp_partition_munmap";
+}
+
+/// This file's own exports, called by name: a direct call would bring in a second copy of the body.
+priv extern service Own {
+    fn find(wanted_type: u32, subtype: u32, label: u32) -> u32 = "esp_partition_find";
+    fn next(iterator: u32) -> u32 = "esp_partition_next";
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"partition.c", line, func, expr) }
+
+/// `ESP_LOGE(TAG, text)` and one with a number at the end, `ESP_LOGV(TAG, text)`. In line, since a function
+/// that is handed a `CStr` checks it.
+@inline(always)
+priv fn complain(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"partition", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"partition", text) }
+}
+@inline(always) @overflow(wrap)
+priv fn complain_number(format: std.ffi.CStr, colored: std.ffi.CStr, n: i32) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.number(idf.ERROR, c"partition", if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"partition", n.to_u32()) }
+}
+@inline(always)
+priv fn verbose(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { idf.Log.text(idf.VERBOSE, c"partition", if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: %s\u{1b}[0m\n" } else { c"V (%lu) %s: %s\n" }, idf.Log.timestamp(), c"partition", text) }
+}
+
+@inline
+priv fn list() -> u32 needs { Os } { Os.list().raw().to_u32() }
+@inline
+priv fn lock() needs { Os } { Os.acquire(Os.lock().raw().to_u32()) }
+@inline
+priv fn unlock() needs { Os } { Os.release(Os.lock().raw().to_u32()) }
+
+/// Whether a partition the table marks `marked` holds encrypted flash. Without flash encryption none does;
+/// with it, apps, OTA data and NVS keys do whatever the table says.
+priv fn is_encrypted(marked: bool, kind: u32, subtype: u32) -> bool needs { Os } {
+    Os.encryption_enabled() && (marked || kind == APP || kind == BOOTLOADER || kind == TABLE || kind == DATA && (subtype == DATA_OTA || subtype == DATA_NVS_KEYS))
+}
+
+/// `bootloader_util_regions_overlap`, an inline function of a header: signed, and an empty region is a mistake.
+@inline(always) @overflow(wrap)
+priv fn overlap(start: u32, end: u32, other: u32, other_end: u32) -> bool needs { idf.Libc } {
+    idf.check(end.to_i32() > start.to_i32(), c"bootloader_util.h", 30, c"bootloader_util_regions_overlap", c"end1 > start1")
+    idf.check(other_end.to_i32() > other.to_i32(), c"bootloader_util.h", 31, c"bootloader_util_regions_overlap", c"end2 > start2")
+    end.to_i32() > other.to_i32() && other_end.to_i32() > start.to_i32()
+}
+
+/// Frees a list and what follows it.
+@overflow(wrap)
+priv fn free_list(first: u32) needs { std.Unsafe, idf.Libc } {
+    let item = first
+    while item != 0 {
+        let next = idf.load(item + NEXT)
+        idf.Libc.free(item)
+        item = next
+    }
+}
+
+/// A list item for one entry of the table, or 0 without memory.
+@overflow(wrap)
+priv fn item_of(entry: Entry) -> u32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    let item = idf.Libc.calloc_r(0, 1, ITEM_BYTES)
+    if item == 0 { return 0 }
+    let (kind, subtype) = (entry.head >> 16 & 0xFF, entry.head >> 24)
+    idf.store(item + CHIP, Os.default_chip().read_unchecked())
+    idf.store(item + TYPE, kind)
+    idf.store(item + SUBTYPE, subtype)
+    idf.store(item + ADDRESS, entry.offset)
+    idf.store(item + SIZE, entry.size)
+    idf.store(item + ERASE_SIZE, SECTOR)
+    let marked = entry.flags & FLAG_ENCRYPTED != 0
+    let encrypted = is_encrypted(marked, kind, subtype)
+    if sdkconfig.NVS_COMPATIBLE_PRE_V4_3_ENCRYPTION_FLAG != 0 && kind == DATA && subtype == DATA_NVS && marked { encrypted = false }
+    idf.store_u8(item + ENCRYPTED, if encrypted { 1 } else { 0 })
+    idf.store_u8(item + READONLY, if entry.flags & FLAG_READONLY != 0 { 1 } else { 0 })
+    // `strncpy` of all 16 bytes: nothing of the entry's label is kept after its first zero.
+    idf.store(item + LABEL, entry.label_0)
+    idf.store(item + LABEL + 4, entry.label_1)
+    idf.store(item + LABEL + 8, entry.label_2)
+    idf.store(item + LABEL + 12, entry.label_3)
+    let ended = false
+    for i in 0..LABEL_BYTES - 1 {
+        if idf.load_u8(item + LABEL + i) == 0 { ended = true }
+        if ended { idf.store_u8(item + LABEL + i, 0) }
+    }
+    if sdkconfig.NVS_COMPATIBLE_PRE_V4_3_ENCRYPTION_FLAG != 0 && kind == DATA && subtype == DATA_NVS && marked && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+        idf.Log.number(idf.INFO, c"partition", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: Ignoring encrypted flag for \"%s\" partition\u{1b}[0m\n" } else { c"I (%lu) %s: Ignoring encrypted flag for \"%s\" partition\n" },
+            idf.Log.timestamp(), c"partition", item + LABEL)
+    }
+    item
+}
+
+/// Reads the table from flash into the list. Called once, with the lock held.
+@overflow(wrap)
+priv fn load_table() -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    let with_md5 = sdkconfig.PARTITION_TABLE_MD5 != 0
+    let context = Md5 { words: [0; 22] }
+    if with_md5 { Os.md5_init(mut context) }
+    let page = sdkconfig.PARTITION_TABLE_OFFSET & ~(sdkconfig.MMU_PAGE_SIZE - 1)
+    let (mapped, handle): (u32, u32) = (0, 0)
+    let e = Os.map(page, SECTOR, MAP_DATA, mut mapped, mut handle)
+    if e != idf.OK { return e }
+
+    let start = mapped + (sdkconfig.PARTITION_TABLE_OFFSET - page)
+    let (first, last, md5): (u32, u32, u32) = (0, 0, 0)
+    let at = start
+    while at < start + SECTOR {
+        // A copy, so that what is checked is what is used.
+        let entry = Entry {
+            head: idf.load(at), offset: idf.load(at + 4), size: idf.load(at + 8), label_0: idf.load(at + 12), label_1: idf.load(at + 16),
+            label_2: idf.load(at + 20), label_3: idf.load(at + 24), flags: idf.load(at + 28)
+        }
+        let magic = entry.head & 0xFFFF
+        if with_md5 && magic == MAGIC_MD5 {
+            md5 = at
+            break
+        }
+        if magic != MAGIC { break }
+        if with_md5 { Os.md5_update(mut context, entry, ENTRY_BYTES) }
+        let item = item_of(entry)
+        if item == 0 {
+            e = idf.NO_MEM
+            break
+        }
+        if last == 0 { first = item } else { idf.store(last + NEXT, item) }
+        last = item
+        at += ENTRY_BYTES
+    }
+
+    if with_md5 && md5 == 0 {
+        // As in C, also what running out of memory comes to.
+        complain(c"No MD5 found in partition table")
+        e = idf.NOT_FOUND
+    } else if with_md5 {
+        let digest = Digest { a: 0, b: 0, c: 0, d: 0 }
+        Os.md5_final(mut digest, mut context)
+        let stored = md5 + MD5_OFFSET
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE {
+            Os.dump_digest(c"calculated md5", digest, DIGEST_BYTES, idf.VERBOSE)
+            Os.dump(c"stored md5", stored, DIGEST_BYTES, idf.VERBOSE)
+        }
+        if digest.a != idf.load(stored) || digest.b != idf.load(stored + 4) || digest.c != idf.load(stored + 8) || digest.d != idf.load(stored + 12) {
+            complain(c"Partition table MD5 mismatch")
+            e = idf.INVALID_STATE
+        } else {
+            verbose(c"Partition table MD5 verified")
+        }
+    }
+
+    if e == idf.OK { idf.store(list(), first) } else { free_list(first) }
+    Os.unmap(handle)
+    e
+}
+
+@export("esp_partition_unload_all")
+pub fn unload_all() {
+    provide { std.Unsafe, Os, idf.Libc } {
+        lock()
+        free_list(idf.load(list()))
+        idf.store(list(), 0)
+        unlock()
+        check(idf.load(list()) == 0, 260, c"esp_partition_unload_all", c"SLIST_EMPTY(&s_partition_list)")
+    }
+}
+
+@inline(never)
+priv fn ensure_loaded() -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log } {
+    if idf.load(list()) != 0 { return idf.OK }
+    lock()
+    let e: i32 = idf.OK
+    // Another task may have loaded it while this one waited.
+    if idf.load(list()) == 0 {
+        verbose(c"Loading the partition table")
+        e = load_table()
+        if e != idf.OK { complain_number(c"E (%lu) %s: load_partitions returned 0x%x\n", c"\u{1b}[0;31mE (%lu) %s: load_partitions returned 0x%x\u{1b}[0m\n", e) }
+    }
+    unlock()
+    e
+}
+
+@export("esp_partition_find")
+@overflow(wrap)
+pub fn find(wanted_type: u32, subtype: u32, label: u32) -> u32 {
+    provide { std.Unsafe, Os, Own, idf.Libc, idf.Log } {
+        if ensure_loaded() != idf.OK { return 0 }
+        // A subtype means nothing without its type.
+        if wanted_type == ANY && subtype != ANY { return 0 }
+        let it = idf.Libc.malloc(ITERATOR_BYTES)
+        if it == 0 { return 0 }
+        idf.store(it + WANTED_TYPE, wanted_type)
+        idf.store(it + WANTED_SUBTYPE, subtype)
+        idf.store(it + WANTED_LABEL, label)
+        idf.store(it + UPCOMING, idf.load(list()))
+        idf.store(it + FOUND, 0)
+        Own.next(it)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn matches(it: u32, item: u32) -> bool needs { std.Unsafe, Os } {
+    let (kind, subtype, label) = (idf.load(it + WANTED_TYPE), idf.load(it + WANTED_SUBTYPE), idf.load(it + WANTED_LABEL))
+    (kind == ANY || kind == idf.load(item + TYPE)) && (subtype == ANY || subtype == idf.load(item + SUBTYPE)) && (label == 0 || Os.compare(label, item + LABEL) == 0)
+}
+
+@export("esp_partition_next")
+@overflow(wrap)
+pub fn next(it: u32) -> u32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        check(it != 0, 322, c"esp_partition_next", c"it")
+        let item = idf.load(it + UPCOMING)
+        if item != 0 {
+            lock()
+            while item != 0 && !matches(it, item) { item = idf.load(item + NEXT) }
+            unlock()
+        }
+        if item == 0 {
+            idf.Libc.free(it)
+            return 0
+        }
+        idf.store(it + FOUND, item)
+        idf.store(it + UPCOMING, idf.load(item + NEXT))
+        it
+    }
+}
+
+@export("esp_partition_find_first")
+@overflow(wrap)
+pub fn find_first(wanted_type: u32, subtype: u32, label: u32) -> u32 {
+    provide { std.Unsafe, Own, idf.Libc } {
+        let it = Own.find(wanted_type, subtype, label)
+        if it == 0 { return 0 }
+        let found = idf.load(it + FOUND)
+        idf.Libc.free(it)
+        found
+    }
+}
+
+@export("esp_partition_iterator_release")
+pub fn iterator_release(it: u32) { provide { idf.Libc } { idf.Libc.free(it) } }
+
+@export("esp_partition_get")
+@overflow(wrap)
+pub fn get(it: u32) -> u32 {
+    provide { std.Unsafe, idf.Libc } {
+        check(it != 0, 373, c"esp_partition_get", c"iterator != NULL")
+        idf.load(it + FOUND)
+    }
+}
+
+@export("esp_partition_verify")
+@overflow(wrap)
+pub fn verify(partition: u32) -> u32 {
+    provide { std.Unsafe, Own, idf.Libc } {
+        check(partition != 0, 379, c"esp_partition_verify", c"partition != NULL")
+        let label = if idf.load_u8(partition + LABEL) != 0 { partition + LABEL } else { 0 }
+        let it = Own.find(idf.load(partition + TYPE), idf.load(partition + SUBTYPE), label)
+        while it != 0 {
+            let own = idf.load(it + FOUND)
+            if idf.load(own + CHIP) == idf.load(partition + CHIP) && idf.load(own + ADDRESS) == idf.load(partition + ADDRESS) && idf.load(own + SIZE) == idf.load(partition + SIZE)
+                && idf.load_u8(own + ENCRYPTED) == idf.load_u8(partition + ENCRYPTED) {
+                idf.Libc.free(it)
+                return own
+            }
+            it = Own.next(it)
+        }
+        0
+    }
+}
+
+@export("esp_partition_register_external")
+@overflow(wrap)
+pub fn register_external(given: u32, offset: u32, size: u32, label: u32, kind: u32, subtype: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log } {
+        if out != 0 { idf.store(out, 0) }
+        let main_chip = Os.default_chip().read_unchecked()
+        let chip = if given == 0 { main_chip } else { given }
+        if offset + size > idf.load(chip + CHIP_SIZE) { return INVALID_SIZE }
+        let e = ensure_loaded()
+        if e != idf.OK { return e }
+        let item = idf.Libc.calloc_r(0, 1, ITEM_BYTES)
+        if item == 0 { return idf.NO_MEM }
+        idf.store(item + CHIP, chip)
+        idf.store(item + ADDRESS, offset)
+        idf.store(item + SIZE, size)
+        idf.store(item + TYPE, kind)
+        idf.store(item + SUBTYPE, subtype)
+        idf.store(item + ERASE_SIZE, SECTOR)
+        idf.store_u8(item + ENCRYPTED, if chip == main_chip && is_encrypted(false, kind, subtype) { 1 } else { 0 })
+        idf.store_u8(item + REGISTERED, 1)
+        let _ = Os.copy_string(item + LABEL, label, LABEL_BYTES)
+
+        lock()
+        let link = list()
+        while idf.load(link) != 0 {
+            let other = idf.load(link)
+            let start = idf.load(other + ADDRESS)
+            if idf.load(other + CHIP) == chip && overlap(offset, offset + size, start, start + idf.load(other + SIZE)) {
+                unlock()
+                idf.Libc.free(item)
+                return idf.INVALID_ARG
+            }
+            link = other + NEXT
+        }
+        idf.store(link, item)
+        unlock()
+        if out != 0 { idf.store(out, item) }
+        idf.OK
+    }
+}
+
+@export("esp_partition_deregister_external")
+@overflow(wrap)
+pub fn deregister_external(partition: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc } {
+        let e: i32 = idf.NOT_FOUND
+        lock()
+        let link = list()
+        while idf.load(link) != 0 {
+            let item = idf.load(link)
+            if item == partition {
+                e = idf.INVALID_ARG
+                if idf.load_u8(item + REGISTERED) != 0 {
+                    idf.store(link, idf.load(item + NEXT))
+                    idf.Libc.free(item)
+                    e = idf.OK
+                }
+                break
+            }
+            link = item + NEXT
+        }
+        unlock()
+        e
+    }
+}
+
+@export("esp_partition_copy")
+@overflow(wrap)
+pub fn copy(to: u32, to_offset: u32, from: u32, from_offset: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Os, Target, idf.Log } {
+        if from == 0 || to == 0 || from == to { return idf.INVALID_ARG }
+        let (from_size, to_size) = (idf.load(from + SIZE), idf.load(to + SIZE))
+        if from_offset > from_size || to_offset > to_size { return INVALID_SIZE }
+        if idf.load(from + CHIP) != Os.default_chip().read_unchecked() {
+            complain(c"Source partition is on external flash. Operation not supported.")
+            return idf.NOT_SUPPORTED
+        }
+        // `SIZE_MAX` is all of the source, and erases all of the destination.
+        let (left, erased) = if bytes == 0xFFFF_FFFF { (from_size - from_offset, to_size - to_offset) } else { (bytes, bytes) }
+        let (from_end, to_end) = (from_offset + left, to_offset + left)
+        if from_end < from_offset || from_end > from_size || to_end < to_offset || to_end > to_size { return INVALID_SIZE }
+
+        let e = Target.erase(to, to_offset, (erased + (SECTOR - 1)) & ~(SECTOR - 1))
+        if e != idf.OK {
+            complain_number(c"E (%lu) %s: Erasing destination partition range failed (err=0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Erasing destination partition range failed (err=0x%x)\u{1b}[0m\n", e)
+            return e
+        }
+        let (read_at, write_at) = (from_offset, to_offset)
+        let pages = Os.free_pages(MAP_DATA)
+        let attempts: u32 = 0
+        while left > 0 {
+            let chunk = if left < pages * sdkconfig.MMU_PAGE_SIZE { left } else { pages * sdkconfig.MMU_PAGE_SIZE }
+            let (data, handle): (u32, u32) = (0, 0)
+            e = Target.map(from, read_at, chunk, MAP_DATA, mut data, mut handle)
+            if e == idf.OK {
+                attempts = 0
+                e = Target.write(to, write_at, data, chunk)
+                Target.unmap(handle)
+                if e != idf.OK {
+                    complain_number(c"E (%lu) %s: Writing to destination partition failed (err=0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Writing to destination partition failed (err=0x%x)\u{1b}[0m\n", e)
+                    break
+                }
+                read_at += chunk
+                write_at += chunk
+                left -= chunk
+            } else {
+                pages = Os.free_pages(MAP_DATA)
+                attempts += 1
+                if attempts >= 3 {
+                    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                        let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Failed to mmap source partition after a few attempts, mmu_free_pages = %lu (err=0x%x)\u{1b}[0m\n" } else {
+                            c"E (%lu) %s: Failed to mmap source partition after a few attempts, mmu_free_pages = %lu (err=0x%x)\n"
+                        }
+                        Os.log_two(idf.ERROR, c"partition", format, idf.Log.timestamp(), c"partition", pages, e)
+                    }
+                    break
+                }
+            }
+        }
+        e
+    }
+}
+
+pub fn root() {}
