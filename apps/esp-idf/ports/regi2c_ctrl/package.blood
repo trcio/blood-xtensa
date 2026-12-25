@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/regi2c_ctrl.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "regi2c_ctrl", entry: "regi2c_ctrl.root", ffi: Ffi { symbols: ["*", "@asm"] } }

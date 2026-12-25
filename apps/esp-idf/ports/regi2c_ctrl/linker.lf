@@ -1,0 +1,10 @@
+# regi2c_ctrl.c marks these IRAM_ATTR.
+[mapping:blood_regi2c_ctrl]
+archive: libesp_hw_support.a
+entries:
+    regi2c_ctrl: regi2c_ctrl_read_reg (noflash)
+    regi2c_ctrl: regi2c_ctrl_read_reg_mask (noflash)
+    regi2c_ctrl: regi2c_ctrl_write_reg (noflash)
+    regi2c_ctrl: regi2c_ctrl_write_reg_mask (noflash)
+    regi2c_ctrl: regi2c_enter_critical (noflash)
+    regi2c_ctrl: regi2c_exit_critical (noflash)

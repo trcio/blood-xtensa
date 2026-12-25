@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: 2020-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/regi2c_ctrl.c.
+
+/// The analog blocks' own registers, behind an I2C bus inside the chip, one access at a time: every function
+/// `components/esp_hw_support/regi2c_ctrl.c` exports. The ROM drives the bus.
+///
+/// The first six run with the flash cache off, so `linker.lf` puts them in IRAM.
+namespace regi2c_ctrl;
+
+priv extern service Data {
+    /// The spinlock, then how many use the SAR ADC's registers.
+    @c_static("blood_regi2c", init: [0xB33FFFFF, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Rom {
+    fn read(block: u8, host: u8, register: u8) -> u8 = "esp_rom_regi2c_read";
+    fn read_mask(block: u8, host: u8, register: u8, high: u8, low: u8) -> u8 = "esp_rom_regi2c_read_mask";
+    fn write(block: u8, host: u8, register: u8, value: u8) = "esp_rom_regi2c_write";
+    fn write_mask(block: u8, host: u8, register: u8, high: u8, low: u8, value: u8) = "esp_rom_regi2c_write_mask";
+}
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn users() -> u32 needs { Data } { mux() + 8 }
+
+@export("regi2c_ctrl_read_reg")
+pub fn read(block: u8, host: u8, register: u8) -> u8 {
+    provide { Data, Rom, idf.Rtos } {
+        idf.enter(mux())
+        let value = Rom.read(block, host, register)
+        idf.exit(mux())
+        value
+    }
+}
+
+@export("regi2c_ctrl_read_reg_mask")
+pub fn read_mask(block: u8, host: u8, register: u8, high: u8, low: u8) -> u8 {
+    provide { Data, Rom, idf.Rtos } {
+        idf.enter(mux())
+        let value = Rom.read_mask(block, host, register, high, low)
+        idf.exit(mux())
+        value
+    }
+}
+
+@export("regi2c_ctrl_write_reg")
+pub fn write(block: u8, host: u8, register: u8, value: u8) {
+    provide { Data, Rom, idf.Rtos } {
+        idf.enter(mux())
+        Rom.write(block, host, register, value)
+        idf.exit(mux())
+    }
+}
+
+@export("regi2c_ctrl_write_reg_mask")
+pub fn write_mask(block: u8, host: u8, register: u8, high: u8, low: u8, value: u8) {
+    provide { Data, Rom, idf.Rtos } {
+        idf.enter(mux())
+        Rom.write_mask(block, host, register, high, low, value)
+        idf.exit(mux())
+    }
+}
+
+@export("regi2c_enter_critical")
+pub fn enter() { provide { Data, idf.Rtos } { idf.enter(mux()) } }
+@export("regi2c_exit_critical")
+pub fn exit() { provide { Data, idf.Rtos } { idf.exit(mux()) } }
+
+/// The ESP32 has nothing to turn on for the SAR ADC's registers, so these only count.
+@export("regi2c_saradc_enable")
+@overflow(wrap)
+pub fn enable_adc() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        idf.store_i32(users(), idf.load_i32(users()) + 1)
+        idf.exit(mux())
+    }
+}
+
+/// One too many is an error message, and then C leaves the lock a second time: so does this.
+@export("regi2c_saradc_disable")
+@overflow(wrap)
+pub fn disable_adc() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Log, idf.Early } {
+        idf.enter(mux())
+        let left = idf.load_i32(users()) - 1
+        idf.store_i32(users(), left)
+        if left < 0 {
+            idf.exit(mux())
+            idf.early_error(c"REGI2C", c"REGI2C_SARADC is already disabled")
+        }
+        idf.exit(mux())
+    }
+}
+
+pub fn root() {}
