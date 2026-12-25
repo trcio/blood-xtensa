@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: 2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/esp_cpu_intr.c.
+
+/// What each of a core's 32 interrupts is, and which are taken: the one function
+/// `components/esp_hw_support/port/esp32/esp_cpu_intr.c` exports. C's table has 16 bytes for each; here one word says
+/// what never changes, and [[taken]] says what the options reserve.
+namespace esp_cpu_intr;
+
+/// `ESP_CPU_INTR_DESC_FLAG_SPECIAL`, an interrupt the CPU raises itself, and `_RESVD`, one IDF keeps.
+priv const SPECIAL: u32 = 1
+priv const RESERVED: u32 = 2
+
+/// Bluetooth, when it is on. Its options are 0 when it is off, as is its core when that is core 0.
+priv const BLUETOOTH: bool = sdkconfig.BT_CONTROLLER_ENABLED != 0
+priv const BLUETOOTH_CORE: i32 = sdkconfig.BTDM_CTRL_PINNED_TO_CORE.to_i32()
+priv const HIGH_LEVEL: bool = sdkconfig.BTDM_CTRL_HLI != 0
+priv const OVER_UART: bool = sdkconfig.BTDM_CTRL_HCI_MODE_UART_H4 != 0
+priv const LEVEL_5: bool = sdkconfig.ESP_SYSTEM_CHECK_INT_LEVEL_5 != 0
+priv const WATCHDOG: bool = sdkconfig.ESP_INT_WDT != 0
+
+priv extern service Data {
+    /// Each interrupt's priority, its `esp_cpu_intr_type_t` in the second byte (by level, by edge or by a source of its
+    /// own), and in the third its flags where no option changes them: 0 is Wi-Fi's, 11, 16 and 29 are inside the CPU.
+    @c_static("blood_cpu_interrupts", init: [
+        0x020001, 0x000001, 0x000001, 0x000001, 0x000001, 0x000001, 0x000201, 0x000201,
+        0x000001, 0x000001, 0x000101, 0x010203, 0x000001, 0x000001, 0x000007, 0x000203,
+        0x010205, 0x000001, 0x000001, 0x000002, 0x000002, 0x000002, 0x000103, 0x000003,
+        0x000004, 0x000004, 0x000005, 0x000003, 0x000104, 0x010203, 0x000104, 0x000005,
+    ], const: true) fn interrupts() -> std.ffi.Ptr<u32>;
+}
+
+@inline
+priv fn reserved_if(on: bool) -> u32 { if on { RESERVED } else { 0 } }
+
+/// The flags of an interrupt whose use depends on the options, 0 for the others.
+priv fn taken(core: i32, n: u32) -> u32 {
+    let radio = BLUETOOTH && core == BLUETOOTH_CORE
+    // The HCI's DMA, Wi-Fi's baseband, and the Bluetooth controller at a high level.
+    if n == 1 { return reserved_if(radio && OVER_UART) }
+    if n == 4 { return reserved_if(core == 0) }
+    if n == 5 { return reserved_if(radio && !HIGH_LEVEL) }
+    // The CPU's own timers, one of which is the tick.
+    if n == 6 { return if sdkconfig.FREERTOS_CORETIMER_0 != 0 { RESERVED } else { SPECIAL } }
+    if n == 15 { return if sdkconfig.FREERTOS_CORETIMER_1 != 0 { RESERVED } else { SPECIAL } }
+    // A software interrupt, the virtual HCI's when it has one, and the Bluetooth baseband.
+    if n == 7 { return if radio && !OVER_UART { RESERVED } else { SPECIAL } }
+    if n == 8 { return reserved_if(radio) }
+    // The interrupt watchdog, the cache errors and the other core's calls: at level 5, or at level 4.
+    if n == 24 { return reserved_if(!LEVEL_5 && WATCHDOG) }
+    if n == 25 { return reserved_if(!LEVEL_5 || radio && HIGH_LEVEL) }
+    if n == 28 { return reserved_if(!LEVEL_5) }
+    if n == 26 || n == 31 { return reserved_if(LEVEL_5) }
+    0
+}
+
+@export("esp_cpu_intr_get_desc")
+@overflow(wrap)
+pub fn describe(core: i32, n: u32, out: u32) {
+    provide { std.Unsafe, Data, idf.Libc } {
+        idf.check(core >= 0 && core < 2 && out != 0, c"esp_cpu_intr.c", 203, c"esp_cpu_intr_get_desc", c"core_id >= 0 && core_id < SOC_CPU_CORES_NUM && intr_desc_ret != NULL")
+        let known = idf.load(Data.interrupts().raw().to_u32() + 4 * n)
+        idf.store(out, known & 0xFF)
+        idf.store(out + 4, known >> 8 & 0xFF)
+        idf.store(out + 8, known >> 16 | taken(core, n))
+    }
+}
+
+pub fn root() {}
