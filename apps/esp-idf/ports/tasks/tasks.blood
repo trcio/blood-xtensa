@@ -1,0 +1,2209 @@
+// FreeRTOS Kernel V10.5.1 (ESP-IDF SMP modified)
+// Copyright (C) 2021 Amazon.com, Inc. or its affiliates.  All Rights Reserved.
+//
+// SPDX-FileCopyrightText: 2021 Amazon.com, Inc. or its affiliates
+//
+// SPDX-License-Identifier: MIT
+//
+// SPDX-FileContributor: 2023 Espressif Systems (Shanghai) CO LTD
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of
+// this software and associated documentation files (the "Software"), to deal in
+// the Software without restriction, including without limitation the rights to
+// use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software is furnished to do so,
+// subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+// IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+//
+// https://www.FreeRTOS.org
+// https://github.com/FreeRTOS
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/freertos/FreeRTOS-Kernel/tasks.c and
+// components/freertos/esp_additions/freertos_tasks_c_additions.h.
+
+/// FreeRTOS's scheduler: every function `components/freertos/FreeRTOS-Kernel/tasks.c` exports, IDF's additions
+/// to it included.
+///
+/// A task is a control block, a TCB, with two list items in it. One is on the list of its state: the list of
+/// its priority when it is ready to run, one of two lists by wake-up time while it is delayed, or that of the
+/// suspended tasks, where one that waits without a limit is too. The other is on the list of what it waits for.
+///
+/// On two cores one spinlock guards all of this. A core takes the first ready task of the highest priority
+/// that the other core isn't running and that may run on this one. Whoever makes a task ready asks if a core
+/// should switch to it, and interrupts the other one if that is where it belongs. On one core the caller masks
+/// interrupts, or suspends the scheduler and lets interrupts put what they wake on a list for later.
+///
+/// Suspending the scheduler is per core: that core stays on its task and nothing else changes.
+///
+/// The lists and the variables debuggers look for are in `layout.c`, under C's names. The rest is one block,
+/// [[Data.state]], which a function reaches with one address.
+namespace tasks;
+
+// `TCB_t`, by byte offset. The assembly reads the first word, a task's saved stack pointer, and other files read
+// more of it through `StaticTask_t`. `layout.c` goes through the same steps.
+priv const TOP: u32 = 0
+priv const STATE_ITEM: u32 = 4
+priv const EVENT_ITEM: u32 = 4 + kernel.ITEM_BYTES
+priv const PRIORITY: u32 = 4 + 2 * kernel.ITEM_BYTES
+priv const STACK: u32 = PRIORITY + 4
+priv const NAME: u32 = PRIORITY + 8
+priv const NAME_BYTES: u32 = sdkconfig.FREERTOS_MAX_TASK_NAME_LEN
+/// Only two cores have this one, the core a task is pinned to or [[ANY_CORE]].
+priv const CORE: u32 = (NAME + NAME_BYTES + 3) / 4 * 4
+/// The highest address of the stack.
+priv const STACK_END: u32 = CORE + (if kernel.ONE_CORE { 0 } else { 4 })
+/// With `CONFIG_FREERTOS_USE_TRACE_FACILITY`: a number of the kernel's and one of the user's.
+priv const TRACES: bool = sdkconfig.FREERTOS_USE_TRACE_FACILITY != 0
+priv const NUMBER: u32 = STACK_END + 4
+priv const USER_NUMBER: u32 = STACK_END + 8
+/// The priority without any lent for a mutex, and how many mutexes the task holds.
+priv const BASE_PRIORITY: u32 = STACK_END + 4 + 8 * sdkconfig.FREERTOS_USE_TRACE_FACILITY
+priv const MUTEXES: u32 = BASE_PRIORITY + 4
+/// With `CONFIG_FREERTOS_USE_APPLICATION_TASK_TAG`.
+priv const TAG: u32 = BASE_PRIORITY + 8
+/// Thread-local storage pointers, then with `CONFIG_FREERTOS_TLSP_DELETION_CALLBACKS` a function for each.
+priv const POINTERS: u32 = BASE_PRIORITY + 8 + 4 * sdkconfig.FREERTOS_USE_APPLICATION_TASK_TAG
+priv const POINTER_COUNT: u32 = sdkconfig.FREERTOS_THREAD_LOCAL_STORAGE_POINTERS
+priv const POINTER_SLOTS: u32 = POINTER_COUNT * (1 + sdkconfig.FREERTOS_TLSP_DELETION_CALLBACKS)
+/// With `CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS`, how long the task has run, in one word or two.
+priv const STATS: bool = sdkconfig.FREERTOS_GENERATE_RUN_TIME_STATS != 0
+priv const WIDE: bool = STATS && sdkconfig.FREERTOS_RUN_TIME_COUNTER_TYPE_U64 != 0
+priv const COUNTER_BYTES: u32 = if WIDE { 8 } else { 4 }
+priv const RUN_TIME: u32 = (POINTERS + 4 * POINTER_SLOTS + COUNTER_BYTES - 1) / COUNTER_BYTES * COUNTER_BYTES
+/// newlib's `struct _reent`.
+priv const REENT: u32 = if STATS { RUN_TIME + COUNTER_BYTES } else { POINTERS + 4 * POINTER_SLOTS }
+/// Notifications: a word each, then a byte each for their state.
+priv const NOTICES: u32 = sdkconfig.FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES
+priv const NOTIFIED: u32 = REENT + 240
+priv const NOTICE_STATE: u32 = NOTIFIED + 4 * NOTICES
+/// Whose the memory is, and whether another task cut this one's wait short.
+priv const IS_STATIC: u32 = NOTICE_STATE + NOTICES
+priv const ABORTED: u32 = IS_STATIC + 1
+priv const TCB_BYTES: u32 = (ABORTED + 1 + (if WIDE { 7 } else { 3 })) / (if WIDE { 8 } else { 4 }) * (if WIDE { 8 } else { 4 })
+
+/// `taskNOT_WAITING_NOTIFICATION`, `taskWAITING_NOTIFICATION` and `taskNOTIFICATION_RECEIVED`.
+priv const NOT_WAITING: u32 = 0
+priv const WAITING: u32 = 1
+priv const RECEIVED: u32 = 2
+/// `tskDYNAMICALLY_ALLOCATED_STACK_AND_TCB`, `tskSTATICALLY_ALLOCATED_STACK_ONLY` and `.._STACK_AND_TCB`.
+priv const ALL_FROM_HEAP: u32 = 0
+priv const STATIC_STACK: u32 = 1
+priv const ALL_STATIC: u32 = 2
+
+/// `configMAX_PRIORITIES`.
+priv const PRIORITIES: u32 = 25
+/// `configNUMBER_OF_CORES` and `tskNO_AFFINITY`.
+priv const CORES: u32 = if kernel.ONE_CORE { 1 } else { 2 }
+priv const ANY_CORE: u32 = 0x7FFF_FFFF
+/// `tskSTACK_FILL_BYTE`: what a stack holds where nothing has been.
+priv const FILL: u32 = 0xA5
+/// `taskEVENT_LIST_ITEM_VALUE_IN_USE`: the event item's value is an event group's bits, not the priority.
+priv const IN_USE: u32 = 0x8000_0000
+/// `eTaskState`.
+priv const RUNNING: u32 = 0
+priv const READY: u32 = 1
+priv const BLOCKED: u32 = 2
+priv const SUSPENDED: u32 = 3
+priv const DELETED: u32 = 4
+priv const INVALID: u32 = 5
+
+// [[Data.state]].
+/// `xKernelLock`, a spinlock's two words.
+priv const LOCK: u32 = 0
+/// `xTickCount`, and `xNextTaskUnblockTime`, the first tick that has a task to wake.
+priv const TICK: u32 = 8
+priv const NEXT_WAKE: u32 = 12
+/// `uxSchedulerSuspended`, how many times over, and `xYieldPending`, whether to switch when next it can: for each core.
+priv const HELD: u32 = 16
+priv const SWITCH: u32 = 24
+/// `xPendedTicks`: ticks that came while core 0's scheduler was suspended.
+priv const MISSED_TICKS: u32 = 32
+/// `uxTopReadyPriority`: no task of a higher priority is ready. With `CONFIG_FREERTOS_OPTIMIZED_SCHEDULER`, which one
+/// core can have, a bit for each priority with a ready task.
+priv const HIGHEST: u32 = 36
+/// `xNumOfOverflows`, of the tick count, `uxDeletedTasksWaitingCleanUp` and `uxTaskNumber`.
+priv const OVERFLOWS: u32 = 40
+priv const DEAD: u32 = 44
+priv const NUMBERS: u32 = 48
+/// `xIdleTaskHandle`, for each core.
+priv const IDLE: u32 = 52
+
+/// `ulTotalRunTime` and, for each core, `ulTaskSwitchedInTime`, in [[Data.run_time]], eight bytes each.
+priv const TOTAL: u32 = 0
+priv const SINCE: u32 = 8
+
+priv extern service Data {
+    @c_static("blood_tasks_state", init: [0xB33F_FFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_tasks_run_time", init: [0, 0, 0, 0, 0, 0]) fn run_time() -> std.ffi.MutPtr<u32>;
+    @c_symbol("pxCurrentTCBs") fn current() -> std.ffi.MutPtr<u32>;
+    @c_symbol("pxReadyTasksLists") fn ready() -> std.ffi.MutPtr<u32>;
+    @c_symbol("xDelayedTaskList1") fn delayed_1() -> std.ffi.MutPtr<u32>;
+    @c_symbol("xDelayedTaskList2") fn delayed_2() -> std.ffi.MutPtr<u32>;
+    /// Which of the two holds the tasks that wake before the tick count overflows, and which the others.
+    @c_symbol("pxDelayedTaskList") fn delayed() -> std.ffi.MutPtr<u32>;
+    @c_symbol("pxOverflowDelayedTaskList") fn overflowed() -> std.ffi.MutPtr<u32>;
+    /// For each core, tasks to make ready when its scheduler resumes, by their event items.
+    @c_symbol("xPendingReadyList") fn pending() -> std.ffi.MutPtr<u32>;
+    @c_symbol("xTasksWaitingTermination") fn dead() -> std.ffi.MutPtr<u32>;
+    @c_symbol("xSuspendedTaskList") fn suspended() -> std.ffi.MutPtr<u32>;
+    @c_symbol("uxCurrentNumberOfTasks") fn count() -> std.ffi.MutPtr<u32>;
+    @c_symbol("xSchedulerRunning") fn running() -> std.ffi.MutPtr<u32>;
+    @c_symbol("prvIdleTask") fn idle_task() -> std.ffi.CFn<u64>;
+    @c_symbol("_impure_data") fn global_reent() -> std.ffi.MutPtr<u32>;
+}
+
+/// `list.c`.
+priv extern service List {
+    fn initialise(list: u32) = "vListInitialise";
+    fn initialise_item(item: u32) = "vListInitialiseItem";
+    fn insert(list: u32, item: u32) = "vListInsert";
+    /// How many are left on the list.
+    fn remove(item: u32) -> u32 = "uxListRemove";
+}
+
+/// The rest of the kernel, the port, and IDF.
+priv extern service Os {
+    fn yield_other(core: u32) = "vPortYieldOtherCore";
+    fn build_stack(top: u32, code: u32, arg: u32) -> u32 = "pxPortInitialiseStack";
+    fn start() -> i32 = "xPortStartScheduler";
+    fn end() = "vPortEndScheduler";
+    fn clean_up(tcb: u32) = "vPortTCBPreDeleteHook";
+    fn watch_stack(stack: u32) = "vPortSetStackWatchpoint";
+    fn overflowed(tcb: u32, name: u32) = "vApplicationStackOverflowHook";
+    fn valid_stack(at: u32) -> bool = "xPortcheckValidStackMem";
+    fn valid_tcb(at: u32) -> bool = "xPortCheckValidTCBMem";
+    fn valid_list(at: u32) -> bool = "xPortCheckValidListMem";
+    fn idle_memory(mut tcb: u32, mut stack: u32, mut depth: u32) = "vApplicationGetIdleTaskMemory";
+    fn create_timer_task() -> i32 = "xTimerCreateTimerTask";
+    fn tick_hook() = "vApplicationTickHook";
+    fn app_idle_hook() = "vApplicationIdleHook";
+    fn idle_hook() = "esp_vApplicationIdleHook";
+    fn sleep(ticks: u32) = "vApplicationSleep";
+    fn reent_init(reent: u32) = "esp_reent_init";
+    fn reent_free(reent: u32) = "_reclaim_reent";
+    fn time() -> u64 = "esp_timer_get_time";
+    fn length(s: u32) -> u32 = "strlen";
+    fn copy_string(to: u32, from: u32) -> u32 = "strcpy";
+    fn malloc_caps(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn free_caps(at: u32) = "heap_caps_free";
+    @asm("rsr.ccount %0") fn cycles() -> u32;
+}
+
+/// `sprintf`, for the two tables of text.
+priv extern service Text {
+    fn row(at: u32, format: std.ffi.CStr, ...state: u32, priority: u32, free: u32, number: u32) -> i32 = "sprintf";
+    fn row_core(at: u32, format: std.ffi.CStr, ...state: u32, priority: u32, free: u32, number: u32, core: i32) -> i32 = "sprintf";
+    fn share(at: u32, format: std.ffi.CStr, ...time: u32, percent: u32) -> i32 = "sprintf";
+    fn small_share(at: u32, format: std.ffi.CStr, ...time: u32) -> i32 = "sprintf";
+}
+
+/// This file's own functions, called by their C names: a direct call would compile the body a second time.
+priv extern service Own {
+    fn suspend_all() = "vTaskSuspendAll";
+    fn resume_all() -> i32 = "xTaskResumeAll";
+    fn tick() -> i32 = "xTaskIncrementTick";
+    fn switch_task() = "vTaskSwitchContext";
+    fn state_of(tcb: u32) -> u32 = "eTaskGetState";
+    fn scheduler_state() -> i32 = "xTaskGetSchedulerState";
+    fn info(tcb: u32, out: u32, free: i32, state: u32) = "vTaskGetInfo";
+    fn all(out: u32, room: u32, total: u32) -> u32 = "uxTaskGetSystemState";
+    fn all_timed(out: u32, room: u32, mut total: Wide) -> u32 = "uxTaskGetSystemState";
+    fn create_static(code: u32, name: u32, depth: u32, arg: u32, priority: u32, stack: u32, tcb: u32, core: u32) -> u32 = "xTaskCreateStaticPinnedToCore";
+    fn idle_of(core: u32) -> u32 = "xTaskGetIdleTaskHandleForCore";
+    fn idle_time(core: u32) -> u64 = "ulTaskGetIdleRunTimeCounterForCore";
+    fn idle_share(core: u32) -> u64 = "ulTaskGetIdleRunTimePercentForCore";
+    fn next(at: u32) -> i32 = "xTaskGetNext";
+    fn next_here(mut at: Iterator) -> i32 = "xTaskGetNext";
+    fn snapshot(tcb: u32, out: u32) -> i32 = "vTaskGetSnapshot";
+}
+
+/// A run-time counter of either width.
+@repr(C) @derive(Copy)
+pub struct Wide { low: u32, high: u32 }
+/// `TaskIterator_t`: the list, the next item on it, and the task found.
+@repr(C) @derive(Copy)
+pub struct Iterator { list: u32, item: u32, tcb: u32 }
+
+priv extern service Interrupts {
+    @asm("rsil %0, 3") fn mask() -> u32;
+    /// `portCLEAR_INTERRUPT_MASK_FROM_ISR`, in line: the whole register, which nothing changed since [[mask]].
+    @asm("wsr.ps %0 ; rsync") fn restore(level: u32);
+}
+
+priv extern service Callback { @indirect fn hook(f: u64, arg: u32) -> i32; }
+
+@inline(always)
+priv fn check(ok: bool, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc, kernel.Port } { kernel.check(ok, c"tasks.blood", func, expr) }
+@inline(always)
+priv fn answer(yes: bool) -> i32 { if yes { idf.TRUE } else { idf.FALSE } }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn byte(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set_byte(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store_u8(at + field, value) }
+
+/// [[Data.state]]'s address, which is the kernel lock's too, and one of its words.
+@inline(always)
+priv fn state() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline(always)
+priv fn var(field: u32) -> u32 needs { std.Unsafe, Data } { get(state(), field) }
+@inline(always)
+priv fn set_var(field: u32, value: u32) needs { std.Unsafe, Data } { set(state(), field, value) }
+@inline(always) @overflow(wrap)
+priv fn of_core(field: u32, core: u32) -> u32 needs { std.Unsafe, Data } { idf.load(state() + field + 4 * core) }
+@inline(always) @overflow(wrap)
+priv fn set_of_core(field: u32, core: u32, value: u32) needs { std.Unsafe, Data } { idf.store(state() + field + 4 * core, value) }
+
+/// `portGET_CORE_ID()`.
+@inline(always)
+priv fn this_core() -> u32 needs { idf.Cpu } { if kernel.ONE_CORE { 0 } else { idf.core_id() } }
+@inline(always) @overflow(wrap)
+priv fn current_at(core: u32) -> u32 needs { Data } { Data.current().raw().to_u32() + 4 * core }
+@inline(always)
+priv fn current(core: u32) -> u32 needs { std.Unsafe, Data } { idf.load(current_at(core)) }
+@inline(always)
+priv fn set_current(core: u32, tcb: u32) needs { std.Unsafe, Data } { idf.store(current_at(core), tcb) }
+@inline(always)
+priv fn is_running() -> bool needs { std.Unsafe, Data } { idf.load(Data.running().raw().to_u32()) != 0 }
+@inline(always)
+priv fn count() -> u32 needs { std.Unsafe, Data } { idf.load(Data.count().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn count_tasks(by: u32) needs { std.Unsafe, Data } { idf.store(Data.count().raw().to_u32(), count() + by) }
+
+/// `xTaskGetCurrentTaskHandle()`. A task could move to the other core between finding out which one this is and
+/// reading that one's task.
+@inline(always)
+priv fn this_task() -> u32 needs { std.Unsafe, Data, Interrupts, idf.Cpu } {
+    if kernel.ONE_CORE { return current(0) }
+    let level = Interrupts.mask()
+    let tcb = current(this_core())
+    Interrupts.restore(level)
+    tcb
+}
+/// `prvGetTCBFromHandle`: 0 is the task that asks.
+@inline(always)
+priv fn tcb_of(handle: u32) -> u32 needs { std.Unsafe, Data, Interrupts, idf.Cpu } { if handle == 0 { this_task() } else { handle } }
+
+/// `taskIS_CURRENTLY_RUNNING`.
+@inline(always)
+priv fn is_current(tcb: u32) -> bool needs { std.Unsafe, Data } { tcb == current(0) || !kernel.ONE_CORE && tcb == current(1) }
+/// `taskIS_AFFINITY_COMPATIBLE`.
+@inline(always)
+priv fn fits(tcb: u32, core: u32) -> bool needs { std.Unsafe } {
+    if kernel.ONE_CORE { return true }
+    let pinned = get(tcb, CORE)
+    pinned == core || pinned == ANY_CORE
+}
+
+/// `portYIELD_WITHIN_API()`: this core switches once it leaves the critical section.
+@inline(always)
+priv fn yield_here(core: u32) needs { idf.Rtos } { idf.Rtos.yield_core(core) }
+
+// Lists. The kernel lock, or whatever one core has instead, guards them all, so plain accesses do where C's are
+// `volatile`.
+
+/// `listCURRENT_LIST_LENGTH`, and `listLIST_IS_EMPTY` by it.
+@inline(always)
+priv fn length(list: u32) -> u32 needs { std.Unsafe } { get(list, kernel.LIST_COUNT) }
+@inline(always) @overflow(wrap)
+priv fn end_of(list: u32) -> u32 { list + kernel.LIST_END }
+/// `listGET_HEAD_ENTRY`, and the task it belongs to: `listGET_OWNER_OF_HEAD_ENTRY`.
+@inline(always)
+priv fn first(list: u32) -> u32 needs { std.Unsafe } { get(end_of(list), kernel.ITEM_NEXT) }
+@inline(always)
+priv fn first_owner(list: u32) -> u32 needs { std.Unsafe } { get(first(list), kernel.ITEM_OWNER) }
+@inline(always) @overflow(wrap)
+priv fn state_item(tcb: u32) -> u32 { tcb + STATE_ITEM }
+@inline(always) @overflow(wrap)
+priv fn event_item(tcb: u32) -> u32 { tcb + EVENT_ITEM }
+/// `listLIST_ITEM_CONTAINER`.
+@inline(always)
+priv fn list_of(item: u32) -> u32 needs { std.Unsafe } { get(item, kernel.ITEM_LIST) }
+
+/// `listREMOVE_ITEM`.
+@inline(always) @overflow(wrap)
+priv fn unlink(item: u32) needs { std.Unsafe } {
+    let list = list_of(item)
+    let (next, previous) = (get(item, kernel.ITEM_NEXT), get(item, kernel.ITEM_PREVIOUS))
+    set(next, kernel.ITEM_PREVIOUS, previous)
+    set(previous, kernel.ITEM_NEXT, next)
+    if get(list, kernel.LIST_INDEX) == item { set(list, kernel.LIST_INDEX, previous) }
+    set(item, kernel.ITEM_LIST, 0)
+    set(list, kernel.LIST_COUNT, length(list) - 1)
+}
+/// `listINSERT_END`: where the list's index comes to it last.
+@inline(always) @overflow(wrap)
+priv fn append(list: u32, item: u32) needs { std.Unsafe } {
+    let index = get(list, kernel.LIST_INDEX)
+    let before = get(index, kernel.ITEM_PREVIOUS)
+    set(item, kernel.ITEM_NEXT, index)
+    set(item, kernel.ITEM_PREVIOUS, before)
+    set(before, kernel.ITEM_NEXT, item)
+    set(index, kernel.ITEM_PREVIOUS, item)
+    set(item, kernel.ITEM_LIST, list)
+    set(list, kernel.LIST_COUNT, length(list) + 1)
+}
+/// `listGET_OWNER_OF_NEXT_ENTRY`: moves the list's index on by one task and answers that.
+@inline(always)
+priv fn next_owner(list: u32) -> u32 needs { std.Unsafe } {
+    let item = get(get(list, kernel.LIST_INDEX), kernel.ITEM_NEXT)
+    if item == end_of(list) { item = get(item, kernel.ITEM_NEXT) }
+    set(list, kernel.LIST_INDEX, item)
+    get(item, kernel.ITEM_OWNER)
+}
+
+@inline(always) @overflow(wrap)
+priv fn ready_list(priority: u32) -> u32 needs { Data } { Data.ready().raw().to_u32() + kernel.LIST_BYTES * priority }
+@inline(always) @overflow(wrap)
+priv fn pending_list(core: u32) -> u32 needs { Data } { Data.pending().raw().to_u32() + kernel.LIST_BYTES * core }
+@inline(always)
+priv fn dead_list() -> u32 needs { Data } { Data.dead().raw().to_u32() }
+@inline(always)
+priv fn suspended_list() -> u32 needs { Data } { Data.suspended().raw().to_u32() }
+@inline(always)
+priv fn delayed_list() -> u32 needs { std.Unsafe, Data } { idf.load(Data.delayed().raw().to_u32()) }
+@inline(always)
+priv fn overflowed_list() -> u32 needs { std.Unsafe, Data } { idf.load(Data.overflowed().raw().to_u32()) }
+
+priv const BITS: bool = sdkconfig.FREERTOS_OPTIMIZED_SCHEDULER != 0
+
+/// `prvAddTaskToReadyList`.
+@inline(always) @overflow(wrap)
+priv fn make_ready(tcb: u32) needs { std.Unsafe, Data } {
+    let priority = get(tcb, PRIORITY)
+    if BITS { set_var(HIGHEST, var(HIGHEST) | 1u32 << (priority & 31)) } else if priority > var(HIGHEST) { set_var(HIGHEST, priority) }
+    append(ready_list(priority), state_item(tcb))
+}
+/// `portRESET_READY_PRIORITY`, for a priority whose list became empty.
+@inline(always) @overflow(wrap)
+priv fn none_ready(priority: u32) needs { std.Unsafe, Data } { if BITS { set_var(HIGHEST, var(HIGHEST) & ~(1u32 << (priority & 31))) } }
+/// Takes a task off the list of its state. `on_ready_list` is true where it can only have been a ready one.
+@inline(always)
+priv fn take_off(tcb: u32, on_ready_list: bool) needs { std.Unsafe, Data, List } {
+    let left = List.remove(state_item(tcb))
+    if BITS && left == 0 {
+        let priority = get(tcb, PRIORITY)
+        if on_ready_list || length(ready_list(priority)) == 0 { none_ready(priority) }
+    }
+}
+/// `prvResetNextTaskUnblockTime`.
+@inline(always)
+priv fn find_next_wake() needs { std.Unsafe, Data } {
+    let list = delayed_list()
+    // The end marker has the largest value there is, which is what an empty list should answer.
+    set_var(NEXT_WAKE, if length(list) == 0 { kernel.FOREVER } else { get(first(list), kernel.ITEM_VALUE) })
+}
+/// The value of an event item that waits for its turn by priority.
+@inline(always) @overflow(wrap)
+priv fn rank(priority: u32) -> u32 { PRIORITIES - priority }
+/// Follows a change of priority there, unless the value is an event group's.
+@inline(always)
+priv fn rank_event(tcb: u32, priority: u32) needs { std.Unsafe } { if get(event_item(tcb), kernel.ITEM_VALUE) & IN_USE == 0 { set(event_item(tcb), kernel.ITEM_VALUE, rank(priority)) } }
+
+// Whether to switch.
+
+/// `taskIS_YIELD_REQUIRED_USING_PRIORITY`, and `taskIS_YIELD_REQUIRED` with the task's own: whether this core should
+/// switch to a task of that priority. If it is for the other core, tells that one. `or_equal` is for tasks that
+/// may run beside one of the same priority.
+@inline(always) @overflow(wrap)
+priv fn beats(tcb: u32, priority: u32, or_equal: bool, core: u32) -> bool needs { std.Unsafe, Data, Os, idf.Libc, kernel.Port } {
+    let than = if or_equal { priority + 1 } else { priority }
+    if kernel.ONE_CORE { return than > get(current(0), PRIORITY) }
+    check(priority < PRIORITIES, c"prvIsYieldRequiredSMP", c"uxTaskPriority < ( 25 )")
+    if fits(tcb, core) && than > get(current(core), PRIORITY) && of_core(HELD, core) == 0 { return true }
+    let other = core ^ 1
+    if fits(tcb, other) && than > get(current(other), PRIORITY) && of_core(HELD, other) == 0 { Os.yield_other(other) }
+    false
+}
+@inline(never)
+priv fn beats_current(tcb: u32, or_equal: bool, core: u32) -> bool needs { std.Unsafe, Data, Os, idf.Libc, kernel.Port } { beats(tcb, get(tcb, PRIORITY), or_equal, core) }
+
+/// `taskCAN_BE_SCHEDULED`: whether the scheduler of a core the task may run on is at work.
+@inline(always)
+priv fn can_schedule(tcb: u32) -> bool needs { std.Unsafe, Data } {
+    if kernel.ONE_CORE { return of_core(HELD, 0) == 0 }
+    let core = get(tcb, CORE)
+    if core == ANY_CORE { of_core(HELD, 0) == 0 || of_core(HELD, 1) == 0 } else { of_core(HELD, core) == 0 }
+}
+/// `taskIS_SCHEDULER_SUSPENDED`.
+@inline(always)
+priv fn is_suspended() -> bool needs { std.Unsafe, Data, Own } { if kernel.ONE_CORE { of_core(HELD, 0) != 0 } else { Own.scheduler_state() == kernel.SUSPENDED } }
+
+/// `prvAddCurrentTaskToDelayedList`. With `for_ever`, `ticks` of `portMAX_DELAY` is a wait without a limit.
+@inline(never) @overflow(wrap)
+priv fn delay_current(ticks: u32, for_ever: bool) needs { std.Unsafe, Data, List, idf.Cpu } {
+    let now = var(TICK)
+    let tcb = current(this_core())
+    let item = state_item(tcb)
+    // The other core may have deleted this task meanwhile.
+    if !kernel.ONE_CORE && list_of(item) == dead_list() { return }
+    set_byte(tcb, ABORTED, 0)
+    take_off(tcb, true)
+    if ticks == kernel.FOREVER && for_ever { return append(suspended_list(), item) }
+    let wake = now + ticks
+    set(item, kernel.ITEM_VALUE, wake)
+    if wake < now { return List.insert(overflowed_list(), item) }
+    List.insert(delayed_list(), item)
+    if wake < var(NEXT_WAKE) { set_var(NEXT_WAKE, wake) }
+}
+
+// Making tasks and ending them.
+
+/// `prvInitialiseNewTask`: fills in a cleared control block whose stack is set, down to a saved context that starts
+/// `code(arg)`. `from` and `to` of the name are C strings, cut at the configuration's length.
+@inline(never) @overflow(wrap)
+priv fn build(tcb: u32, code: u32, name: u32, depth: u32, arg: u32, wanted: u32, core: u32) needs { std.Unsafe, Os, List, idf.Libc, kernel.Port } {
+    let stack = get(tcb, STACK)
+    let _ = idf.Libc.fill(stack, FILL, depth)
+    let top = stack + depth - 1 & ~15u32
+    set(tcb, STACK_END, top)
+    if name != 0 {
+        for i in 0..NAME_BYTES {
+            let c = idf.load_u8(name + i)
+            set_byte(tcb, NAME + i, c)
+            if c == 0 { break }
+        }
+        set_byte(tcb, NAME + NAME_BYTES - 1, 0)
+    }
+    check(wanted < PRIORITIES, c"prvInitialiseNewTask", c"uxPriority < ( 25 )")
+    let priority = if wanted >= PRIORITIES { PRIORITIES - 1 } else { wanted }
+    set(tcb, PRIORITY, priority)
+    if !kernel.ONE_CORE { set(tcb, CORE, core) }
+    set(tcb, BASE_PRIORITY, priority)
+    List.initialise_item(state_item(tcb))
+    List.initialise_item(event_item(tcb))
+    set(state_item(tcb), kernel.ITEM_OWNER, tcb)
+    set(event_item(tcb), kernel.ITEM_VALUE, rank(priority))
+    set(event_item(tcb), kernel.ITEM_OWNER, tcb)
+    Os.reent_init(tcb + REENT)
+    set(tcb, TOP, Os.build_stack(top, code, arg))
+}
+
+/// `prvInitialiseTaskLists`.
+@inline(never)
+priv fn build_lists() needs { std.Unsafe, Data, List } {
+    for priority in 0..PRIORITIES { List.initialise(ready_list(priority)) }
+    let (one, two) = (Data.delayed_1().raw().to_u32(), Data.delayed_2().raw().to_u32())
+    List.initialise(one)
+    List.initialise(two)
+    for core in 0..CORES { List.initialise(pending_list(core)) }
+    List.initialise(dead_list())
+    List.initialise(suspended_list())
+    idf.store(Data.delayed().raw().to_u32(), one)
+    idf.store(Data.overflowed().raw().to_u32(), two)
+}
+
+/// Whether a new task is the one `core` should start with, before the scheduler runs: `is_first` for a core that
+/// has none yet, otherwise for one whose task is not of a higher priority.
+@inline(always)
+priv fn is_starter(tcb: u32, core: u32, is_first: bool) -> bool needs { std.Unsafe, Data } {
+    let now = current(core)
+    if is_first { now == 0 && fits(tcb, core) } else { now != 0 && fits(tcb, core) && get(now, PRIORITY) <= get(tcb, PRIORITY) }
+}
+
+/// `prvAddNewTaskToReadyList`.
+@inline(never) @overflow(wrap)
+priv fn admit(tcb: u32) needs { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+    kernel.enter(state())
+    count_tasks(1)
+    if count() == 1 { build_lists() }
+    if is_starter(tcb, 0, true) { set_current(0, tcb) }
+    else if !kernel.ONE_CORE && is_starter(tcb, 1, true) { set_current(1, tcb) }
+    else if !is_running() {
+        if is_starter(tcb, 0, false) { set_current(0, tcb) }
+        else if !kernel.ONE_CORE && is_starter(tcb, 1, false) { set_current(1, tcb) }
+    }
+    set_var(NUMBERS, var(NUMBERS) + 1)
+    if TRACES { set(tcb, NUMBER, var(NUMBERS)) }
+    make_ready(tcb)
+    if is_running() {
+        let core = this_core()
+        if beats_current(tcb, true, core) { yield_here(core) }
+    }
+    kernel.exit(state())
+}
+
+@inline(always)
+priv fn is_core(core: u32) -> bool { core < CORES }
+
+/// Makes a task on a stack from the heap, which `stack` is, and with a control block from there too. Whether there
+/// was memory.
+@inline(never)
+priv fn create_on(stack: u32, code: u32, name: u32, depth: u32, arg: u32, priority: u32) -> u32 needs { std.Unsafe, idf.Libc, kernel.Port } {
+    if stack == 0 { return 0 }
+    let tcb = kernel.Port.malloc(TCB_BYTES)
+    if tcb != 0 {
+        let _ = idf.Libc.fill(tcb, 0, TCB_BYTES)
+        set(tcb, STACK, stack)
+    }
+    tcb
+}
+
+@export("xTaskCreatePinnedToCore")
+pub fn create(code: u32, name: u32, depth: u32, arg: u32, priority: u32, out: u32, core: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(is_core(core) || core == ANY_CORE, c"xTaskCreatePinnedToCore", c"( ( ( ( BaseType_t ) xCoreID ) >= 0 && ( ( BaseType_t ) xCoreID ) < 2 ) ? ( ( BaseType_t ) 1 ) : ( ( BaseType_t ) 0 ) ) == ( ( BaseType_t ) 1 ) || xCoreID == ( ( BaseType_t ) 0x7FFFFFFF )")
+        // The stack first, so that it does not grow into the control block.
+        let stack = kernel.Port.malloc(depth)
+        let tcb = create_on(stack, code, name, depth, arg, priority)
+        if tcb == 0 {
+            if stack != 0 { kernel.Port.free(stack) }
+            return -1
+        }
+        launch(tcb, code, name, depth, arg, priority, out, core)
+    }
+}
+/// The end of making a task: the last two steps, and `pxCreatedTask` set between them, before the task can run.
+@inline(always)
+priv fn launch(tcb: u32, code: u32, name: u32, depth: u32, arg: u32, priority: u32, out: u32, core: u32) -> i32 needs { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+    build(tcb, code, name, depth, arg, priority, core)
+    if out != 0 { idf.store(out, tcb) }
+    admit(tcb)
+    1
+}
+
+/// With `CONFIG_SPIRAM`: the stack in memory of the caller's choice, which may be external.
+@export("prvTaskCreateDynamicPinnedToCoreWithCaps")
+pub fn create_with_caps(code: u32, name: u32, depth: u32, arg: u32, priority: u32, core: u32, caps: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        // `MALLOC_CAP_8BIT`, `MALLOC_CAP_SPIRAM` and `MALLOC_CAP_INTERNAL`.
+        check(caps & 0x4 != 0, c"prvTaskCreateDynamicPinnedToCoreWithCaps", c"uxStackMemoryCaps & ( (1<<2) )")
+        check(caps & 0xC00 != 0, c"prvTaskCreateDynamicPinnedToCoreWithCaps", c"( uxStackMemoryCaps & (1<<10) ) || ( uxStackMemoryCaps & (1<<11) )")
+        check(is_core(core) || core == ANY_CORE, c"prvTaskCreateDynamicPinnedToCoreWithCaps", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE || xCoreID == tskNO_AFFINITY")
+        let stack = Os.malloc_caps(depth, caps)
+        let tcb = create_on(stack, code, name, depth, arg, priority)
+        if tcb == 0 {
+            if stack != 0 { Os.free_caps(stack) }
+            return -1
+        }
+        launch(tcb, code, name, depth, arg, priority, out, core)
+    }
+}
+
+@export("xTaskCreateStaticPinnedToCore")
+pub fn create_static(code: u32, name: u32, depth: u32, arg: u32, priority: u32, stack: u32, tcb: u32, core: u32) -> u32 {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(Os.valid_stack(stack), c"xTaskCreateStaticPinnedToCore", c"xPortcheckValidStackMem(puxStackBuffer)")
+        check(Os.valid_tcb(tcb), c"xTaskCreateStaticPinnedToCore", c"xPortCheckValidTCBMem(pxTaskBuffer)")
+        check(is_core(core) || core == ANY_CORE, c"xTaskCreateStaticPinnedToCore", c"( ( ( ( BaseType_t ) xCoreID ) >= 0 && ( ( BaseType_t ) xCoreID ) < 2 ) ? ( ( BaseType_t ) 1 ) : ( ( BaseType_t ) 0 ) ) == ( ( BaseType_t ) 1 ) || xCoreID == ( ( BaseType_t ) 0x7FFFFFFF )")
+        if tcb == 0 || stack == 0 { return 0 }
+        let _ = idf.Libc.fill(tcb, 0, TCB_BYTES)
+        set(tcb, STACK, stack)
+        set_byte(tcb, IS_STATIC, ALL_STATIC)
+        build(tcb, code, name, depth, arg, priority, core)
+        admit(tcb)
+        tcb
+    }
+}
+
+/// `prvDeleteTCB`.
+@inline(never) @overflow(wrap)
+priv fn free_task(tcb: u32) needs { std.Unsafe, Os, idf.Libc, kernel.Port } {
+    Os.clean_up(tcb)
+    Os.reent_free(tcb + REENT)
+    let kind = byte(tcb, IS_STATIC)
+    if kind == ALL_FROM_HEAP { kernel.Port.free(get(tcb, STACK)) }
+    if kind != ALL_STATIC && kind <= STATIC_STACK { return kernel.Port.free(tcb) }
+    check(kind == ALL_STATIC, c"prvDeleteTCB", c"pxTCB->ucStaticallyAllocated == ( ( uint8_t ) 2 )")
+}
+
+/// Deletes a task, or the one that asks for 0. A task that runs, on either core, can't be freed while it does: it goes
+/// on a list for the idle task.
+@export("vTaskDelete")
+@overflow(wrap)
+pub fn delete(handle: u32) {
+    provide { std.Unsafe, Data, Os, Own, List, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        kernel.enter(state())
+        let core = this_core()
+        let tcb = tcb_of(handle)
+        take_off(tcb, false)
+        if list_of(event_item(tcb)) != 0 { unlink(event_item(tcb)) }
+        // The number of changes: debuggers read their tables again when it moves.
+        set_var(NUMBERS, var(NUMBERS) + 1)
+        let own = tcb == current(core)
+        let runs = is_current(tcb)
+        if runs {
+            append(dead_list(), state_item(tcb))
+            set_var(DEAD, var(DEAD) + 1)
+            if !own { Os.yield_other(core ^ 1) }
+        } else {
+            count_tasks(0xFFFF_FFFF)
+            // It may have been the next to wake.
+            find_next_wake()
+        }
+        kernel.exit(state())
+        if !runs { free_task(tcb) }
+        kernel.enter_smp(state())
+        if own && is_running() {
+            check(!is_suspended(), c"vTaskDelete", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 0 )")
+            yield_here(core)
+        }
+        kernel.exit_smp(state())
+    }
+}
+
+/// `prvCheckTasksWaitingTermination`: frees what [[delete]] left, except a task the other core still runs.
+@inline(never) @overflow(wrap)
+priv fn bury() needs { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+    // Only idle tasks take from this list, so on one core what is counted is there.
+    while idf.reg_read(state() + DEAD) != 0 {
+        let found: u32 = 0
+        kernel.enter(state())
+        let list = dead_list()
+        if kernel.ONE_CORE || length(list) != 0 {
+            let item = first(list)
+            while item != end_of(list) {
+                let tcb = get(item, kernel.ITEM_OWNER)
+                if kernel.ONE_CORE || !is_current(tcb) {
+                    found = tcb
+                    let _ = List.remove(item)
+                    count_tasks(0xFFFF_FFFF)
+                    set_var(DEAD, var(DEAD) - 1)
+                    break
+                }
+                item = get(item, kernel.ITEM_NEXT)
+            }
+        }
+        kernel.exit(state())
+        if found == 0 { return }
+        free_task(found)
+    }
+}
+
+// Waiting for a time.
+
+/// Waits until `increment` ticks after the time at `last`, and moves that there. Whether that was still to come.
+@export("xTaskDelayUntil")
+@overflow(wrap)
+pub fn delay_until(last: u32, increment: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(last != 0, c"xTaskDelayUntil", c"pxPreviousWakeTime")
+        check(increment > 0, c"xTaskDelayUntil", c"( xTimeIncrement > 0U )")
+        check(!is_suspended(), c"xTaskDelayUntil", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 0 )")
+        kernel.enter_or_suspend(state())
+        let (now, before) = (var(TICK), idf.load(last))
+        let wake = before + increment
+        // With the tick count past an overflow since `before`, a time that isn't is over.
+        let waits = if now < before { wake < before && wake > now } else { wake < before || wake > now }
+        idf.store(last, wake)
+        if waits { delay_current(wake - now, false) }
+        if !kernel.exit_or_resume(state()) { yield_here(this_core()) }
+        answer(waits)
+    }
+}
+
+@export("vTaskDelay")
+pub fn delay(ticks: u32) {
+    provide { std.Unsafe, Data, Own, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        let switched = false
+        if ticks > 0 {
+            check(!is_suspended(), c"vTaskDelay", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 0 )")
+            kernel.enter_or_suspend(state())
+            delay_current(ticks, false)
+            switched = kernel.exit_or_resume(state())
+        }
+        if !switched { yield_here(this_core()) }
+    }
+}
+
+/// Whether the task waits for a notification.
+@inline(always) @overflow(wrap)
+priv fn awaits_notice(tcb: u32) -> bool needs { std.Unsafe } {
+    for i in 0..NOTICES { if byte(tcb, NOTICE_STATE + i) == WAITING { return true } }
+    false
+}
+
+@export("eTaskGetState")
+pub fn state_of(tcb: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, kernel.Port } {
+        check(tcb != 0, c"eTaskGetState", c"pxTCB")
+        kernel.enter(state())
+        let list = list_of(state_item(tcb))
+        let found = if is_current(tcb) { RUNNING }
+            else if list == delayed_list() || list == overflowed_list() { BLOCKED }
+            else if list == suspended_list() {
+                // A task that waits for ever is here as well. Then it is on another list too, or awaits a notification.
+                if list_of(event_item(tcb)) != 0 || awaits_notice(tcb) { BLOCKED } else { SUSPENDED }
+            } else if list == dead_list() || list == 0 { DELETED } else { READY }
+        kernel.exit(state())
+        found
+    }
+}
+
+@export("uxTaskPriorityGet")
+pub fn priority(handle: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        kernel.enter(state())
+        let found = get(tcb_of(handle), PRIORITY)
+        kernel.exit(state())
+        found
+    }
+}
+@export("uxTaskPriorityGetFromISR")
+pub fn priority_isr(handle: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port, kernel.Level } {
+        let level = kernel.enter_or_mask(state())
+        let found = get(tcb_of(handle), PRIORITY)
+        kernel.exit_or_unmask(state(), level)
+        found
+    }
+}
+
+/// Puts a task whose priority was `before` on the list of its new one, if it is ready.
+@inline(never)
+priv fn move_ready(tcb: u32, before: u32) needs { std.Unsafe, Data, List } {
+    if list_of(state_item(tcb)) != ready_list(before) { return }
+    if List.remove(state_item(tcb)) == 0 { none_ready(before) }
+    make_ready(tcb)
+}
+
+/// Sets a task's own priority. One lent to it for a mutex stays for as long as it is higher.
+@export("vTaskPrioritySet")
+@overflow(wrap)
+pub fn set_priority(handle: u32, wanted: u32) {
+    provide { std.Unsafe, Data, Os, List, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(wanted < PRIORITIES, c"vTaskPrioritySet", c"uxNewPriority < ( 25 )")
+        let new = if wanted >= PRIORITIES { PRIORITIES - 1 } else { wanted }
+        kernel.enter(state())
+        let core = this_core()
+        let tcb = tcb_of(handle)
+        let base = get(tcb, BASE_PRIORITY)
+        if base != new {
+            let switches = false
+            if new > base {
+                if !is_current(tcb) {
+                    // On one core C asks for one that is as high here, not higher.
+                    switches = if kernel.ONE_CORE { new + 1 >= get(current(0), PRIORITY) } else { beats(tcb, new, true, core) }
+                }
+            } else if tcb == current(core) { switches = true }
+            else if !kernel.ONE_CORE && tcb == current(core ^ 1) { Os.yield_other(core ^ 1) }
+            let before = get(tcb, PRIORITY)
+            if base == before { set(tcb, PRIORITY, new) }
+            set(tcb, BASE_PRIORITY, new)
+            rank_event(tcb, new)
+            move_ready(tcb, before)
+            if switches { yield_here(core) }
+        }
+        kernel.exit(state())
+    }
+}
+
+// Suspending tasks.
+
+@export("vTaskSuspend")
+@overflow(wrap)
+pub fn suspend(handle: u32) {
+    provide { std.Unsafe, Data, Os, Own, List, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        kernel.enter(state())
+        let core = this_core()
+        let tcb = tcb_of(handle)
+        take_off(tcb, false)
+        if list_of(event_item(tcb)) != 0 { unlink(event_item(tcb)) }
+        append(suspended_list(), state_item(tcb))
+        for i in 0..NOTICES { if byte(tcb, NOTICE_STATE + i) == WAITING { set_byte(tcb, NOTICE_STATE + i, NOT_WAITING) } }
+        if is_running() { find_next_wake() }
+        if tcb == current(core) {
+            if is_running() {
+                check(of_core(HELD, core) == 0, c"vTaskSuspend", c"uxSchedulerSuspended[ xCurCoreID ] == 0")
+                yield_here(core)
+            } else if length(suspended_list()) == count() { set_current(core, 0) } else { Own.switch_task() }
+        } else if !kernel.ONE_CORE && tcb == current(core ^ 1) { if is_running() { Os.yield_other(core ^ 1) } else { set_current(core ^ 1, 0) } }
+        kernel.exit(state())
+    }
+}
+
+/// `prvTaskIsTaskSuspended`: not one that only waits for ever, nor one an interrupt has resumed already.
+@inline(always)
+priv fn is_task_suspended(tcb: u32) -> bool needs { std.Unsafe, Data, idf.Libc, kernel.Port } {
+    check(tcb != 0, c"prvTaskIsTaskSuspended", c"xTask")
+    list_of(state_item(tcb)) == suspended_list() && list_of(event_item(tcb)) == 0
+}
+
+@export("vTaskResume")
+pub fn resume(tcb: u32) {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(tcb != 0, c"vTaskResume", c"xTaskToResume")
+        kernel.enter(state())
+        if !is_current(tcb) && tcb != 0 && is_task_suspended(tcb) {
+            let core = this_core()
+            unlink(state_item(tcb))
+            make_ready(tcb)
+            if beats_current(tcb, true, core) { yield_here(core) }
+        }
+        kernel.exit(state())
+    }
+}
+@export("xTaskResumeFromISR")
+pub fn resume_isr(tcb: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, kernel.Level } {
+        check(tcb != 0, c"xTaskResumeFromISR", c"xTaskToResume")
+        let switches = false
+        let level = kernel.enter_or_mask(state())
+        if is_task_suspended(tcb) {
+            let core = this_core()
+            if can_schedule(tcb) {
+                if beats_current(tcb, true, core) {
+                    switches = true
+                    set_of_core(SWITCH, core, 1)
+                }
+                unlink(state_item(tcb))
+                make_ready(tcb)
+            } else { append(pending_list(core), event_item(tcb)) }
+        }
+        kernel.exit_or_unmask(state(), level)
+        answer(switches)
+    }
+}
+
+// The scheduler.
+
+/// `configIDLE_TASK_NAME`, and the core's number after it where there are two.
+priv extern service IdleName {
+    @c_static("blood_tasks_idle_names", init: [0x454C_4449, 0x30, 0x454C_4449, 0x31, 0x454C_4449, 0], const: true) fn names() -> std.ffi.Ptr<u32>;
+}
+
+/// `prvCreateIdleTasks`.
+@inline(never) @overflow(wrap)
+priv fn create_idle_tasks() -> bool needs { std.Unsafe, Data, Os, Own, IdleName } {
+    for core in 0..CORES {
+        let (tcb, stack, depth): (u32, u32, u32) = (0, 0, 0)
+        Os.idle_memory(mut tcb, mut stack, mut depth)
+        let name = IdleName.names().raw().to_u32() + 8 * (if kernel.ONE_CORE { 2 } else { core })
+        let idle = Own.create_static(Data.idle_task().raw().to_u32(), name, depth, 0, 0, stack, tcb, core)
+        set_of_core(IDLE, core, idle)
+        if idle == 0 { return false }
+    }
+    true
+}
+
+/// A program without timers has no timer task.
+@export("xTimerCreateTimerTask", weak: true)
+pub fn no_timer_task() -> i32 { 1 }
+
+/// Core 0 starts the scheduler, and does not come back.
+@export("vTaskStartScheduler")
+pub fn start_scheduler() {
+    provide { std.Unsafe, Data, Os, Own, IdleName, idf.Rtos, idf.Libc, kernel.Port, kernel.Level } {
+        let made = create_idle_tasks() && (sdkconfig.FREERTOS_USE_TIMERS == 0 || Os.create_timer_task() == 1)
+        if made {
+            // The first task's own context turns interrupts on again.
+            let _ = kernel.Level.mask()
+            kernel.enter_smp(state())
+            set_var(NEXT_WAKE, kernel.FOREVER)
+            idf.store(Data.running().raw().to_u32(), 1)
+            set_var(TICK, 0)
+            kernel.exit_smp(state())
+            let _ = Os.start()
+        } else { check(false, c"vTaskStartScheduler", c"xReturn != ( -1 )") }
+    }
+}
+
+@export("vTaskEndScheduler")
+pub fn end_scheduler() {
+    provide { std.Unsafe, Data, Os, idf.Rtos, kernel.Port, kernel.Level } {
+        let _ = kernel.Level.mask()
+        kernel.enter_smp(state())
+        idf.store(Data.running().raw().to_u32(), 0)
+        kernel.exit_smp(state())
+        Os.end()
+    }
+}
+
+/// Keeps this core on its task. On one core this needs no lock: whoever interrupts it leaves the count as it was.
+@export("vTaskSuspendAll")
+@overflow(wrap)
+pub fn suspend_all() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Cpu, kernel.Port } {
+        kernel.enter_smp(state())
+        let core = this_core()
+        set_of_core(HELD, core, of_core(HELD, core) + 1)
+        kernel.exit_smp(state())
+    }
+}
+
+/// Undoes one [[suspend_all]]. With the last, makes ready what interrupts woke meanwhile and catches up with the
+/// ticks. Whether it already switched tasks, or will as soon as it can.
+@export("xTaskResumeAll")
+@overflow(wrap)
+pub fn resume_all() -> i32 {
+    provide { std.Unsafe, Data, Os, Own, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(is_suspended(), c"xTaskResumeAll", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 1 )")
+        kernel.enter(state())
+        let core = this_core()
+        let switches = false
+        set_of_core(HELD, core, of_core(HELD, core) - 1)
+        if of_core(HELD, core) == 0 && count() > 0 {
+            let list = pending_list(core)
+            let any = false
+            while length(list) != 0 {
+                let tcb = first_owner(list)
+                unlink(event_item(tcb))
+                unlink(state_item(tcb))
+                make_ready(tcb)
+                if beats_current(tcb, true, core) { set_of_core(SWITCH, core, 1) }
+                any = true
+            }
+            // One of them may have been the next to wake.
+            if any { find_next_wake() }
+            // Core 0 alone counts ticks.
+            if core == 0 {
+                let missed = var(MISSED_TICKS)
+                if missed > 0 {
+                    while missed > 0 {
+                        if Own.tick() != idf.FALSE { set_of_core(SWITCH, core, 1) }
+                        missed -= 1
+                    }
+                    set_var(MISSED_TICKS, 0)
+                }
+            }
+            if of_core(SWITCH, core) != 0 {
+                switches = true
+                yield_here(core)
+            }
+        }
+        kernel.exit(state())
+        answer(switches)
+    }
+}
+
+/// One word, which no lock makes more whole.
+@export("xTaskGetTickCount")
+@overflow(wrap)
+pub fn ticks() -> u32 { provide { std.Unsafe, Data } { idf.reg_read(state() + TICK) } }
+@export("xTaskGetTickCountFromISR")
+@overflow(wrap)
+pub fn ticks_isr() -> u32 {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        if !kernel.ONE_CORE { idf.enter(state()) }
+        let now = idf.reg_read(state() + TICK)
+        if !kernel.ONE_CORE { idf.exit(state()) }
+        now
+    }
+}
+
+/// A tick passed, on core 0: wakes the tasks whose time has come. Whether core 0 should switch. Core 1 hears of
+/// a task for it by its [[SWITCH]], at its own next tick.
+@export("xTaskIncrementTick")
+@overflow(wrap)
+pub fn tick() -> i32 {
+    provide { std.Unsafe, Data, Os, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        if !kernel.ONE_CORE { check(this_core() == 0, c"xTaskIncrementTick", c"xPortGetCoreID() == 0") }
+        let (switches, hooks) = (false, true)
+        kernel.enter_safe_smp(state())
+        if of_core(HELD, 0) == 0 {
+            let now = var(TICK) + 1
+            set_var(TICK, now)
+            if now == 0 { swap_delayed() }
+            if now >= var(NEXT_WAKE) {
+                loop {
+                    let list = delayed_list()
+                    if length(list) == 0 {
+                        set_var(NEXT_WAKE, kernel.FOREVER)
+                        break
+                    }
+                    let tcb = first_owner(list)
+                    let wake = get(state_item(tcb), kernel.ITEM_VALUE)
+                    if now < wake {
+                        set_var(NEXT_WAKE, wake)
+                        break
+                    }
+                    unlink(state_item(tcb))
+                    if list_of(event_item(tcb)) != 0 { unlink(event_item(tcb)) }
+                    make_ready(tcb)
+                    let priority = get(tcb, PRIORITY)
+                    if fits(tcb, 0) && priority > get(current(0), PRIORITY) { switches = true }
+                    else if !kernel.ONE_CORE && (!fits(tcb, 0) || get(tcb, CORE) == ANY_CORE) && priority > get(current(1), PRIORITY) { set_of_core(SWITCH, 1, 1) }
+                }
+            }
+            // Tasks of one priority take turns.
+            if length(ready_list(get(current(0), PRIORITY))) > 1 { switches = true }
+            hooks = var(MISSED_TICKS) == 0
+            if of_core(SWITCH, 0) != 0 { switches = true }
+        } else { set_var(MISSED_TICKS, var(MISSED_TICKS) + 1) }
+        kernel.exit_safe_smp(state())
+        if sdkconfig.FREERTOS_USE_TICK_HOOK != 0 && hooks { Os.tick_hook() }
+        answer(switches)
+    }
+}
+
+/// `taskSWITCH_DELAYED_LISTS`, when the tick count starts over.
+@inline(never) @overflow(wrap)
+priv fn swap_delayed() needs { std.Unsafe, Data, idf.Libc, kernel.Port } {
+    let (due, later) = (delayed_list(), overflowed_list())
+    check(length(due) == 0, c"xTaskIncrementTick", c"( listLIST_IS_EMPTY( pxDelayedTaskList ) )")
+    idf.store(Data.delayed().raw().to_u32(), later)
+    idf.store(Data.overflowed().raw().to_u32(), due)
+    set_var(OVERFLOWS, var(OVERFLOWS) + 1)
+    find_next_wake()
+}
+
+/// Core 1's part of a tick. Whether it should switch.
+@export("xTaskIncrementTickOtherCores")
+pub fn tick_other() -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        let core = this_core()
+        let switches = false
+        check(core != 0, c"xTaskIncrementTickOtherCores", c"xCoreID != 0")
+        if of_core(HELD, core) == 0 {
+            idf.enter(state())
+            switches = length(ready_list(get(current(core), PRIORITY))) > 1
+            idf.exit(state())
+            if of_core(SWITCH, core) != 0 { switches = true }
+        }
+        if sdkconfig.FREERTOS_USE_TICK_HOOK != 0 { Os.tick_hook() }
+        answer(switches)
+    }
+}
+
+@export("xTaskCatchUpTicks")
+@overflow(wrap)
+pub fn catch_up(ticks: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, idf.Rtos, idf.Libc, kernel.Port } {
+        check(!is_suspended(), c"xTaskCatchUpTicks", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 0 )")
+        Own.suspend_all()
+        kernel.enter(state())
+        set_var(MISSED_TICKS, var(MISSED_TICKS) + ticks)
+        kernel.exit(state())
+        Own.resume_all()
+    }
+}
+
+/// `taskCHECK_FOR_STACK_OVERFLOW`, by the saved stack pointer or by the last 16 bytes of the stack.
+@inline(always)
+priv fn check_stack(tcb: u32) needs { std.Unsafe, Os } {
+    let stack = get(tcb, STACK)
+    let over = if sdkconfig.FREERTOS_CHECK_STACKOVERFLOW_CANARY != 0 {
+        let mark = 0xA5A5_A5A5u32
+        idf.load(stack) != mark || get(stack, 4) != mark || get(stack, 8) != mark || get(stack, 12) != mark
+    } else { sdkconfig.FREERTOS_CHECK_STACKOVERFLOW_PTRVAL != 0 && get(tcb, TOP) <= stack }
+    if over { Os.overflowed(tcb, name_at(tcb)) }
+}
+@inline(always) @overflow(wrap)
+priv fn name_at(tcb: u32) -> u32 { tcb + NAME }
+
+/// `prvSelectHighestPriorityTaskSMP`. The task goes to the end of its list, so that others of its priority have a
+/// turn before it does again.
+@inline(always) @overflow(wrap)
+priv fn select(core: u32) needs { std.Unsafe, Data, idf.Libc, kernel.Port } {
+    let other = current(core ^ 1)
+    let priority = var(HIGHEST)
+    let seen = false
+    loop {
+        let list = ready_list(priority)
+        if length(list) != 0 {
+            if !seen {
+                seen = true
+                set_var(HIGHEST, priority)
+            }
+            let end = end_of(list)
+            let item = get(end, kernel.ITEM_NEXT)
+            let head = item
+            while item != end {
+                let tcb = get(item, kernel.ITEM_OWNER)
+                if tcb != other && fits(tcb, core) {
+                    set_current(core, tcb)
+                    set(list, kernel.LIST_INDEX, end)
+                    let next = get(item, kernel.ITEM_NEXT)
+                    if next != end {
+                        let (before, last) = (get(item, kernel.ITEM_PREVIOUS), get(end, kernel.ITEM_PREVIOUS))
+                        set(before, kernel.ITEM_NEXT, next)
+                        set(next, kernel.ITEM_PREVIOUS, before)
+                        set(item, kernel.ITEM_NEXT, end)
+                        set(item, kernel.ITEM_PREVIOUS, last)
+                        set(last, kernel.ITEM_NEXT, item)
+                        set(end, kernel.ITEM_PREVIOUS, item)
+                    }
+                    return
+                }
+                item = get(item, kernel.ITEM_NEXT)
+            }
+            // C's walk goes once round and ends on the first item, and a task that becomes ready goes in front of it.
+            set(list, kernel.LIST_INDEX, head)
+        }
+        if priority == 0 { break }
+        priority -= 1
+    }
+    check(false, c"prvSelectHighestPriorityTaskSMP", c"xTaskScheduled == ( ( BaseType_t ) 1 )")
+}
+
+/// `taskSELECT_HIGHEST_PRIORITY_TASK` for one core, in both of its forms.
+@inline(always) @overflow(wrap)
+priv fn select_one() needs { std.Unsafe, Data, idf.Bits, idf.Libc, kernel.Port } {
+    let priority = if BITS { 31 - idf.leading_zeros(var(HIGHEST)) } else { var(HIGHEST) }
+    if BITS { check(length(ready_list(priority)) > 0, c"vTaskSwitchContext", c"( ( &( pxReadyTasksLists[ uxTopPriority ] ) )->uxNumberOfItems ) > 0") } else {
+        while length(ready_list(priority)) == 0 {
+            check(priority != 0, c"vTaskSwitchContext", c"uxTopPriority")
+            priority -= 1
+        }
+        set_var(HIGHEST, priority)
+    }
+    set_current(0, next_owner(ready_list(priority)))
+}
+
+/// `portGET_RUN_TIME_COUNTER_VALUE()`, as wide as the configuration's counters.
+@inline(always)
+priv fn run_time() -> u64 needs { Os } {
+    let now = if sdkconfig.FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER != 0 { Os.time() } else { Os.cycles().to_u64() }
+    if WIDE { now } else { now & 0xFFFF_FFFF }
+}
+@inline(always)
+priv fn load_counter(at: u32) -> u64 needs { std.Unsafe } { if WIDE { idf.load_wide(at) } else { idf.load(at).to_u64() } }
+@inline(always) @overflow(wrap)
+priv fn store_counter(at: u32, value: u64) needs { std.Unsafe } { if WIDE { idf.store_wide(at, value) } else { idf.store(at, value.to_u32()) } }
+
+/// Adds the time since the last switch to the task that had it.
+@inline(never) @overflow(wrap)
+priv fn account(core: u32) needs { std.Unsafe, Data, Os } {
+    let times = Data.run_time().raw().to_u32()
+    let since = times + SINCE + 8 * core
+    let now = run_time()
+    let tcb = current(core)
+    store_counter(times + TOTAL, now)
+    if now > load_counter(since) { store_counter(tcb + RUN_TIME, load_counter(tcb + RUN_TIME) + now - load_counter(since)) }
+    store_counter(since, now)
+}
+
+/// Chooses the task this core runs next. The caller saved the last one's context, and restores the new one's.
+@export("vTaskSwitchContext")
+pub fn switch_context() {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Bits, idf.Libc, kernel.Port } {
+        kernel.enter_safe_smp(state())
+        let core = this_core()
+        if of_core(HELD, core) != 0 { set_of_core(SWITCH, core, 1) } else {
+            set_of_core(SWITCH, core, 0)
+            if STATS { account(core) }
+            check_stack(current(core))
+            if kernel.ONE_CORE { select_one() } else { select(core) }
+            if sdkconfig.FREERTOS_WATCHPOINT_END_OF_STACK != 0 { Os.watch_stack(get(current(core), STACK)) }
+        }
+        kernel.exit_safe_smp(state())
+    }
+}
+
+// Waiting for an event, for the other files of the kernel. Their callers hold the event's own lock, or on one core
+// have the scheduler suspended or interrupts masked.
+
+/// Puts this task on `list` in order of priority.
+@export("vTaskPlaceOnEventList")
+pub fn place(list: u32, ticks: u32) {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(list != 0, c"vTaskPlaceOnEventList", c"pxEventList")
+        kernel.enter_smp(state())
+        List.insert(list, event_item(current(this_core())))
+        delay_current(ticks, true)
+        kernel.exit_smp(state())
+    }
+}
+/// At its end, with the bits of an event group that it waits for.
+@export("vTaskPlaceOnUnorderedEventList")
+pub fn place_unordered(list: u32, value: u32, ticks: u32) {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(list != 0, c"vTaskPlaceOnUnorderedEventList", c"pxEventList")
+        if kernel.ONE_CORE { check(of_core(HELD, 0) != 0, c"vTaskPlaceOnUnorderedEventList", c"uxSchedulerSuspended[ xCurCoreID ] != 0") }
+        kernel.enter_smp(state())
+        let item = event_item(current(this_core()))
+        set(item, kernel.ITEM_VALUE, value | IN_USE)
+        append(list, item)
+        delay_current(ticks, true)
+        kernel.exit_smp(state())
+    }
+}
+/// For the timer task, the only one to wait on its list.
+@export("vTaskPlaceOnEventListRestricted")
+pub fn place_restricted(list: u32, ticks: u32, for_ever: i32) {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(list != 0, c"vTaskPlaceOnEventListRestricted", c"pxEventList")
+        kernel.enter_smp(state())
+        append(list, event_item(current(this_core())))
+        delay_current(if for_ever != idf.FALSE { kernel.FOREVER } else { ticks }, for_ever != idf.FALSE)
+        kernel.exit_smp(state())
+    }
+}
+
+/// Makes a task off its event list ready, or leaves it for a core whose scheduler is suspended.
+@inline(always)
+priv fn wake(tcb: u32, core: u32, func: std.ffi.CStr) needs { std.Unsafe, Data, idf.Libc, kernel.Port } {
+    if can_schedule(tcb) {
+        unlink(state_item(tcb))
+        make_ready(tcb)
+        // A tickless idle task sleeps until then.
+        if sdkconfig.FREERTOS_USE_TICKLESS_IDLE != 0 { find_next_wake() }
+        return
+    }
+    let where = if kernel.ONE_CORE { 0 } else if get(tcb, CORE) == ANY_CORE { core } else { get(tcb, CORE) }
+    if !kernel.ONE_CORE { check(of_core(HELD, where) != 0, func, c"uxSchedulerSuspended[ uxPendCore ] != ( UBaseType_t ) 0U") }
+    append(pending_list(where), event_item(tcb))
+}
+
+/// Wakes the first task on `list`, from a task or an interrupt. Whether this core should switch to it.
+@export("xTaskRemoveFromEventList")
+pub fn wake_first(list: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        let switches = false
+        kernel.enter_safe_smp(state())
+        if kernel.ONE_CORE || length(list) != 0 {
+            let core = this_core()
+            let tcb = first_owner(list)
+            check(tcb != 0, c"xTaskRemoveFromEventList", c"pxUnblockedTCB")
+            unlink(event_item(tcb))
+            wake(tcb, core, c"xTaskRemoveFromEventList")
+            if beats_current(tcb, false, core) {
+                switches = true
+                set_of_core(SWITCH, core, 1)
+            }
+        }
+        kernel.exit_safe_smp(state())
+        answer(switches)
+    }
+}
+
+/// Wakes a task that waits for an event group, by its item, and leaves the group's bits there for it.
+@export("vTaskRemoveFromUnorderedEventList")
+pub fn wake_unordered(item: u32, value: u32) {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        let core = this_core()
+        if kernel.ONE_CORE { check(of_core(HELD, 0) != 0, c"vTaskRemoveFromUnorderedEventList", c"uxSchedulerSuspended[ 0 ] != ( UBaseType_t ) 0U") }
+        set(item, kernel.ITEM_VALUE, value | IN_USE)
+        let tcb = get(item, kernel.ITEM_OWNER)
+        check(tcb != 0, c"vTaskRemoveFromUnorderedEventList", c"pxUnblockedTCB")
+        unlink(item)
+        if sdkconfig.FREERTOS_USE_TICKLESS_IDLE != 0 { find_next_wake() }
+        if !kernel.ONE_CORE && !can_schedule(tcb) {
+            let where = if get(tcb, CORE) == ANY_CORE { core } else { get(tcb, CORE) }
+            check(of_core(HELD, where) != 0, c"vTaskRemoveFromUnorderedEventList", c"uxSchedulerSuspended[ xPendingListCore ] != ( UBaseType_t ) 0U")
+            append(pending_list(where), event_item(tcb))
+            return
+        }
+        unlink(state_item(tcb))
+        make_ready(tcb)
+        if beats_current(tcb, false, core) { if kernel.ONE_CORE { set_of_core(SWITCH, core, 1) } else { yield_here(core) } }
+    }
+}
+
+// Time-outs. `TimeOut_t` is how often the tick count had overflowed, and the tick count.
+
+@inline(always)
+priv fn note_time(at: u32) needs { std.Unsafe, Data } {
+    idf.store(at, var(OVERFLOWS))
+    set(at, 4, var(TICK))
+}
+@export("vTaskSetTimeOutState")
+pub fn set_timeout(at: u32) {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, kernel.Port } {
+        check(at != 0, c"vTaskSetTimeOutState", c"pxTimeOut")
+        kernel.enter(state())
+        note_time(at)
+        kernel.exit(state())
+    }
+}
+@export("vTaskInternalSetTimeOutState")
+pub fn set_timeout_locked(at: u32) { provide { std.Unsafe, Data } { note_time(at) } }
+
+/// Whether the wait that began at `at` is over. If not, takes what has passed from `ticks` and starts from here.
+@export("xTaskCheckForTimeOut")
+@overflow(wrap)
+pub fn timed_out(at: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(at != 0, c"xTaskCheckForTimeOut", c"pxTimeOut")
+        check(ticks != 0, c"xTaskCheckForTimeOut", c"pxTicksToWait")
+        kernel.enter(state())
+        let now = var(TICK)
+        let (then, wait) = (get(at, 4), idf.load(ticks))
+        let tcb = current(this_core())
+        let over = true
+        if byte(tcb, ABORTED) != 0 { set_byte(tcb, ABORTED, 0) }
+        else if wait == kernel.FOREVER { over = false }
+        else if (var(OVERFLOWS) == idf.load(at) || now < then) && now - then < wait {
+            idf.store(ticks, wait - (now - then))
+            note_time(at)
+            over = false
+        } else { idf.store(ticks, 0) }
+        kernel.exit(state())
+        answer(over)
+    }
+}
+
+@export("vTaskMissedYield")
+pub fn missed_yield() { provide { std.Unsafe, Data, idf.Cpu } { set_of_core(SWITCH, this_core(), 1) } }
+
+/// Ends another task's wait, as if its time were up. Whether it was waiting.
+@export("xTaskAbortDelay")
+pub fn abort_delay(tcb: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(tcb != 0, c"xTaskAbortDelay", c"pxTCB")
+        kernel.enter_or_suspend(state())
+        let waited = Own.state_of(tcb) == BLOCKED
+        if waited {
+            unlink(state_item(tcb))
+            // Interrupts take tasks off event lists even while the scheduler is suspended.
+            if kernel.ONE_CORE { kernel.enter(state()) }
+            if list_of(event_item(tcb)) != 0 {
+                unlink(event_item(tcb))
+                set_byte(tcb, ABORTED, 1)
+            }
+            if kernel.ONE_CORE { kernel.exit(state()) }
+            make_ready(tcb)
+            let core = this_core()
+            if beats_current(tcb, false, core) { set_of_core(SWITCH, core, 1) }
+        }
+        let _ = kernel.exit_or_resume(state())
+        answer(waited)
+    }
+}
+
+// The idle task, one for each core.
+
+/// `prvIdleTask`, by that name for debuggers. It frees deleted tasks, runs the hooks, one of which waits for an
+/// interrupt, and with `CONFIG_FREERTOS_USE_TICKLESS_IDLE` lets the chip sleep.
+@export("prvIdleTask")
+pub fn idle(_arg: u32) {
+    provide { std.Unsafe, Data, Os, Own, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        while true {
+            bury()
+            if sdkconfig.FREERTOS_USE_IDLE_HOOK != 0 { Os.app_idle_hook() }
+            Os.idle_hook()
+            if sdkconfig.FREERTOS_USE_TICKLESS_IDLE != 0 && idle_time() >= sdkconfig.FREERTOS_IDLE_TIME_BEFORE_SLEEP { doze() }
+        }
+    }
+}
+
+/// `prvGetExpectedIdleTime`: ticks until a task has to wake, or 0 when something else could run.
+@inline(never) @overflow(wrap)
+priv fn idle_time() -> u32 needs { std.Unsafe, Data, idf.Cpu } {
+    // A bit for each priority, or the highest one: above the idle tasks' either way.
+    let busy = idf.reg_read(state() + HIGHEST) > (if BITS { 1 } else { 0 })
+    if get(current(this_core()), PRIORITY) > 0 || length(ready_list(0)) > CORES || busy { 0 } else { idf.reg_read(state() + NEXT_WAKE) - idf.reg_read(state() + TICK) }
+}
+/// Asks again with the scheduler suspended, and sleeps.
+@inline(never)
+priv fn doze() needs { std.Unsafe, Data, Os, Own, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+    kernel.enter_smp(state())
+    Own.suspend_all()
+    check(var(NEXT_WAKE) >= var(TICK), c"prvIdleTask", c"xNextTaskUnblockTime >= xTickCount")
+    let ticks = idle_time()
+    if ticks >= sdkconfig.FREERTOS_IDLE_TIME_BEFORE_SLEEP { Os.sleep(ticks) }
+    let _ = Own.resume_all()
+    kernel.exit_smp(state())
+}
+
+/// `eSleepModeStatus`: 0 not to sleep, 1 to sleep, 2 for as long as it takes, since no task waits for a time.
+@export("eTaskConfirmSleepModeStatus")
+@overflow(wrap)
+pub fn may_sleep() -> u32 {
+    provide { std.Unsafe, Data, idf.Cpu } {
+        let core = this_core()
+        if length(pending_list(core)) != 0 || of_core(SWITCH, core) != 0 || kernel.ONE_CORE && var(MISSED_TICKS) != 0 { return 0 }
+        // C counts one task that is the kernel's own, the idle task.
+        if length(suspended_list()) == count() - 1 { 2 } else { 1 }
+    }
+}
+
+/// Moves the tick count over the ticks the chip slept through, at most to the next one that wakes a task.
+@export("vTaskStepTick")
+@overflow(wrap)
+pub fn step_ticks(ticks: u32) {
+    provide { std.Unsafe, Data, Own, idf.Rtos, idf.Libc, kernel.Port } {
+        kernel.enter(state())
+        let (to, wake) = (var(TICK) + ticks, var(NEXT_WAKE))
+        check(to <= wake, c"vTaskStepTick", c"( xTickCount + xTicksToJump ) <= xNextTaskUnblockTime")
+        if to == wake {
+            // The last one is left for resuming the scheduler, which wakes the task.
+            check(is_suspended(), c"vTaskStepTick", c"taskIS_SCHEDULER_SUSPENDED() == ( ( BaseType_t ) 1 )")
+            check(ticks != 0, c"vTaskStepTick", c"xTicksToJump != ( TickType_t ) 0")
+            set_var(MISSED_TICKS, var(MISSED_TICKS) + 1)
+            to -= 1
+        }
+        set_var(TICK, to)
+        kernel.exit(state())
+    }
+}
+
+// Priorities lent for mutexes. `queue.c` calls these with the mutex's lock held.
+
+/// This task waits for a mutex that `holder` has: lends it this task's priority if that is higher. Whether the holder has
+/// a lent priority now, for this wait or another.
+@export("xTaskPriorityInherit")
+pub fn inherit(holder: u32) -> i32 {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, kernel.Port } {
+        let lent = false
+        kernel.enter_smp(state())
+        if holder != 0 {
+            let wanted = get(current(this_core()), PRIORITY)
+            let before = get(holder, PRIORITY)
+            if before < wanted {
+                rank_event(holder, wanted)
+                set(holder, PRIORITY, wanted)
+                move_ready(holder, before)
+                lent = true
+            } else { lent = get(holder, BASE_PRIORITY) < wanted }
+        }
+        kernel.exit_smp(state())
+        answer(lent)
+    }
+}
+
+/// This task gave a mutex back. With its last one it goes back to its own priority. Whether that lowered it.
+@export("xTaskPriorityDisinherit")
+@overflow(wrap)
+pub fn disinherit(holder: u32) -> i32 {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        let lowered = false
+        kernel.enter_smp(state())
+        if holder != 0 {
+            check(holder == current(this_core()), c"xTaskPriorityDisinherit", c"pxTCB == pxCurrentTCBs[ xPortGetCoreID() ]")
+            let held = get(holder, MUTEXES)
+            check(held != 0, c"xTaskPriorityDisinherit", c"pxTCB->uxMutexesHeld")
+            set(holder, MUTEXES, held - 1)
+            let (before, base) = (get(holder, PRIORITY), get(holder, BASE_PRIORITY))
+            if before != base && held == 1 {
+                take_off(holder, true)
+                set(holder, PRIORITY, base)
+                // It runs, so its event item is on no list and the value is its own.
+                set(event_item(holder), kernel.ITEM_VALUE, rank(base))
+                make_ready(holder)
+                lowered = true
+            }
+        }
+        kernel.exit_smp(state())
+        answer(lowered)
+    }
+}
+
+/// A task gave up waiting for the mutex `holder` has. If that is its only one, its priority goes down to the highest of
+/// its own and of those that still wait.
+@export("vTaskPriorityDisinheritAfterTimeout")
+pub fn disinherit_after_timeout(holder: u32, highest_waiting: u32) {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        kernel.enter_smp(state())
+        if holder != 0 {
+            check(get(holder, MUTEXES) != 0, c"vTaskPriorityDisinheritAfterTimeout", c"pxTCB->uxMutexesHeld")
+            let (before, base) = (get(holder, PRIORITY), get(holder, BASE_PRIORITY))
+            let wanted = if base < highest_waiting { highest_waiting } else { base }
+            if before != wanted && get(holder, MUTEXES) == 1 {
+                check(holder != current(this_core()), c"vTaskPriorityDisinheritAfterTimeout", c"pxTCB != pxCurrentTCBs[ xPortGetCoreID() ]")
+                set(holder, PRIORITY, wanted)
+                rank_event(holder, wanted)
+                // C clears the new priority's bit here, not the old one's, and sets it again at once: the old one
+                // stays set over an empty list. This clears the old one.
+                move_ready(holder, before)
+            }
+        }
+        kernel.exit_smp(state())
+    }
+}
+
+/// Counts a mutex this task took. The task.
+@export("pvTaskIncrementMutexHeldCount")
+@overflow(wrap)
+pub fn hold_mutex() -> u32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Cpu, kernel.Port } {
+        kernel.enter_smp(state())
+        let tcb = current(this_core())
+        if tcb != 0 { set(tcb, MUTEXES, get(tcb, MUTEXES) + 1) }
+        kernel.exit_smp(state())
+        tcb
+    }
+}
+
+/// The event group's bits that woke this task, for `event_groups.c`. The item goes back to this task's priority.
+@export("uxTaskResetEventItemValue")
+pub fn take_event_value() -> u32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Cpu, kernel.Port } {
+        kernel.enter_smp(state())
+        let tcb = current(this_core())
+        let value = get(event_item(tcb), kernel.ITEM_VALUE)
+        set(event_item(tcb), kernel.ITEM_VALUE, rank(get(tcb, PRIORITY)))
+        kernel.exit_smp(state())
+        value
+    }
+}
+
+/// Raises this task to at least `wanted`, and remembers what it was, for a section other code times. IDF's own.
+@export("prvTaskPriorityRaise")
+pub fn raise(saved: u32, wanted: u32) {
+    provide { std.Unsafe, Data, List, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check(wanted < PRIORITIES, c"prvTaskPriorityRaise", c"( uxNewPriority < ( 25 ) )")
+        let new = if wanted >= PRIORITIES { PRIORITIES - 1 } else { wanted }
+        kernel.enter(state())
+        let tcb = this_task()
+        let (before, base) = (get(tcb, PRIORITY), get(tcb, BASE_PRIORITY))
+        idf.store(saved, before)
+        set(saved, 4, base)
+        if new > base {
+            set(tcb, BASE_PRIORITY, new)
+            if new > before {
+                set(tcb, PRIORITY, new)
+                rank_event(tcb, new)
+                move_ready(tcb, before)
+            }
+        }
+        kernel.exit(state())
+    }
+}
+/// Undoes [[raise]]. A task that took a mutex meanwhile keeps the priority it had, lent or not.
+@export("prvTaskPriorityRestore")
+pub fn restore(saved: u32) {
+    provide { std.Unsafe, Data, List, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        kernel.enter(state())
+        let tcb = this_task()
+        let (before, raised, base) = (get(tcb, PRIORITY), get(tcb, BASE_PRIORITY), get(saved, 4))
+        if base != raised {
+            set(tcb, BASE_PRIORITY, base)
+            if before == raised {
+                let new = if get(tcb, MUTEXES) == 0 { base } else { idf.load(saved) }
+                set(tcb, PRIORITY, new)
+                rank_event(tcb, new)
+                move_ready(tcb, before)
+                if new < before { yield_here(this_core()) }
+            }
+        }
+        kernel.exit(state())
+    }
+}
+
+// Notifications: a word and a state in the task itself, for one other to wake it with. A task has as many as
+// `CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES`.
+
+@inline(always) @overflow(wrap)
+priv fn value_at(tcb: u32, i: u32) -> u32 { tcb + NOTIFIED + 4 * i }
+@inline(always) @overflow(wrap)
+priv fn notice_state(tcb: u32, i: u32) -> u32 needs { std.Unsafe } { idf.load_u8(tcb + NOTICE_STATE + i) }
+@inline(always) @overflow(wrap)
+priv fn set_notice_state(tcb: u32, i: u32, to: u32) needs { std.Unsafe } { idf.store_u8(tcb + NOTICE_STATE + i, to) }
+@inline(always)
+priv fn check_index(i: u32, func: std.ffi.CStr) needs { idf.Libc, kernel.Port } { check(i < NOTICES, func, c"uxIndex < CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES") }
+
+/// Waits for a notification, unless there is no time to. The caller is in a critical section, and the task switches
+/// when it leaves it.
+@inline(always)
+priv fn await_notice(tcb: u32, i: u32, ticks: u32, core: u32) needs { std.Unsafe, Data, List, idf.Rtos, idf.Cpu } {
+    set_notice_state(tcb, i, WAITING)
+    if ticks > 0 {
+        delay_current(ticks, true)
+        yield_here(core)
+    }
+}
+
+/// Uses the word as a semaphore: waits until it isn't 0, then takes one off it or all of it.
+@export("ulTaskGenericNotifyTake")
+@overflow(wrap)
+pub fn take_notice(i: u32, takes_all: i32, ticks: u32) -> u32 {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check_index(i, c"ulTaskGenericNotifyTake")
+        kernel.enter(state())
+        let core = this_core()
+        let tcb = current(core)
+        if idf.load(value_at(tcb, i)) == 0 { await_notice(tcb, i, ticks, core) }
+        kernel.exit(state())
+        // It may be on the other core by now, but it is the same task.
+        kernel.enter(state())
+        let value = idf.load(value_at(tcb, i))
+        if value != 0 { idf.store(value_at(tcb, i), if takes_all != idf.FALSE { 0 } else { value - 1 }) }
+        set_notice_state(tcb, i, NOT_WAITING)
+        kernel.exit(state())
+        value
+    }
+}
+
+/// Waits for a notification. Whether one came. The bits of `first` go before that, and those of `then` after one.
+@export("xTaskGenericNotifyWait")
+pub fn wait_notice(i: u32, first: u32, then: u32, out: u32, ticks: u32) -> i32 {
+    provide { std.Unsafe, Data, List, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check_index(i, c"xTaskGenericNotifyWait")
+        kernel.enter(state())
+        let core = this_core()
+        let tcb = current(core)
+        if notice_state(tcb, i) != RECEIVED {
+            idf.store(value_at(tcb, i), idf.load(value_at(tcb, i)) & ~first)
+            await_notice(tcb, i, ticks, core)
+        }
+        kernel.exit(state())
+        kernel.enter(state())
+        let value = idf.load(value_at(tcb, i))
+        if out != 0 { idf.store(out, value) }
+        let came = notice_state(tcb, i) == RECEIVED
+        if came { idf.store(value_at(tcb, i), value & ~then) }
+        set_notice_state(tcb, i, NOT_WAITING)
+        kernel.exit(state())
+        answer(came)
+    }
+}
+
+/// `eNotifyAction`: what a notification does to the word. 0 is nothing.
+priv const SET_BITS: u32 = 1
+priv const INCREMENT: u32 = 2
+priv const OVERWRITE: u32 = 3
+priv const SET_IF_READ: u32 = 4
+
+/// The state a task had, and whether the word took what was sent.
+@derive(Copy)
+priv struct Notified { before: u32, ok: bool }
+
+@inline(always) @overflow(wrap)
+priv fn apply(tcb: u32, i: u32, value: u32, action: u32, previous: u32, func: std.ffi.CStr) -> Notified needs { std.Unsafe, Data, idf.Libc, kernel.Port } {
+    let at = value_at(tcb, i)
+    let old = idf.load(at)
+    if previous != 0 { idf.store(previous, old) }
+    let before = notice_state(tcb, i)
+    set_notice_state(tcb, i, RECEIVED)
+    let ok = true
+    if action == SET_BITS { idf.store(at, old | value) }
+    else if action == INCREMENT { idf.store(at, old + 1) }
+    else if action == OVERWRITE { idf.store(at, value) }
+    else if action == SET_IF_READ { if before != RECEIVED { idf.store(at, value) } else { ok = false } }
+    // C's way to fail for what isn't one of these, once the scheduler runs.
+    else if action != 0 { check(var(TICK) == 0, func, c"xTickCount == ( TickType_t ) 0") }
+    Notified { before, ok }
+}
+
+@export("xTaskGenericNotify")
+pub fn notify(tcb: u32, i: u32, value: u32, action: u32, previous: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check_index(i, c"xTaskGenericNotify")
+        check(tcb != 0, c"xTaskGenericNotify", c"xTaskToNotify")
+        kernel.enter(state())
+        let sent = apply(tcb, i, value, action, previous, c"xTaskGenericNotify")
+        if sent.before == WAITING {
+            unlink(state_item(tcb))
+            make_ready(tcb)
+            check(list_of(event_item(tcb)) == 0, c"xTaskGenericNotify", c"( ( &( pxTCB->xEventListItem ) )->pxContainer ) == ( ( void * ) 0 )")
+            if sdkconfig.FREERTOS_USE_TICKLESS_IDLE != 0 { find_next_wake() }
+            let core = this_core()
+            if beats_current(tcb, false, core) { yield_here(core) }
+        }
+        kernel.exit(state())
+        answer(sent.ok)
+    }
+}
+
+/// The rest of a notification from an interrupt.
+@inline(never)
+priv fn wake_isr(tcb: u32, woken: u32) needs { std.Unsafe, Data, Os, idf.Cpu, idf.Libc, kernel.Port } {
+    check(list_of(event_item(tcb)) == 0, c"xTaskGenericNotifyFromISR", c"( ( &( pxTCB->xEventListItem ) )->pxContainer ) == ( ( void * ) 0 )")
+    let core = this_core()
+    if can_schedule(tcb) {
+        unlink(state_item(tcb))
+        make_ready(tcb)
+    } else { append(pending_list(core), event_item(tcb)) }
+    if beats_current(tcb, false, core) {
+        if woken != 0 { idf.store_i32(woken, idf.TRUE) }
+        set_of_core(SWITCH, core, 1)
+    }
+}
+@export("xTaskGenericNotifyFromISR")
+pub fn notify_isr(tcb: u32, i: u32, value: u32, action: u32, previous: u32, woken: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, kernel.Level } {
+        check(tcb != 0, c"xTaskGenericNotifyFromISR", c"xTaskToNotify")
+        check_index(i, c"xTaskGenericNotifyFromISR")
+        let level = kernel.enter_or_mask(state())
+        let sent = apply(tcb, i, value, action, previous, c"xTaskGenericNotifyFromISR")
+        if sent.before == WAITING { wake_isr(tcb, woken) }
+        kernel.exit_or_unmask(state(), level)
+        answer(sent.ok)
+    }
+}
+@export("vTaskGenericNotifyGiveFromISR")
+pub fn give_isr(tcb: u32, i: u32, woken: u32) {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port, kernel.Level } {
+        check(tcb != 0, c"vTaskGenericNotifyGiveFromISR", c"xTaskToNotify")
+        check_index(i, c"vTaskGenericNotifyGiveFromISR")
+        let level = kernel.enter_or_mask(state())
+        let sent = apply(tcb, i, 0, INCREMENT, 0, c"vTaskGenericNotifyGiveFromISR")
+        if sent.before == WAITING { wake_isr(tcb, woken) }
+        kernel.exit_or_unmask(state(), level)
+    }
+}
+
+/// Forgets a notification that came. Whether there was one.
+@export("xTaskGenericNotifyStateClear")
+pub fn clear_notice(handle: u32, i: u32) -> i32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, idf.Libc, kernel.Port } {
+        check_index(i, c"xTaskGenericNotifyStateClear")
+        let tcb = tcb_of(handle)
+        kernel.enter(state())
+        let came = notice_state(tcb, i) == RECEIVED
+        if came { set_notice_state(tcb, i, NOT_WAITING) }
+        kernel.exit(state())
+        answer(came)
+    }
+}
+@export("ulTaskGenericNotifyValueClear")
+pub fn clear_notice_bits(handle: u32, i: u32, bits: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        let tcb = tcb_of(handle)
+        kernel.enter(state())
+        let value = idf.load(value_at(tcb, i))
+        idf.store(value_at(tcb, i), value & ~bits)
+        kernel.exit(state())
+        value
+    }
+}
+
+// Asking about tasks.
+
+@export("uxTaskGetNumberOfTasks")
+pub fn task_count() -> u32 { provide { std.Unsafe, Data } { count() } }
+@export("pcTaskGetName")
+pub fn name(handle: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu, idf.Libc, kernel.Port } {
+        let tcb = tcb_of(handle)
+        check(tcb != 0, c"pcTaskGetName", c"pxTCB")
+        name_at(tcb)
+    }
+}
+@export("xTaskGetCurrentTaskHandle")
+pub fn current_task() -> u32 { provide { std.Unsafe, Data, Interrupts, idf.Cpu } { this_task() } }
+@export("xTaskGetCurrentTaskHandleForCore")
+pub fn current_task_on(core: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Libc, kernel.Port } {
+        check(is_core(core), c"xTaskGetCurrentTaskHandleForCore", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE")
+        current(core)
+    }
+}
+@export("pvTaskGetCurrentTCBForCore")
+pub fn current_tcb_on(core: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Libc, kernel.Port } {
+        check(is_core(core), c"pvTaskGetCurrentTCBForCore", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE")
+        current(core)
+    }
+}
+@export("xTaskGetIdleTaskHandle")
+pub fn idle_task() -> u32 { provide { Own, idf.Cpu } { Own.idle_of(this_core()) } }
+@export("xTaskGetIdleTaskHandleForCore")
+pub fn idle_task_on(core: u32) -> u32 {
+    provide { std.Unsafe, Data, idf.Libc, kernel.Port } {
+        check(is_core(core), c"xTaskGetIdleTaskHandleForCore", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE")
+        let tcb = of_core(IDLE, core)
+        check(tcb != 0, c"xTaskGetIdleTaskHandleForCore", c"( xIdleTaskHandle[ xCoreID ] != ( ( void * ) 0 ) )")
+        tcb
+    }
+}
+/// The core a task is pinned to, or [[ANY_CORE]].
+@export("xTaskGetCoreID")
+pub fn core_of(handle: u32) -> u32 { provide { std.Unsafe, Data, Interrupts, idf.Cpu } { if kernel.ONE_CORE { 0 } else { get(tcb_of(handle), CORE) } } }
+@export("pxTaskGetStackStart")
+pub fn stack_of(handle: u32) -> u32 { provide { std.Unsafe, Data, Interrupts, idf.Cpu } { get(tcb_of(handle), STACK) } }
+
+/// 0 while this core's scheduler is suspended, 1 before it starts, 2 while it runs.
+@export("xTaskGetSchedulerState")
+pub fn scheduler_state() -> i32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu } {
+        if !is_running() { return 1 }
+        if kernel.ONE_CORE { return if of_core(HELD, 0) == 0 { 2 } else { 0 } }
+        let level = Interrupts.mask()
+        let held = of_core(HELD, this_core())
+        Interrupts.restore(level)
+        if held == 0 { 2 } else { 0 }
+    }
+}
+
+/// `prvSearchForNameWithinSingleList`.
+@inline(never) @overflow(wrap)
+priv fn find_name(list: u32, name: u32) -> u32 needs { std.Unsafe } {
+    if length(list) == 0 { return 0 }
+    let start = next_owner(list)
+    loop {
+        let tcb = next_owner(list)
+        for i in 0..NAME_BYTES {
+            let c = idf.load_u8(name_at(tcb) + i)
+            if c != idf.load_u8(name + i) { break }
+            if c == 0 { return tcb }
+        }
+        if tcb == start { return 0 }
+    }
+}
+/// The first task of that name, of the highest priority first, then those that wait.
+@export("xTaskGetHandle")
+@overflow(wrap)
+pub fn by_name(name: u32) -> u32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Libc, kernel.Port } {
+        check(Os.length(name) < NAME_BYTES, c"xTaskGetHandle", c"strlen( pcNameToQuery ) < CONFIG_FREERTOS_MAX_TASK_NAME_LEN")
+        kernel.enter_or_suspend(state())
+        let (found, i): (u32, u32) = (0, 0)
+        while found == 0 && i < PRIORITIES + 4 {
+            found = find_name(if i < PRIORITIES { ready_list(PRIORITIES - 1 - i) } else { waiting_list(i - PRIORITIES) }, name)
+            i += 1
+        }
+        let _ = kernel.exit_or_resume(state())
+        found
+    }
+}
+/// The lists of tasks that are neither ready nor pending: delayed, delayed past the overflow, suspended and dead.
+@inline(always)
+priv fn waiting_list(i: u32) -> u32 needs { std.Unsafe, Data } { if i == 0 { delayed_list() } else if i == 1 { overflowed_list() } else if i == 2 { suspended_list() } else { dead_list() } }
+
+@export("xTaskGetStaticBuffers")
+pub fn buffers(handle: u32, stack: u32, tcb_out: u32) -> i32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu, idf.Libc, kernel.Port } {
+        check(stack != 0, c"xTaskGetStaticBuffers", c"ppuxStackBuffer != ( ( void * ) 0 )")
+        check(tcb_out != 0, c"xTaskGetStaticBuffers", c"ppxTaskBuffer != ( ( void * ) 0 )")
+        let tcb = tcb_of(handle)
+        let kind = byte(tcb, IS_STATIC)
+        if kind != ALL_STATIC && kind != STATIC_STACK { return idf.FALSE }
+        idf.store(stack, get(tcb, STACK))
+        idf.store(tcb_out, if kind == ALL_STATIC { tcb } else { 0 })
+        idf.TRUE
+    }
+}
+
+/// `prvTaskCheckFreeStackSpace`: how many bytes of the task's stack still hold what they were filled with, a byte being
+/// what IDF counts stacks in.
+@inline(never) @overflow(wrap)
+priv fn untouched(tcb: u32) -> u32 needs { std.Unsafe } {
+    let stack = get(tcb, STACK)
+    let n: u32 = 0
+    while idf.load_u8(stack + n) == FILL { n += 1 }
+    n
+}
+@export("uxTaskGetStackHighWaterMark")
+pub fn water_mark(handle: u32) -> u32 { provide { std.Unsafe, Data, Interrupts, idf.Cpu } { untouched(tcb_of(handle)) } }
+@export("uxTaskGetStackHighWaterMark2")
+pub fn water_mark_2(handle: u32) -> u32 { provide { std.Unsafe, Data, Interrupts, idf.Cpu } { untouched(tcb_of(handle)) } }
+
+// Storage a task has for itself.
+
+@export("vTaskSetThreadLocalStoragePointer")
+@overflow(wrap)
+pub fn set_pointer(handle: u32, i: i32, value: u32) {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu, idf.Libc, kernel.Port } {
+        if i.to_u32() >= POINTER_SLOTS { return }
+        let tcb = tcb_of(handle)
+        check(tcb != 0, c"vTaskSetThreadLocalStoragePointer", c"pxTCB != ( ( void * ) 0 )")
+        set(tcb, POINTERS + 4 * i.to_u32(), value)
+    }
+}
+@export("pvTaskGetThreadLocalStoragePointer")
+@overflow(wrap)
+pub fn pointer(handle: u32, i: i32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu } { if i.to_u32() < POINTER_SLOTS { get(tcb_of(handle), POINTERS + 4 * i.to_u32()) } else { 0 } }
+}
+/// With `CONFIG_FREERTOS_TLSP_DELETION_CALLBACKS`: `callback` gets the pointer when the task is deleted.
+@export("vTaskSetThreadLocalStoragePointerAndDelCallback")
+@overflow(wrap)
+pub fn set_pointer_with_callback(handle: u32, i: i32, value: u32, callback: u32) {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        // C lets a negative index through.
+        if i.to_u32() >= POINTER_COUNT { return }
+        kernel.enter_smp(state())
+        let tcb = tcb_of(handle)
+        set(tcb, POINTERS + 4 * i.to_u32(), value)
+        set(tcb, POINTERS + 4 * (i.to_u32() + POINTER_COUNT), callback)
+        kernel.exit_smp(state())
+    }
+}
+
+/// newlib's `struct _reent` for this task, which holds its `errno`. Before there are tasks, newlib's own.
+@export("__getreent")
+@overflow(wrap)
+pub fn reent() -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu } {
+        let tcb = this_task()
+        if tcb == 0 { Data.global_reent().raw().to_u32() } else { tcb + REENT }
+    }
+}
+
+// The lock `event_groups.c` and `stream_buffer.c` take around several calls into this file.
+
+@export("prvTakeKernelLock")
+pub fn take_lock() { provide { Data, idf.Rtos, kernel.Port } { kernel.enter(state()) } }
+@export("prvReleaseKernelLock")
+pub fn release_lock() { provide { Data, idf.Rtos, kernel.Port } { kernel.exit(state()) } }
+
+// With `CONFIG_FREERTOS_USE_APPLICATION_TASK_TAG`: a function kept in the task.
+
+@export("vTaskSetApplicationTaskTag")
+pub fn set_tag(handle: u32, tag: u32) {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        let tcb = tcb_of(handle)
+        kernel.enter(state())
+        set(tcb, TAG, tag)
+        kernel.exit(state())
+    }
+}
+@export("xTaskGetApplicationTaskTag")
+pub fn tag(handle: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        let tcb = tcb_of(handle)
+        kernel.enter(state())
+        let found = get(tcb, TAG)
+        kernel.exit(state())
+        found
+    }
+}
+@export("xTaskGetApplicationTaskTagFromISR")
+pub fn tag_isr(handle: u32) -> u32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Rtos, idf.Cpu, kernel.Port, kernel.Level } {
+        let tcb = tcb_of(handle)
+        let level = kernel.enter_or_mask(state())
+        let found = get(tcb, TAG)
+        kernel.exit_or_unmask(state(), level)
+        found
+    }
+}
+@export("xTaskCallApplicationTaskHook")
+pub fn call_tag(handle: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Data, Interrupts, idf.Cpu } {
+        let f = get(tcb_of(handle), TAG)
+        if f == 0 { 0 } else { provide { Callback } { Callback.hook(f.to_u64(), arg) } }
+    }
+}
+
+// With `CONFIG_FREERTOS_USE_TRACE_FACILITY`: reports on tasks.
+
+@export("uxTaskGetTaskNumber")
+pub fn user_number(tcb: u32) -> u32 { provide { std.Unsafe } { if TRACES && tcb != 0 { get(tcb, USER_NUMBER) } else { 0 } } }
+@export("vTaskSetTaskNumber")
+pub fn set_user_number(tcb: u32, number: u32) { provide { std.Unsafe } { if TRACES && tcb != 0 { set(tcb, USER_NUMBER, number) } } }
+
+/// `TaskStatus_t`: the task, its name, number, state and two priorities, its run time, its stack's start, how much of that
+/// it never used, and its core with `CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID`.
+priv const S_NAME: u32 = 4
+priv const S_NUMBER: u32 = 8
+priv const S_STATE: u32 = 12
+priv const S_PRIORITY: u32 = 16
+priv const S_BASE: u32 = 20
+priv const S_TIME: u32 = 24
+priv const S_STACK: u32 = 24 + COUNTER_BYTES
+priv const S_FREE: u32 = S_STACK + 4
+priv const S_CORE: u32 = S_STACK + 8
+priv const S_BYTES: u32 = (S_CORE + 4 * sdkconfig.FREERTOS_VTASKLIST_INCLUDE_COREID + COUNTER_BYTES - 1) / COUNTER_BYTES * COUNTER_BYTES
+
+/// Fills in a report. `known` is the task's state if the caller knows it, and [[INVALID]] to have it looked up.
+@export("vTaskGetInfo")
+@overflow(wrap)
+pub fn info(handle: u32, out: u32, free: i32, known: u32) {
+    provide { std.Unsafe, Data, Own, Interrupts, idf.Rtos, idf.Cpu, kernel.Port } {
+        if !TRACES { return }
+        let tcb = tcb_of(handle)
+        kernel.enter_smp(state())
+        idf.store(out, tcb)
+        set(out, S_NAME, name_at(tcb))
+        set(out, S_PRIORITY, get(tcb, PRIORITY))
+        set(out, S_STACK, get(tcb, STACK))
+        set(out, S_NUMBER, get(tcb, NUMBER))
+        if sdkconfig.FREERTOS_VTASKLIST_INCLUDE_COREID != 0 { set(out, S_CORE, if kernel.ONE_CORE { 0 } else { get(tcb, CORE) }) }
+        set(out, S_BASE, get(tcb, BASE_PRIORITY))
+        store_counter(out + S_TIME, if STATS { load_counter(tcb + RUN_TIME) } else { 0 })
+        let found = if known == INVALID { Own.state_of(tcb) } else if tcb == current(this_core()) { RUNNING } else if known == SUSPENDED {
+            // One that waits for an event without a limit is on that list too. Interrupts could change it on one core.
+            if kernel.ONE_CORE { Own.suspend_all() }
+            let waits = list_of(event_item(tcb)) != 0
+            if kernel.ONE_CORE { let _ = Own.resume_all() }
+            if waits { BLOCKED } else { SUSPENDED }
+        } else { known }
+        set(out, S_STATE, found)
+        set(out, S_FREE, if free != idf.FALSE { untouched(tcb) } else { 0 })
+        kernel.exit_smp(state())
+    }
+}
+
+/// `prvListTasksWithinSingleList`: a report for each task on `list`, from `out` on. The end of them.
+@inline(never) @overflow(wrap)
+priv fn report_list(out: u32, list: u32, known: u32) -> u32 needs { std.Unsafe, Own } {
+    let at = out
+    if length(list) > 0 {
+        let start = next_owner(list)
+        loop {
+            let tcb = next_owner(list)
+            Own.info(tcb, at, idf.TRUE, known)
+            at += S_BYTES
+            if tcb == start { break }
+        }
+    }
+    at
+}
+/// Reports on every task, if `room` has space for all. How many.
+@export("uxTaskGetSystemState")
+@overflow(wrap)
+pub fn all(out: u32, room: u32, total: u32) -> u32 {
+    provide { std.Unsafe, Data, Os, Own, idf.Rtos, kernel.Port } {
+        if !TRACES { return 0 }
+        let at = out
+        kernel.enter_or_suspend(state())
+        if room >= count() {
+            for i in 0..PRIORITIES { at = report_list(at, ready_list(PRIORITIES - 1 - i), READY) }
+            at = report_list(at, delayed_list(), BLOCKED)
+            at = report_list(at, overflowed_list(), BLOCKED)
+            at = report_list(at, dead_list(), DELETED)
+            at = report_list(at, suspended_list(), SUSPENDED)
+            if total != 0 { store_counter(total, if STATS { run_time() } else { 0 }) }
+        }
+        let _ = kernel.exit_or_resume(state())
+        (at - out) / S_BYTES
+    }
+}
+
+/// `prvWriteNameToBuffer`: the name, filled up with spaces. Its end.
+@inline(always) @overflow(wrap)
+priv fn write_name(at: u32, name: u32) -> u32 needs { std.Unsafe, Os } {
+    let _ = Os.copy_string(at, name)
+    for i in Os.length(at)..NAME_BYTES - 1 { idf.store_u8(at + i, ' ') }
+    idf.store_u8(at + NAME_BYTES - 1, 0)
+    at + NAME_BYTES - 1
+}
+@inline(always) @overflow(wrap)
+priv fn text_end(at: u32) -> u32 needs { Os } { at + Os.length(at) }
+
+/// With `CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS`: a table of the tasks, a line each.
+@export("vTaskList")
+@overflow(wrap)
+pub fn show_tasks(out: u32) {
+    provide { std.Unsafe, Data, Os, Own, Text, kernel.Port } {
+        idf.store_u8(out, 0)
+        let room = count()
+        let reports = kernel.Port.malloc(room * S_BYTES)
+        if reports == 0 { return }
+        let n = Own.all(reports, room, 0)
+        let at = out
+        for i in 0..n {
+            let s = reports + i * S_BYTES
+            let kind = get(s, S_STATE)
+            let letter: u32 = if kind == RUNNING { 'X' } else if kind == READY { 'R' } else if kind == BLOCKED { 'B' } else if kind == SUSPENDED { 'S' } else if kind == DELETED { 'D' } else { 0 }
+            at = write_name(at, get(s, S_NAME))
+            if sdkconfig.FREERTOS_VTASKLIST_INCLUDE_COREID != 0 {
+                let core = get(s, S_CORE)
+                let _ = Text.row_core(at, c"\t%c\t%u\t%u\t%u\t%d\r\n", letter, get(s, S_PRIORITY), get(s, S_FREE), get(s, S_NUMBER), if core == ANY_CORE { -1 } else { core.to_i32() })
+            } else { let _ = Text.row(at, c"\t%c\t%u\t%u\t%u\r\n", letter, get(s, S_PRIORITY), get(s, S_FREE), get(s, S_NUMBER)) }
+            at = text_end(at)
+        }
+        kernel.Port.free(reports)
+    }
+}
+
+/// And of how much of the time each has run.
+@export("vTaskGetRunTimeStats")
+@overflow(wrap)
+pub fn show_times(out: u32) {
+    provide { std.Unsafe, Data, Os, Own, Text, kernel.Port } {
+        idf.store_u8(out, 0)
+        let room = count()
+        let reports = kernel.Port.malloc(room * S_BYTES)
+        if reports == 0 { return }
+        let total = Wide { low: 0, high: 0 }
+        let n = Own.all_timed(reports, room, mut total)
+        let hundredth = (total.low.to_u64() | total.high.to_u64() << 32) / 100
+        let at = out
+        if hundredth > 0 {
+            for i in 0..n {
+                let s = reports + i * S_BYTES
+                let time = load_counter(s + S_TIME)
+                let percent = time / hundredth
+                at = write_name(at, get(s, S_NAME))
+                if percent > 0 { let _ = Text.share(at, c"\t%u\t\t%u%%\r\n", time.to_u32(), percent.to_u32()) } else { let _ = Text.small_share(at, c"\t%u\t\t<1%%\r\n", time.to_u32()) }
+                at = text_end(at)
+            }
+        }
+        kernel.Port.free(reports)
+    }
+}
+
+/// The run time of a core's idle task. Where the counters are 32 bits C returns the low word, in the same register.
+@export("ulTaskGetIdleRunTimeCounterForCore")
+@overflow(wrap)
+pub fn idle_time_on(core: u32) -> u64 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, kernel.Port } {
+        check(is_core(core), c"ulTaskGetIdleRunTimeCounterForCore", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE")
+        kernel.enter_smp(state())
+        let time = load_counter(of_core(IDLE, core) + RUN_TIME)
+        kernel.exit_smp(state())
+        time
+    }
+}
+@export("ulTaskGetIdleRunTimePercentForCore")
+@overflow(wrap)
+pub fn idle_share_on(core: u32) -> u64 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Libc, kernel.Port } {
+        check(is_core(core), c"ulTaskGetIdleRunTimePercentForCore", c"taskVALID_CORE_ID( xCoreID ) == pdTRUE")
+        let hundredth = run_time() / 100
+        if hundredth == 0 { return 0 }
+        kernel.enter_smp(state())
+        let time = load_counter(of_core(IDLE, core) + RUN_TIME)
+        kernel.exit_smp(state())
+        time / hundredth
+    }
+}
+@export("ulTaskGetIdleRunTimeCounter")
+pub fn own_idle_time() -> u64 { provide { Own, idf.Cpu } { Own.idle_time(this_core()) } }
+@export("ulTaskGetIdleRunTimePercent")
+pub fn own_idle_share() -> u64 { provide { Own, idf.Cpu } { Own.idle_share(this_core()) } }
+
+// For the panic handler and the core dump, which look at lists that may be broken, and take no lock.
+
+/// `pxGetTaskListByIndex`: the ready lists from the highest priority down, then the others.
+@inline(always) @overflow(wrap)
+priv fn list_at(i: u32) -> u32 needs { Data } {
+    if i < PRIORITIES { return ready_list(PRIORITIES - 1 - i) }
+    let k = i - PRIORITIES
+    if k < CORES { return pending_list(k) }
+    let j = k - CORES
+    if j == 0 { Data.delayed_1().raw().to_u32() } else if j == 1 { Data.delayed_2().raw().to_u32() } else if j == 2 { dead_list() } else { suspended_list() }
+}
+
+/// Moves an iterator, `{list, item, task}`, to the next task. The number of the list it is on, or -1 after the last.
+@export("xTaskGetNext")
+@overflow(wrap)
+pub fn next_task(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        if at == 0 { return -1 }
+        let item = get(at, 4)
+        for i in idf.load(at)..PRIORITIES + CORES + 4 {
+            let list = list_at(i)
+            if !Os.valid_list(list) || length(list) == 0 { continue }
+            let end = end_of(list)
+            if item == 0 { item = first(list) }
+            if !Os.valid_list(item) {
+                item = 0
+                continue
+            }
+            let tcb = get(item, kernel.ITEM_OWNER)
+            set(at, 8, if Os.valid_tcb(tcb) { tcb } else { 0 })
+            let is_last = get(end, kernel.ITEM_PREVIOUS) == item
+            idf.store(at, if is_last { i + 1 } else { i })
+            set(at, 4, if is_last { 0 } else { get(item, kernel.ITEM_NEXT) })
+            return i.to_i32()
+        }
+        -1
+    }
+}
+
+/// `TaskSnapshot_t`: the task, its saved stack pointer and the end of its stack.
+@export("vTaskGetSnapshot")
+pub fn snapshot(tcb: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os } {
+        if !Os.valid_tcb(tcb) || out == 0 { return idf.FALSE }
+        idf.store(out, tcb)
+        set(out, 4, get(tcb, TOP))
+        set(out, 8, get(tcb, STACK_END))
+        idf.TRUE
+    }
+}
+@export("uxTaskGetSnapshotAll")
+@overflow(wrap)
+pub fn snapshots(out: u32, room: u32, tcb_bytes: u32) -> u32 {
+    provide { std.Unsafe, Own } {
+        let at = Iterator { list: 0, item: 0, tcb: 0 }
+        let n: u32 = 0
+        while Own.next_here(mut at) != -1 && n < room {
+            let _ = Own.snapshot(at.tcb, out + 12 * n)
+            n += 1
+        }
+        if tcb_bytes != 0 { idf.store(tcb_bytes, TCB_BYTES) }
+        n
+    }
+}
+
+pub fn root() {}

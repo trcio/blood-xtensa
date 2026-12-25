@@ -1,0 +1,22 @@
+# IDF's linker.lf keeps all of FreeRTOS in IRAM or, with this option, sends the functions no interrupt calls to flash by
+# name. These are the port's own names for such functions. What interrupts share stays: beats_current, wake_isr, move_ready.
+# Each is @inline(never): a name that LLVM inlined away would fail the build.
+[mapping:blood_tasks]
+archive: libfreertos.a
+entries:
+    if FREERTOS_PLACE_FUNCTIONS_INTO_FLASH = y:
+        tasks:build (default)
+        tasks:build_lists (default)
+        tasks:admit (default)
+        tasks:create_on (default)
+        tasks:create_idle_tasks (default)
+        tasks:free_task (default)
+        tasks:bury (default)
+        tasks:delay_current (default)
+        tasks:find_name (default)
+        tasks:untouched (default)
+        if FREERTOS_USE_TICKLESS_IDLE = y:
+            tasks:idle_time (default)
+            tasks:doze (default)
+        if FREERTOS_USE_TRACE_FACILITY = y:
+            tasks:report_list (default)
