@@ -117,6 +117,10 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A call through a C struct of function pointers** asks for null first, as `run` in `ports/esp_flash_api` does. That keeps the runtime's panic out of the image, and with it any trap while the flash cache is off. The helpers that make such calls say `needs { Call }`, and each export provides that service in a block of its own.
 - **A message printed with the flash cache off, or a function only one configuration has,** can go into `WITHOUT` for the others, statics too, with an `if` around its line in `linker.lf`: `ports/esp_flash_api`.
 - **To test a driver's error paths, make up what is under it.** `ports/esp_flash_api/test` has a flash chip that isn't there and lets each call fail in turn, and `ports/esp_ota_ops/test` puts faults in with the linker's `--wrap`. gcc's build of IDF's C says what is right.
+- **A DPORT register is read with `idf.dport_read`** where C uses a `DPORT_*` macro, and set, cleared and written with `idf.dport_set`, `dport_clear` and `dport_field`: on chips before v3.0 IDF reads those through a function that works around erratum CPU-3.10. Some macros hide more: `Cache_Read_Disable` holds the other core around the ROM's own.
+- **A tag as a `const`** is a record that is read and checked for null, which brings in the panic. Code without the scheduler or the cache writes the tag out in each message, and a refusal in line (`@inline(always)` around `idf.Log.check`), as gcc has it: `ports/esp_mmu_map` is smaller than gcc's that way.
+- **When C also has a weak stand-in for an export, in the same component,** `port.cmake` asks for the port's object by a name only it has, with `-u`. ld takes whichever of the two the archive offers first, and the ports' objects are in front of the C ones. `ports/reset_reason` has `panic.c`'s against it, and without that line an app lost why it was reset.
+- **Compare the two objects before the images.** `nm -u` of gcc's object and of the port's shows a call that is missing or one too many, which no test may notice: a wrapper in a header, a workaround, the panic.
 
 ## What it costs a task
 
