@@ -1,0 +1,2 @@
+/// `components/esp_driver_dac/dac_continuous.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "dac_continuous", entry: "dac_continuous.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

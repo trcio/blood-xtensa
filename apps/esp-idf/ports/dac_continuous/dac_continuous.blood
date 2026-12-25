@@ -1,0 +1,658 @@
+// SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_dac/dac_continuous.c, with parts of
+// components/hal/esp32/include/hal/dac_ll.h.
+
+/// The DAC fed by DMA: every function `components/esp_driver_dac/dac_continuous.c` exports, and its interrupt
+/// handler. A handle, its descriptors and their buffers are this file's own. Buffers not in use wait in a
+/// queue, the pool; those loaded are in a chain, in the order they are sent.
+///
+/// The handler is always in IRAM, and with `CONFIG_DAC_ISR_IRAM_SAFE` runs while the flash cache is off. With
+/// `CONFIG_DAC_CTRL_FUNC_IN_IRAM` so may [[write_asynchronously]].
+namespace dac_continuous;
+
+/// A handle: the settings, four flags other tasks and the handler change, and what it has.
+priv const MASK: u32 = 0
+priv const COUNT: u32 = 4
+priv const BUFFER_BYTES: u32 = 8
+priv const OFFSET: u32 = 12
+priv const ENABLED: u32 = 16
+priv const CYCLIC: u32 = 20
+priv const RUNNING: u32 = 24
+priv const ASYNC: u32 = 28
+priv const INTR: u32 = 32
+priv const PM_LOCK: u32 = 36
+priv const MUTEX: u32 = 40
+priv const POOL: u32 = 44
+/// `COUNT` descriptors side by side, and an array of their buffers' addresses.
+priv const DESCRIPTORS: u32 = 48
+priv const BUFFERS: u32 = 52
+/// The chain: its first descriptor, and where the next one's address goes.
+priv const FIRST: u32 = 56
+priv const TAIL: u32 = 60
+priv const ON_SENT: u32 = 64
+priv const ON_STOP: u32 = 68
+priv const USER: u32 = 72
+priv const BYTES: u32 = 76
+
+/// `lldesc_t`: the buffer's size, the bytes to send, whether the interrupt follows and who has it, in the first
+/// word.
+priv const DESC_BUFFER: u32 = 4
+priv const DESC_NEXT: u32 = 8
+priv const DESC_BYTES: u32 = 12
+priv const DESC_KEPT: u32 = 0x1F00_0FFF
+priv const DESC_EOF: u32 = 1 << 30
+priv const DESC_HARDWARE: u32 = 1 << 31
+
+/// How many bytes one of the caller's takes in a buffer: the DAC has the high byte of each 16-bit sample.
+priv const WIDTH: u32 = 1 + sdkconfig.DAC_DMA_AUTO_16BIT_ALIGN
+
+priv const SAR_DAC1: u32 = 0x3FF4_8898
+priv const FROM_DMA: u32 = 1 << 22
+priv const CLOCK_INVERTED: u32 = 1 << 25
+
+/// `DAC_DMA_EOF_INTR` and `DAC_DMA_TEOF_INTR`.
+priv const EVENT_SENT: u32 = 1
+priv const EVENT_ALL_SENT: u32 = 2
+/// `DAC_INTR_ALLOC_FLAGS`: low or medium priority, shared, disabled, and in IRAM when it must run without the
+/// cache.
+priv const INTR_FLAGS: u32 = 14 | 1 << 8 | 1 << 11 | sdkconfig.DAC_ISR_IRAM_SAFE << 10
+
+priv const CLOCK_APLL: u32 = 12
+priv const PM_APB_FREQ_MAX: u32 = 1
+priv const PM_NO_LIGHT_SLEEP: u32 = 2
+priv const TIMEOUT: i32 = 0x107
+
+priv const CAPS: u32 = if sdkconfig.DAC_ISR_IRAM_SAFE != 0 || sdkconfig.DAC_CTRL_FUNC_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`.
+priv const CAPS_DMA: u32 = 0x808
+
+/// `dac_continuous_config_t`, whose `offset` is an `int8_t` in the low byte of its word.
+@repr(C) @derive(Copy)
+pub struct Config { mask: u32, count: u32, buffer_bytes: u32, hertz: u32, offset: u32, clock: u32, mode: u32 }
+
+/// `dac_event_data_t`.
+@repr(C) @derive(Copy)
+pub struct Event { buffer: u32, buffer_bytes: u32, sent_bytes: u32 }
+
+priv extern service Callback {
+    @indirect fn sent(callback: u64, handle: u32, mut event: Event, user: u32) -> bool;
+    @indirect fn stopped(callback: u64, handle: u32, event: u32, user: u32) -> bool;
+}
+
+priv extern service Data {
+    /// Whether there is a handle, and whether the last write left half its last bytes for another buffer.
+    @c_static("blood_dac_continuous", init: [0; 2]) fn statics() -> std.ffi.MutPtr<u32>;
+    /// Guards the chain.
+    @c_static("blood_dac_chain_mux", init: [0xB33FFFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("rtc_spinlock") fn rtc_mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("dac_continuous_default_isr") fn handler() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Channel {
+    fn register(channel: u32, mode: std.ffi.CStr) -> i32 = "dac_priv_register_channel";
+    fn deregister(channel: u32) -> i32 = "dac_priv_deregister_channel";
+    fn enable(channel: u32) -> i32 = "dac_priv_enable_channel";
+    fn disable(channel: u32) -> i32 = "dac_priv_disable_channel";
+}
+
+priv extern service Dma {
+    fn init(hertz: u32, alternates: bool, on_apll: bool) -> i32 = "dac_dma_periph_init";
+    fn deinit() -> i32 = "dac_dma_periph_deinit";
+    fn source() -> u32 = "dac_dma_periph_get_intr_signal";
+    fn enable() = "dac_dma_periph_enable";
+    fn disable() = "dac_dma_periph_disable";
+    fn events() -> u32 = "dac_dma_periph_intr_is_triggered";
+    fn sent() -> u32 = "dac_dma_periph_intr_get_eof_desc";
+    fn start(descriptor: u32) = "dac_dma_periph_dma_trans_start";
+}
+
+priv extern service Queue {
+    fn create(count: u32, bytes: u32, caps: u32) -> u32 = "xQueueCreateWithCaps";
+    fn delete(queue: u32) = "vQueueDeleteWithCaps";
+    fn reset(queue: u32, new: i32) -> i32 = "xQueueGenericReset";
+    fn send(queue: u32, mut item: u32, ticks: u32, position: i32) -> i32 = "xQueueGenericSend";
+    fn receive(queue: u32, mut item: u32, ticks: u32) -> i32 = "xQueueReceive";
+    fn is_full_from_isr(queue: u32) -> i32 = "xQueueIsQueueFullFromISR";
+    fn send_from_isr(queue: u32, mut item: u32, mut woken: i32, position: i32) -> i32 = "xQueueGenericSendFromISR";
+    fn receive_from_isr(queue: u32, mut item: u32, mut woken: i32) -> i32 = "xQueueReceiveFromISR";
+    fn create_mutex(most: u32, first: u32, kind: u8, caps: u32) -> u32 = "xSemaphoreCreateGenericWithCaps";
+    fn delete_mutex(mutex: u32) = "vSemaphoreDeleteWithCaps";
+}
+
+priv extern service Driver {
+    fn pm_create(kind: u32, arg: i32, name: std.ffi.CStr, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn intr_alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn intr_enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn too_long(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, count: u32, bytes: u32, all: u32) = "esp_log_write";
+    fn descriptor(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, index: u32, at: u32) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"dac_continuous"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+/// `ESP_RETURN_ON_FALSE_ISR`, which prints through the ROM.
+@cold
+priv fn refuse_early(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    idf.refused_isr(TAG, func, line, text)
+    code
+}
+@cold
+priv fn refuse_null(func: std.ffi.CStr, line: i32) -> i32 needs { idf.Log } { refuse(idf.INVALID_ARG, func, line, c"input parameter 'handle' is NULL") }
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+/// One of the handle's flags, C's `atomic_bool`s.
+@inline(always) @overflow(wrap)
+priv fn is(handle: u32, flag: u32) -> bool needs { std.Unsafe, idf.Cpu } { idf.atomic_load(handle + flag) != 0 }
+@inline(always) @overflow(wrap)
+priv fn mark(handle: u32, flag: u32, on: bool) needs { std.Unsafe, idf.Cpu } { idf.atomic_store(handle + flag, if on { 1 } else { 0 }) }
+
+@inline(always)
+priv fn mux() -> u32 needs { Data } { Data.mux().raw().to_u32() }
+@inline(always)
+priv fn statics() -> u32 needs { Data } { Data.statics().raw().to_u32() }
+
+@inline(always) @overflow(wrap)
+priv fn descriptor(handle: u32, index: u32) -> u32 needs { std.Unsafe } { get(handle, DESCRIPTORS) + DESC_BYTES * index }
+@inline(always) @overflow(wrap)
+priv fn buffer(handle: u32, index: u32) -> u32 needs { std.Unsafe } { idf.load(get(handle, BUFFERS) + 4 * index) }
+
+/// `lldesc_config`: `bytes` to send, an interrupt after them, and the owner.
+@inline(always) @overflow(wrap)
+priv fn load_descriptor(at: u32, owner: u32, bytes: u32) needs { std.Unsafe } { idf.store(at, idf.load(at) & DESC_KEPT | (bytes & 0xFFF) << 12 | DESC_EOF | owner) }
+
+/// `dac_ll_digi_enable_dma`, under the lock RTC registers share.
+priv fn connect(on: bool) needs { std.Unsafe, Data, idf.Rtos } {
+    let rtc = Data.rtc_mux().raw().to_u32()
+    idf.enter_from_task(rtc)
+    idf.reg_field(SAR_DAC1, FROM_DMA, if on { FROM_DMA } else { 0 })
+    idf.reg_field(SAR_DAC1, CLOCK_INVERTED, if on { CLOCK_INVERTED } else { 0 })
+    idf.exit_from_task(rtc)
+}
+
+/// `STAILQ_INIT`.
+@inline(always) @overflow(wrap)
+priv fn empty_chain(handle: u32) needs { std.Unsafe } {
+    set(handle, FIRST, 0)
+    set(handle, TAIL, handle + FIRST)
+}
+
+/// `DAC_STAILQ_REMOVE`: takes a descriptor out of a chain that isn't empty, if it is there.
+@inline(always) @overflow(wrap)
+priv fn unchain(handle: u32, at: u32) needs { std.Unsafe } {
+    if get(handle, FIRST) == at {
+        set(handle, FIRST, get(at, DESC_NEXT))
+        if get(at, DESC_NEXT) == 0 { set(handle, TAIL, handle + FIRST) }
+        return
+    }
+    let before = get(handle, FIRST)
+    while get(before, DESC_NEXT) != at && get(before, DESC_NEXT) != 0 { before = get(before, DESC_NEXT) }
+    if get(before, DESC_NEXT) != 0 {
+        set(before, DESC_NEXT, get(at, DESC_NEXT))
+        if get(at, DESC_NEXT) == 0 { set(handle, TAIL, before + DESC_NEXT) }
+    }
+}
+
+/// Ends every buffer's link to the next, so that the DMA stops after the one it is sending.
+@overflow(wrap)
+priv fn break_links(handle: u32) needs { std.Unsafe } { for i in 0..get(handle, COUNT) { set(descriptor(handle, i), DESC_NEXT, 0) } }
+
+/// Waits, busily as C does, for the interrupt that says the DMA has stopped.
+@inline(always)
+priv fn wait_for_stop(handle: u32) needs { std.Unsafe, idf.Cpu } { while is(handle, RUNNING) {} }
+
+@inline(always)
+priv fn run(handle: u32, at: u32) needs { std.Unsafe, Dma, idf.Cpu } {
+    Dma.start(at)
+    mark(handle, RUNNING, true)
+}
+
+/// Frees the descriptors and buffers there are, some or all.
+@overflow(wrap)
+priv fn free_buffers(handle: u32) needs { std.Unsafe, idf.Libc } {
+    empty_chain(handle)
+    idf.Libc.free(get(handle, DESCRIPTORS))
+    set(handle, DESCRIPTORS, 0)
+    if get(handle, BUFFERS) != 0 {
+        for i in 0..get(handle, COUNT) { idf.Libc.free(buffer(handle, i)) }
+        idf.Libc.free(get(handle, BUFFERS))
+        set(handle, BUFFERS, 0)
+    }
+}
+
+/// Allocates the descriptors and their buffers. After an error the caller frees what there is.
+@overflow(wrap)
+priv fn allocate_buffers(handle: u32) -> i32 needs { std.Unsafe, Driver, idf.Libc, idf.Log } {
+    let bytes = get(handle, BUFFER_BYTES)
+    empty_chain(handle)
+    set(handle, BUFFERS, idf.Libc.calloc(get(handle, COUNT), 4, CAPS_DMA))
+    if get(handle, BUFFERS) == 0 { return refuse(idf.NO_MEM, c"s_dac_alloc_dma_desc", 127, c"failed to allocate dma buffer array") }
+    set(handle, DESCRIPTORS, idf.Libc.calloc(get(handle, COUNT), DESC_BYTES, CAPS_DMA))
+    if get(handle, DESCRIPTORS) == 0 { return refuse(idf.NO_MEM, c"s_dac_alloc_dma_desc", 129, c"failed to allocate dma descriptors") }
+    for i in 0..get(handle, COUNT) {
+        let at = descriptor(handle, i)
+        if sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Driver.descriptor(idf.DEBUG, TAG, c"D (%lu) %s: desc[%d] %p\n", idf.Log.timestamp(), TAG, i, at) }
+        let made = idf.Libc.calloc(1, bytes, CAPS_DMA)
+        if made == 0 { return refuse(idf.NO_MEM, c"s_dac_alloc_dma_desc", 137, c"failed to allocate dma buffer") }
+        idf.store(get(handle, BUFFERS) + 4 * i, made)
+        // The software's until it is loaded.
+        idf.store(at, bytes & 0xFFF)
+        load_descriptor(at, 0, bytes)
+        set(at, DESC_BUFFER, made)
+    }
+    idf.OK
+}
+
+/// Gives up the channels in `mask`. As in C, after an error in taking them this includes those another handle
+/// has, unless they are enabled.
+priv fn deregister(mask: u32) needs { Channel } { for i in 0..2u32 { if mask >> i & 1 != 0 { let _ = Channel.deregister(i) } } }
+
+/// Allocates and sets up all a handle has. After an error, `true` says the DMA was set up too.
+@overflow(wrap)
+priv fn set_up(handle: u32, c: Config) -> (i32, bool) needs { std.Unsafe, Data, Dma, Queue, Driver, idf.Libc, idf.Log } {
+    set(handle, POOL, Queue.create(c.count, 4, CAPS))
+    set(handle, MUTEX, Queue.create_mutex(0, 0, idf.MUTEX, CAPS))
+    if get(handle, POOL) == 0 { return (refuse(idf.NO_MEM, c"dac_continuous_new_channels", 226, c"no memory for message queue"), false) }
+    if get(handle, MUTEX) == 0 { return (refuse(idf.NO_MEM, c"dac_continuous_new_channels", 227, c"no memory for channels mutex"), false) }
+    let on_apll = c.clock == CLOCK_APLL
+    if sdkconfig.PM_ENABLE != 0 {
+        let e = Driver.pm_create(if on_apll { PM_NO_LIGHT_SLEEP } else { PM_APB_FREQ_MAX }, 0, c"dac_driver", handle + PM_LOCK)
+        if e != idf.OK { return (refuse(e, c"dac_continuous_new_channels", 232, c"Failed to create DAC pm lock"), false) }
+    }
+    set(handle, MASK, c.mask)
+    set(handle, COUNT, c.count)
+    set(handle, BUFFER_BYTES, c.buffer_bytes)
+    set(handle, OFFSET, c.offset & 0xFF)
+    let e = allocate_buffers(handle)
+    if e != idf.OK { return (refuse(e, c"dac_continuous_new_channels", 243, c"Failed to allocate memory for DMA buffers"), false) }
+    let e = Dma.init(c.hertz, c.mode == 1, on_apll)
+    if e != idf.OK { return (refuse(e, c"dac_continuous_new_channels", 246, c"Failed to initialize DAC DMA peripheral"), false) }
+    let e = Driver.intr_alloc(Dma.source(), INTR_FLAGS, std.ffi.CFn.raw(Data.handler()).to_u32(), handle, handle + INTR)
+    if e != idf.OK { return (refuse(e, c"dac_continuous_new_channels", 251, c"Failed to register DAC DMA interrupt"), true) }
+    (idf.OK, true)
+}
+
+/// As in C, without memory for the handle the channels stay taken, and an error after the power lock is made
+/// leaves that.
+@export("dac_continuous_new_channels")
+pub fn new_channels(config: Option<std.ffi.Ptr<Config>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Channel, Dma, Queue, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"dac_continuous_new_channels", 203, c"input parameter 'cont_cfg' is NULL") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"dac_continuous_new_channels", 204, c"input parameter 'ret_handle' is NULL") }
+        let c = given.read()
+        if c.mask > 3 { return refuse(idf.INVALID_ARG, c"dac_continuous_new_channels", 205, c"invalid dac channel id") }
+        if c.count <= 1 { return refuse(idf.INVALID_STATE, c"dac_continuous_new_channels", 206, c"at least two DMA descriptor needed") }
+        if get(statics(), 0) != 0 { return refuse(idf.INVALID_STATE, c"dac_continuous_new_channels", 207, c"DMA already in use") }
+        for i in 0..2u32 {
+            let e = if c.mask >> i & 1 != 0 { Channel.register(i, c"dac continuous") } else { idf.OK }
+            if e != idf.OK {
+                idf.refused_number(TAG, c"dac_continuous_new_channels", 214, c"E (%lu) %s: %s(%d): register dac channel %lu failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): register dac channel %lu failed\u{1b}[0m\n", i)
+                deregister(c.mask)
+                return e
+            }
+        }
+        let handle = idf.Libc.calloc(1, BYTES, CAPS)
+        if handle == 0 { return refuse(idf.NO_MEM, c"dac_continuous_new_channels", 221, c"no memory for the dac continuous mode structure") }
+        let (e, has_dma) = set_up(handle, c)
+        if e != idf.OK {
+            if has_dma { let _ = Dma.deinit() }
+            free_buffers(handle)
+            if get(handle, POOL) != 0 { Queue.delete(get(handle, POOL)) }
+            if get(handle, MUTEX) != 0 { Queue.delete_mutex(get(handle, MUTEX)) }
+            idf.Libc.free(handle)
+            deregister(c.mask)
+            return e
+        }
+        connect(true)
+        set(statics(), 0, 1)
+        idf.store(out, handle)
+        idf.OK
+    }
+}
+
+@export("dac_continuous_del_channels")
+pub fn del_channels(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Channel, Dma, Queue, Driver, idf.Rtos, idf.Cpu, idf.Libc, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_del_channels", 286) }
+        if is(handle, ENABLED) { return refuse(idf.INVALID_STATE, c"dac_continuous_del_channels", 287, c"dac continuous output not disabled yet") }
+        if get(handle, INTR) != 0 {
+            let e = Driver.intr_free(get(handle, INTR))
+            if e != idf.OK { return refuse(e, c"dac_continuous_del_channels", 291, c"Failed to deregister DMA interrupt") }
+            set(handle, INTR, 0)
+        }
+        let e = Dma.deinit()
+        if e != idf.OK { return refuse(e, c"dac_continuous_del_channels", 295, c"Failed to deinitialize DAC DMA peripheral") }
+        connect(false)
+        free_buffers(handle)
+        Queue.delete(get(handle, POOL))
+        Queue.delete_mutex(get(handle, MUTEX))
+        if sdkconfig.PM_ENABLE != 0 && get(handle, PM_LOCK) != 0 { let _ = Driver.pm_delete(get(handle, PM_LOCK)) }
+        deregister(get(handle, MASK))
+        idf.Libc.free(handle)
+        set(statics(), 0, 0)
+        idf.OK
+    }
+}
+
+@export("dac_continuous_register_event_callback")
+pub fn register_event_callback(handle: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_register_event_callback", 332) }
+        if callbacks == 0 {
+            set(handle, ON_SENT, 0)
+            set(handle, ON_STOP, 0)
+            return idf.OK
+        }
+        let (on_sent, on_stop) = (get(callbacks, 0), get(callbacks, 4))
+        if sdkconfig.DAC_ISR_IRAM_SAFE != 0 {
+            if on_sent != 0 && !idf.in_iram(on_sent) { return refuse(idf.INVALID_ARG, c"dac_continuous_register_event_callback", 339, c"on_convert_done callback not in IRAM") }
+            if on_stop != 0 && !idf.in_iram(on_stop) { return refuse(idf.INVALID_ARG, c"dac_continuous_register_event_callback", 342, c"on_stop callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"dac_continuous_register_event_callback", 345, c"user context not in internal RAM") }
+        }
+        set(handle, ON_SENT, on_sent)
+        set(handle, ON_STOP, on_stop)
+        set(handle, USER, user)
+        idf.OK
+    }
+}
+
+/// Empties the pool and puts every buffer in it.
+@overflow(wrap)
+priv fn fill_pool(handle: u32) -> bool needs { std.Unsafe, Queue } {
+    let _ = Queue.reset(get(handle, POOL), idf.FALSE)
+    let all = true
+    for i in 0..get(handle, COUNT) {
+        let at = descriptor(handle, i)
+        if Queue.send(get(handle, POOL), mut at, 0, 0) != idf.TRUE { all = false }
+    }
+    all
+}
+
+@export("dac_continuous_enable")
+pub fn enable(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Channel, Dma, Queue, Driver, idf.Rtos, idf.Cpu, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_enable", 356) }
+        if is(handle, ENABLED) { return refuse(idf.INVALID_STATE, c"dac_continuous_enable", 357, c"dac continuous has already enabled") }
+        if !fill_pool(handle) { return refuse(idf.INVALID_STATE, c"dac_continuous_enable", 362, c"the descriptor pool is not cleared") }
+        if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_acquire(get(handle, PM_LOCK)) }
+        for i in 0..2u32 { if get(handle, MASK) >> i & 1 != 0 { let _ = Channel.enable(i) } }
+        Dma.enable()
+        let _ = Driver.intr_enable(get(handle, INTR))
+        connect(true)
+        mark(handle, ENABLED, true)
+        idf.OK
+    }
+}
+
+@export("dac_continuous_disable")
+pub fn disable(handle: u32) -> i32 {
+    provide { std.Unsafe, Data, Channel, Dma, Driver, idf.Rtos, idf.Cpu, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_disable", 385) }
+        if !is(handle, ENABLED) { return refuse(idf.INVALID_STATE, c"dac_continuous_disable", 386, c"dac continuous has already disabled") }
+        mark(handle, ENABLED, false)
+        Dma.disable()
+        let _ = Driver.intr_disable(get(handle, INTR))
+        connect(false)
+        mark(handle, RUNNING, false)
+        for i in 0..2u32 { if get(handle, MASK) >> i & 1 != 0 { let _ = Channel.disable(i) } }
+        if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_release(get(handle, PM_LOCK)) }
+        idf.OK
+    }
+}
+
+/// Sends the buffers round and round from now on, silent until the caller's callback loads them.
+@export("dac_continuous_start_async_writing")
+@overflow(wrap)
+pub fn start_async_writing(handle: u32) -> i32 {
+    provide { std.Unsafe, Dma, idf.Cpu, idf.Libc, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_start_async_writing", 407) }
+        if !is(handle, ENABLED) { return refuse(idf.INVALID_STATE, c"dac_continuous_start_async_writing", 408, c"dac continuous has not been enabled") }
+        if get(handle, ON_SENT) == 0 { return refuse(idf.INVALID_STATE, c"dac_continuous_start_async_writing", 409, c"please register 'on_convert_done' callback before starting asynchronous writing") }
+        mark(handle, ASYNC, true)
+        if is(handle, CYCLIC) { break_links(handle) }
+        wait_for_stop(handle)
+        let count = get(handle, COUNT)
+        for i in 0..count {
+            let _ = idf.Libc.fill(buffer(handle, i), 0, get(handle, BUFFER_BYTES))
+            set(descriptor(handle, i), DESC_NEXT, descriptor(handle, if i + 1 < count { i + 1 } else { 0 }))
+        }
+        run(handle, descriptor(handle, 0))
+        idf.OK
+    }
+}
+
+@export("dac_continuous_stop_async_writing")
+pub fn stop_async_writing(handle: u32) -> i32 {
+    provide { std.Unsafe, idf.Cpu, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_stop_async_writing", 436) }
+        if !is(handle, ASYNC) { return refuse(idf.INVALID_STATE, c"dac_continuous_stop_async_writing", 437, c"dac asynchronous writing has not been started") }
+        break_links(handle)
+        wait_for_stop(handle)
+        mark(handle, ASYNC, false)
+        idf.OK
+    }
+}
+
+/// Copies as much of `from` as fits into a buffer, the handle's offset added to each byte; the bytes it takes
+/// there. In line, because [[write_asynchronously]] may run with the flash cache off.
+@inline(always) @overflow(wrap)
+priv fn load_samples(handle: u32, to: u32, room: u32, from: u32, bytes: u32) -> u32 needs { std.Unsafe } {
+    let taken = if bytes * WIDTH > room { room } else { bytes * WIDTH }
+    let offset = get(handle, OFFSET)
+    let i: u32 = 0
+    while i < taken {
+        idf.store_u8(to + i + (WIDTH - 1), idf.load_u8(from + i / WIDTH) + offset)
+        i = i + WIDTH
+    }
+    taken
+}
+
+/// Fills a buffer the caller's callback was told of.
+@export("dac_continuous_write_asynchronously")
+@overflow(wrap)
+pub fn write_asynchronously(handle: u32, dma_buffer: u32, room: u32, data: u32, bytes: u32, loaded: u32) -> i32 {
+    provide { std.Unsafe, idf.Cpu, idf.Log, idf.Early } {
+        if handle == 0 { return refuse_early(idf.INVALID_ARG, c"dac_continuous_write_asynchronously", 480, c"input parameter 'handle' is NULL") }
+        if dma_buffer == 0 { return refuse_early(idf.INVALID_ARG, c"dac_continuous_write_asynchronously", 481, c"input parameter 'dma_buf' is NULL") }
+        if data == 0 { return refuse_early(idf.INVALID_ARG, c"dac_continuous_write_asynchronously", 482, c"input parameter 'data' is NULL") }
+        if !is(handle, ASYNC) { return refuse_early(idf.INVALID_STATE, c"dac_continuous_write_asynchronously", 483, c"The asynchronous writing has not started") }
+        let i: u32 = 0
+        while i < get(handle, COUNT) && buffer(handle, i) != dma_buffer { i = i + 1 }
+        if i >= get(handle, COUNT) { return refuse_early(idf.NOT_FOUND, c"dac_continuous_write_asynchronously", 491, c"Not found the corresponding DMA buffer") }
+        let taken = load_samples(handle, dma_buffer, room, data, bytes)
+        load_descriptor(descriptor(handle, i), DESC_HARDWARE, taken)
+        if loaded != 0 { idf.store(loaded, taken / WIDTH) }
+        idf.OK
+    }
+}
+
+/// What both of the other writes check first.
+priv fn check_writable(handle: u32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Cpu, idf.Log } {
+    if !is(handle, ENABLED) { return refuse(idf.INVALID_STATE, func, line, c"This set of DAC channels has not been enabled") }
+    if is(handle, ASYNC) { return refuse(idf.INVALID_STATE, func, line + 1, text) }
+    idf.OK
+}
+
+/// Sends `data` over and over until the next write.
+@export("dac_continuous_write_cyclically")
+@overflow(wrap)
+pub fn write_cyclically(handle: u32, data: u32, bytes: u32, loaded: u32) -> i32 {
+    provide { std.Unsafe, Dma, Driver, idf.Cpu, idf.Semaphore, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_write_cyclically", 502) }
+        let e = check_writable(handle, c"dac_continuous_write_cyclically", 503, c"Asynchronous writing is running, can't write cyclically")
+        if e != idf.OK { return e }
+        let (count, room) = (get(handle, COUNT), get(handle, BUFFER_BYTES))
+        if bytes > room * count {
+            if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): The cyclic buffer size exceeds the total DMA buffer size: %lu(desc_num) * %d(buf_size) = %lu\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): The cyclic buffer size exceeds the total DMA buffer size: %lu(desc_num) * %d(buf_size) = %lu\n" }
+                Driver.too_long(idf.ERROR, TAG, format, idf.Log.timestamp(), TAG, c"dac_continuous_write_cyclically", 505, count, room, room * count)
+            }
+            return idf.INVALID_ARG
+        }
+        let _ = idf.Semaphore.take(get(handle, MUTEX), idf.FOREVER)
+        if is(handle, CYCLIC) { break_links(handle) }
+        wait_for_stop(handle)
+        mark(handle, CYCLIC, true)
+        let (from, left, halves, i) = (data, bytes, false, 0u32)
+        while i < count && left > 0 {
+            // The last two buffers share what is left evenly.
+            halves = left * WIDTH < room * 2 && !halves
+            let taken = load_samples(handle, buffer(handle, i), room, from, if halves { left / 2 } else { left })
+            load_descriptor(descriptor(handle, i), DESC_HARDWARE, taken)
+            set(descriptor(handle, i), DESC_NEXT, if i + 1 < count { descriptor(handle, i + 1) } else { 0 })
+            left = left - taken / WIDTH
+            from = from + taken / WIDTH
+            i = i + 1
+        }
+        if i > 0 { set(descriptor(handle, i - 1), DESC_NEXT, descriptor(handle, 0)) }
+        run(handle, descriptor(handle, 0))
+        if loaded != 0 { idf.store(loaded, bytes - left) }
+        let _ = idf.give(get(handle, MUTEX))
+        idf.OK
+    }
+}
+
+/// Takes a buffer from the pool, once there is one, loads it and adds it to the chain; how many of the caller's
+/// bytes went in, by `taken`.
+@overflow(wrap)
+priv fn load_next(handle: u32, data: u32, bytes: u32, mut taken: u32, ticks: u32) -> i32 needs { std.Unsafe, Data, Queue, idf.Rtos, idf.Log } {
+    let at: u32 = 0
+    if Queue.receive(get(handle, POOL), mut at, ticks) != idf.TRUE { return refuse(TIMEOUT, c"s_dac_wait_to_load_dma_data", 551, c"Get available descriptor timeout") }
+    // The handler takes a buffer out of the chain before it goes into the pool, so this finds nothing to do and,
+    // as in C, needs no lock.
+    if get(handle, FIRST) != 0 { unchain(handle, at) }
+    // The last two buffers share what is left evenly.
+    let (room, asked) = (get(handle, BUFFER_BYTES), bytes)
+    if bytes * WIDTH < 2 * room {
+        let halved = get(statics(), 4) != 0
+        if !halved { asked = bytes / 2 }
+        set(statics(), 4, if halved { 0 } else { 1 })
+    }
+    let loaded = load_samples(handle, get(at, DESC_BUFFER), room, data, asked)
+    load_descriptor(at, DESC_HARDWARE, loaded)
+    idf.store(at, idf.load(at) & ~0xFFF | loaded & 0xFFF)
+    taken = loaded / WIDTH
+    idf.enter_from_task(mux())
+    set(at, DESC_NEXT, 0)
+    idf.store(get(handle, TAIL), at)
+    set(handle, TAIL, at + DESC_NEXT)
+    idf.exit_from_task(mux())
+    idf.OK
+}
+
+/// Loads all of `data`, starting the DMA whenever it has nothing left; how many bytes are left, by `left`.
+@overflow(wrap)
+priv fn load_all(handle: u32, data: u32, mut left: u32, ticks: u32) -> i32 needs { std.Unsafe, Data, Dma, Queue, idf.Rtos, idf.Cpu, idf.Log } {
+    let from = data
+    let taken: u32 = 0
+    if get(handle, FIRST) == 0 {
+        wait_for_stop(handle)
+        for _ in 0..get(handle, COUNT) {
+            if left == 0 { break }
+            let e = load_next(handle, from, left, mut taken, ticks)
+            if e != idf.OK { return refuse(e, c"dac_continuous_write", 611, c"Load data failed") }
+            from = from + taken
+            left = left - taken
+        }
+        run(handle, get(handle, FIRST))
+    }
+    while left > 0 {
+        let e = load_next(handle, from, left, mut taken, ticks)
+        if e != idf.OK { return refuse(e, c"dac_continuous_write", 618, c"Load data failed") }
+        // The DMA may have run out before this buffer joined the chain.
+        idf.enter_from_task(mux())
+        if get(handle, FIRST) != 0 && !is(handle, RUNNING) { run(handle, get(handle, FIRST)) }
+        idf.exit_from_task(mux())
+        from = from + taken
+        left = left - taken
+    }
+    idf.OK
+}
+
+/// `pdMS_TO_TICKS`, which the SMP kernel works out in 64 bits.
+@inline @overflow(wrap)
+priv fn to_ticks(ms: u32) -> u32 {
+    if sdkconfig.FREERTOS_SMP != 0 { (ms.to_u64() * sdkconfig.FREERTOS_HZ.to_u64() / 1000).to_u32() } else { ms * sdkconfig.FREERTOS_HZ / 1000 }
+}
+
+@export("dac_continuous_write")
+@overflow(wrap)
+pub fn write(handle: u32, data: u32, bytes: u32, loaded: u32, timeout_ms: i32) -> i32 {
+    provide { std.Unsafe, Data, Dma, Queue, idf.Rtos, idf.Cpu, idf.Semaphore, idf.Log } {
+        if handle == 0 { return refuse_null(c"dac_continuous_write", 582) }
+        if data == 0 { return refuse(idf.INVALID_ARG, c"dac_continuous_write", 583, c"input parameter 'buf' is NULL") }
+        let e = check_writable(handle, c"dac_continuous_write", 584, c"Asynchronous writing is running, can't write synchronously")
+        if e != idf.OK { return e }
+        let ticks = if timeout_ms < 0 { idf.FOREVER } else { to_ticks(timeout_ms.to_u32()) }
+        if idf.Semaphore.take(get(handle, MUTEX), ticks) != idf.TRUE { return refuse(TIMEOUT, c"dac_continuous_write", 589, c"Take semaphore timeout") }
+        if is(handle, CYCLIC) {
+            break_links(handle)
+            let _ = fill_pool(handle)
+            empty_chain(handle)
+            mark(handle, CYCLIC, false)
+        }
+        let left = bytes
+        let e = load_all(handle, data, mut left, ticks)
+        if loaded != 0 { idf.store(loaded, bytes - left) }
+        let _ = idf.give(get(handle, MUTEX))
+        e
+    }
+}
+
+/// The interrupt handler. A buffer sent goes from the chain to the pool, in place of the pool's oldest should it
+/// be full, unless the buffers go round.
+@export("dac_continuous_default_isr")
+@overflow(wrap)
+pub fn default_isr(handle: u32) {
+    provide { std.Unsafe, Data, Dma, Queue, Driver, idf.Rtos, idf.Cpu } { provide { Callback } {
+        let woken: i32 = idf.FALSE
+        let switches = false
+        let events = Dma.events()
+        if events & EVENT_SENT != 0 {
+            let at = Dma.sent()
+            if !is(handle, CYCLIC) {
+                idf.enter(mux())
+                if get(handle, FIRST) != 0 { unchain(handle, at) }
+                idf.exit(mux())
+                let pool = get(handle, POOL)
+                if Queue.is_full_from_isr(pool) == idf.TRUE {
+                    let oldest: u32 = 0
+                    let _ = Queue.receive_from_isr(pool, mut oldest, mut woken)
+                }
+                let item = at
+                let _ = Queue.send_from_isr(pool, mut item, mut woken, 0)
+            }
+            let on_sent = get(handle, ON_SENT)
+            if on_sent != 0 {
+                let event = Event { buffer: get(at, DESC_BUFFER), buffer_bytes: get(handle, BUFFER_BYTES), sent_bytes: idf.load(at) >> 12 & 0xFFF }
+                if Callback.sent(on_sent.to_u64(), handle, mut event, get(handle, USER)) { switches = true }
+            }
+        }
+        if events & EVENT_ALL_SENT != 0 {
+            // The DMA has stopped.
+            mark(handle, RUNNING, false)
+            let on_stop = get(handle, ON_STOP)
+            if on_stop != 0 && Callback.stopped(on_stop.to_u64(), handle, 0, get(handle, USER)) { switches = true }
+        }
+        if switches || woken == idf.TRUE { Driver.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}

@@ -1,0 +1,6 @@
+# dac_continuous.c marks its interrupt handler IRAM_ATTR: with CONFIG_DAC_ISR_IRAM_SAFE it runs with the flash cache
+# off. IDF's own linker.lf places dac_continuous_write_asynchronously.
+[mapping:blood_dac_continuous]
+archive: libesp_driver_dac.a
+entries:
+    dac_continuous: dac_continuous_default_isr (noflash)
