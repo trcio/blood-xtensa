@@ -1,0 +1,670 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_driver_uart/src/uart_vfs.c.
+
+/// The UARTs as files, `/dev/uart/0` to `/dev/uart/2`: every function
+/// `components/esp_driver_uart/src/uart_vfs.c` exports, and the driver it registers with `vfs.c`.
+///
+/// Until `uart_vfs_dev_use_driver` says otherwise, a port is polled: writing fills its FIFO and reading takes
+/// what is there. With the UART driver, a read waits for its first character unless the port is non-blocking.
+/// Line endings are changed on the way. `select` hears of a port from the UART driver's interrupt, which is
+/// given a function of this file while any `select` waits.
+namespace uart_vfs;
+
+/// `uart_vfs_context_t`, by byte offset: the character pushed back or [[NONE]], two locks newlib makes on first
+/// use, two `bool`s, and what each direction's line endings are. C keeps three functions where this has
+/// [[DRIVEN]], whether the port goes through the UART driver, and always sets them together.
+priv const PEEKED: u32 = 0
+priv const READ_LOCK: u32 = 4
+priv const WRITE_LOCK: u32 = 8
+priv const NON_BLOCKING: u32 = 12
+priv const DRIVEN: u32 = 13
+priv const TX_ENDINGS: u32 = 16
+priv const RX_ENDINGS: u32 = 20
+priv const PORT_BYTES: u32 = 24
+priv const PORTS: u32 = 3
+
+/// Token for no character.
+priv const NONE: i32 = -1
+
+/// `esp_line_endings_t`, and what the configuration starts with.
+priv const CRLF: u32 = 0
+priv const CR: u32 = 1
+priv const LF: u32 = 2
+priv const TX_DEFAULT: u32 = if sdkconfig.NEWLIB_STDOUT_LINE_ENDING_CRLF != 0 { CRLF } else if sdkconfig.NEWLIB_STDOUT_LINE_ENDING_CR != 0 { CR } else { LF }
+priv const RX_DEFAULT: u32 = if sdkconfig.NEWLIB_STDIN_LINE_ENDING_CRLF != 0 { CRLF } else if sdkconfig.NEWLIB_STDIN_LINE_ENDING_CR != 0 { CR } else { LF }
+
+/// Registers, from `UART_FIFO_REG(port)`. The FIFO is read at that address and written at the same place on
+/// another bus.
+priv const STATUS: u32 = 0x1C
+priv const RX_POINTERS: u32 = 0x60
+priv const FIFO_BYTES: u32 = 128
+
+/// `UART_VFS_MALLOC_FLAGS`.
+priv const CAPS: u32 = if sdkconfig.VFS_SELECT_IN_RAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+/// `ESP_VFS_FLAG_STATIC`: the table stays where it is.
+priv const STATIC: u32 = 8
+
+/// `struct stat`, and `S_IFCHR`.
+priv const STAT_BYTES: u32 = 88
+priv const STAT_MODE: u32 = 4
+priv const CHARACTER_DEVICE: u32 = 0x2000
+/// `F_GETFL`, `F_SETFL`, `O_RDWR` and `O_NONBLOCK`.
+priv const GET_FLAGS: i32 = 3
+priv const SET_FLAGS: i32 = 4
+priv const READ_WRITE: i32 = 2
+priv const NONBLOCK: i32 = 0x4000
+/// `EACCES`, which `idf` leaves out.
+priv const EACCES: i32 = 13
+
+priv extern service Data {
+    /// `s_context`: one for each port, polled, with nothing pushed back. The endings are kept as the
+    /// difference from the configuration's, so zero is right for both.
+    @c_static("blood_uart_vfs_ports", init: [0xFFFF_FFFF, 0, 0, 0, 0, 0, 0xFFFF_FFFF, 0, 0, 0, 0, 0, 0xFFFF_FFFF, 0, 0, 0, 0, 0])
+    fn ports() -> std.ffi.MutPtr<u32>;
+    /// `s_vfs_uart`. In `layout.c`, because the configuration moves its fields.
+    @c_symbol("blood_uart_vfs_ops") fn ops() -> std.ffi.Ptr<u32>;
+    /// `s_vfs_uart_dir`, `s_vfs_uart_termios` and `s_vfs_uart_select`.
+    @c_static("blood_uart_vfs_dir", init: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "blood_uart_vfs_access", 0, 0, 0], const: true)
+    fn dir() -> std.ffi.Ptr<u32>;
+    @c_static("blood_uart_vfs_termios", init: ["blood_uart_vfs_tcsetattr", "blood_uart_vfs_tcgetattr", "blood_uart_vfs_tcdrain", "blood_uart_vfs_tcflush", 0, 0, 0], const: true)
+    fn termios() -> std.ffi.Ptr<u32>;
+    @c_static("blood_uart_vfs_select", init: ["blood_uart_vfs_start_select", 0, 0, 0, 0, "blood_uart_vfs_end_select"], const: true)
+    fn select() -> std.ffi.Ptr<u32>;
+    /// `ESP_SYSTEM_INIT_FN(init_vfs_uart, CORE, BIT(0), 110)`: the function, then `cores | stage << 16`.
+    @c_static("esp_system_init_fn_init_vfs_uart", init: ["__esp_system_init_fn_init_vfs_uart", 1], section: ".esp_system_init_fn.110")
+    fn init_record() -> std.ffi.MutPtr<u32>;
+    /// [[Selects]]: `s_registered_selects`, `s_registered_select_num`, `s_registered_select_lock` and
+    /// `s_uart_select_count`.
+    @c_static("blood_uart_vfs_selects", init: [0, 0, 0xB33F_FFFF, 0, 0, 0, 0]) fn selects() -> std.ffi.MutPtr<u32>;
+    @c_symbol("select_notif_callback_isr") fn notified() -> std.ffi.CFn<u64>;
+    /// The rate each of termios's constants names, `B0` to `B4000000`, which number the rows.
+    @c_static("blood_uart_vfs_rates", init: [0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000], const: true)
+    fn rates() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Os {
+    fn lock(at: u32) = "_lock_acquire_recursive";
+    fn unlock(at: u32) = "_lock_release_recursive";
+    fn malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn realloc(at: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_realloc";
+    fn register(path: std.ffi.CStr, ops: u32, flags: u32, context: u32) -> i32 = "esp_vfs_register_fs";
+    /// `esp_vfs_select_sem_t` goes by value, as its two words.
+    fn wake(is_local: u32, semaphore: u32) = "esp_vfs_select_triggered";
+    fn wake_from_isr(is_local: u32, semaphore: u32, woken: u32) = "esp_vfs_select_triggered_isr";
+}
+
+/// The UART driver.
+priv extern service Uart {
+    fn installed(port: u32) -> bool = "uart_is_driver_installed";
+    fn buffered(port: u32, mut bytes: u32) -> i32 = "uart_get_buffered_data_len";
+    fn write(port: u32, mut character: u8, bytes: u32) -> i32 = "uart_write_bytes";
+    fn read(port: u32, mut character: u8, bytes: u32, ticks: u32) -> i32 = "uart_read_bytes";
+    fn wait_sent(port: u32, ticks: u32) -> i32 = "uart_wait_tx_done";
+    fn wait_idle(port: u8) = "esp_rom_output_tx_wait_idle";
+    fn flush_input(port: u32) -> i32 = "uart_flush_input";
+    fn on_ready(port: u32, callback: u32) = "uart_set_select_notif_callback";
+    fn select_lock() -> u32 = "uart_get_selectlock";
+    fn set_bits(port: u32, bits: u32) -> i32 = "uart_set_word_length";
+    fn set_stop(port: u32, bits: u32) -> i32 = "uart_set_stop_bits";
+    fn set_parity(port: u32, parity: u32) -> i32 = "uart_set_parity";
+    fn set_rate(port: u32, rate: u32) -> i32 = "uart_set_baudrate";
+    fn bits(port: u32, mut bits: u32) -> i32 = "uart_get_word_length";
+    fn stop(port: u32, mut bits: u32) -> i32 = "uart_get_stop_bits";
+    fn parity(port: u32, mut parity: u32) -> i32 = "uart_get_parity";
+    fn rate(port: u32, mut rate: u32) -> i32 = "uart_get_baudrate";
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn is(at: u32, field: u32) -> bool needs { std.Unsafe } { idf.load_u8(at + field) != 0 }
+@inline(always) @overflow(wrap)
+priv fn mark(at: u32, field: u32, yes: bool) needs { std.Unsafe } { idf.store_u8(at + field, if yes { 1 } else { 0 }) }
+
+/// `s_ctx[port]`.
+@inline(always) @overflow(wrap)
+priv fn context(port: u32) -> u32 needs { Data } { Data.ports().raw().to_u32() + PORT_BYTES * port }
+@inline(always)
+priv fn tx_endings(at: u32) -> u32 needs { std.Unsafe } { get(at, TX_ENDINGS) ^ TX_DEFAULT }
+@inline(always)
+priv fn rx_endings(at: u32) -> u32 needs { std.Unsafe } { get(at, RX_ENDINGS) ^ RX_DEFAULT }
+
+/// `assert(fd >= 0 && fd < 3)`, on the lines `uart_vfs.c` has it.
+@inline(always)
+priv fn check_port(fd: i32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(fd.to_u32() < PORTS, c"uart_vfs.c", line, func, c"fd >= 0 && fd < 3") }
+
+/// `UART_FIFO_REG(port)`.
+@inline @overflow(wrap)
+priv fn registers(port: u32) -> u32 { if port == 0 { 0x3FF4_0000 } else if port == 1 { 0x3FF5_0000 } else { 0x3FF6_E000 } }
+
+/// `uart_ll_get_rxfifo_len`. The count in the status register may be wrong (erratum UART-3.17), so the length
+/// is worked out from the read and write pointers, and that count only tells a full FIFO from an empty one.
+@inline(never) @overflow(wrap)
+priv fn received(port: u32) -> u32 needs { std.Unsafe } {
+    let base = registers(port)
+    let count = idf.reg_read(base + STATUS) & 255
+    let pointers = idf.reg_read(base + RX_POINTERS)
+    let (read, write) = (pointers >> 2 & 0x7FF, pointers >> 13 & 0x7FF)
+    if write > read { write - read } else if write < read { write + FIFO_BYTES - read } else if count > 0 { FIFO_BYTES } else { 0 }
+}
+
+/// `get_avail_data_len_func`.
+priv fn available(port: u32) -> u32 needs { std.Unsafe, Data, Uart } {
+    if !is(context(port), DRIVEN) { return received(port) }
+    let bytes: u32 = 0
+    let _ = Uart.buffered(port, mut bytes)
+    bytes
+}
+
+/// `tx_func`.
+@inline(never) @overflow(wrap)
+priv fn send(port: u32, character: u8) needs { std.Unsafe, Data, Uart } {
+    if is(context(port), DRIVEN) {
+        let c = character
+        let _ = Uart.write(port, mut c, 1)
+        return
+    }
+    let base = registers(port)
+    while FIFO_BYTES - (idf.reg_read(base + STATUS) >> 16 & 255) < 2 {}
+    // `UART_FIFO_AHB_REG(port)`.
+    idf.reg_write(base - 0x3FF4_0000 + 0x6000_0000, character.to_u32())
+}
+
+/// `uart_read_char`: the character pushed back, or the next one through `rx_func`, or [[NONE]].
+@inline(never)
+priv fn next(port: u32) -> i32 needs { std.Unsafe, Data, Uart } {
+    let at = context(port)
+    let peeked = idf.load_i32(at)
+    if peeked != NONE {
+        idf.store_i32(at, NONE)
+        return peeked
+    }
+    if is(at, DRIVEN) {
+        let c: u8 = 0
+        return if Uart.read(port, mut c, 1, if is(at, NON_BLOCKING) { 0 } else { idf.FOREVER }) <= 0 { NONE } else { c.to_i32() }
+    }
+    if received(port) == 0 { NONE } else { (idf.reg_read(registers(port)) & 255).to_i32() }
+}
+
+/// `uart_return_char`: the next call to [[next]] answers `c`.
+priv fn push_back(port: u32, c: i32) needs { std.Unsafe, Data, idf.Libc } {
+    idf.check(idf.load_i32(context(port)) == NONE, c"uart_vfs.c", 267, c"uart_return_char", c"s_ctx[fd]->peek_char == NONE")
+    idf.store_i32(context(port), c)
+}
+
+/// The port a path inside the driver names, "/0" to "/2", or [[PORTS]].
+@inline(never) @overflow(wrap)
+priv fn port_of(path: u32) -> u32 needs { std.Unsafe } {
+    if idf.load_u8(path) != '/' { return PORTS }
+    let port = idf.load_u8(path + 1) - '0'
+    if port < PORTS && idf.load_u8(path + 2) == 0 { port } else { PORTS }
+}
+
+@export("blood_uart_vfs_open")
+pub fn open(path: u32, flags: i32, _mode: i32) -> i32 {
+    provide { std.Unsafe, Data, idf.Errno } {
+        let port = port_of(path)
+        if port == PORTS { return idf.fails(idf.ENOENT) }
+        mark(context(port), NON_BLOCKING, flags & NONBLOCK != 0)
+        port.to_i32()
+    }
+}
+
+/// The lock is for two streams on one port: newlib has one for each stream only.
+@export("blood_uart_vfs_write")
+@overflow(wrap)
+pub fn write(fd: i32, data: u32, size: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Uart, idf.Libc } {
+        check_port(fd, 228, c"uart_write")
+        let port = fd.to_u32()
+        let at = context(port)
+        Os.lock(at + WRITE_LOCK)
+        for i in 0..size {
+            let c = idf.load_u8(data + i)
+            if c == '\n' && tx_endings(at) != LF {
+                send(port, '\r')
+                if tx_endings(at) == CR { continue }
+            }
+            send(port, c.to_u8())
+        }
+        Os.unlock(at + WRITE_LOCK)
+        size.to_i32()
+    }
+}
+
+/// Reads what is there, up to `size`, and waits for the first character of a port that blocks.
+@export("blood_uart_vfs_read")
+@overflow(wrap)
+pub fn read(fd: i32, out: u32, size: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Uart, idf.Libc, idf.Errno } {
+        check_port(fd, 273, c"uart_read")
+        let port = fd.to_u32()
+        let at = context(port)
+        Os.lock(at + READ_LOCK)
+        let c = if is(at, NON_BLOCKING) { NONE } else { next(port) }
+        let there = available(port)
+        if c != NONE { there += 1 }
+        if idf.load_i32(at) != NONE { there += 1 }
+        let wanted = if there < size { there } else { size }
+        let n: u32 = 0
+        while n < wanted {
+            if c == NONE { c = next(port) }
+            idf.check(c != NONE, c"uart_vfs.c", 299, c"uart_read", c"c != NONE")
+            if c == '\r' {
+                if rx_endings(at) == CR { c = '\n' } else if rx_endings(at) == CRLF {
+                    let after = next(port)
+                    wanted -= 1
+                    if after == NONE {
+                        // The one after it isn't here yet, so it waits for that.
+                        push_back(port, c)
+                        c = NONE
+                        break
+                    }
+                    if after == '\n' { c = '\n' } else {
+                        // Not the end of a line: this one goes on, and the other one is next.
+                        push_back(port, after)
+                        wanted += 1
+                    }
+                }
+            }
+            idf.store_u8(out + n, c.to_u32())
+            n += 1
+            c = NONE
+        }
+        if c != NONE { push_back(port, c) }
+        Os.unlock(at + READ_LOCK)
+        if n > 0 { n.to_i32() } else { idf.fails(idf.EAGAIN) }
+    }
+}
+
+@export("blood_uart_vfs_fstat")
+@overflow(wrap)
+pub fn fstat(fd: i32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        check_port(fd, 346, c"uart_fstat")
+        let _ = idf.Libc.fill(out, 0, STAT_BYTES)
+        set(out, STAT_MODE, CHARACTER_DEVICE)
+        0
+    }
+}
+
+@export("blood_uart_vfs_close")
+pub fn close(fd: i32) -> i32 {
+    provide { idf.Libc } {
+        check_port(fd, 354, c"uart_close")
+        0
+    }
+}
+
+@export("blood_uart_vfs_fcntl")
+pub fn fcntl(fd: i32, command: i32, arg: i32) -> i32 {
+    provide { std.Unsafe, Data, idf.Libc, idf.Errno } {
+        check_port(fd, 360, c"uart_fcntl")
+        let at = context(fd.to_u32())
+        if command == GET_FLAGS { return READ_WRITE | (if is(at, NON_BLOCKING) { NONBLOCK } else { 0 }) }
+        if command != SET_FLAGS { return idf.fails(idf.ENOSYS) }
+        mark(at, NON_BLOCKING, arg & NONBLOCK != 0)
+        0
+    }
+}
+
+/// A port can be read and written, and not executed.
+@export("blood_uart_vfs_access")
+pub fn access(path: u32, mode: i32) -> i32 {
+    provide { std.Unsafe, idf.Errno } {
+        if port_of(path) == PORTS { return idf.fails(idf.ENOENT) }
+        if mode == 0 || mode & 6 != 0 && mode & 1 == 0 { 0 } else { idf.fails(EACCES) }
+    }
+}
+
+@export("blood_uart_vfs_fsync")
+@overflow(wrap)
+pub fn fsync(fd: i32) -> i32 {
+    provide { Data, Os, Uart, idf.Libc } {
+        check_port(fd, 404, c"uart_fsync")
+        let lock = context(fd.to_u32()) + WRITE_LOCK
+        Os.lock(lock)
+        Uart.wait_idle(fd.to_u8())
+        Os.unlock(lock)
+        0
+    }
+}
+
+// With `CONFIG_VFS_SUPPORT_SELECT`.
+
+/// `uart_select_args_t`: `esp_vfs_select_sem_t` as its two words, the three sets to answer in, and what they held,
+/// 64 bits each. A port's bit is in the first word of its set.
+priv const IS_LOCAL: u32 = 0
+priv const SEMAPHORE: u32 = 4
+priv const SETS: u32 = 8
+priv const ASKED: u32 = 20
+priv const SELECT_BYTES: u32 = 44
+
+/// `Data.selects`: a table of the waiting `select`s, how many there are, its lock, and how many wait on each port.
+priv const TABLE: u32 = 0
+priv const COUNT: u32 = 4
+priv const TABLE_LOCK: u32 = 8
+priv const WAITING: u32 = 16
+
+@inline(always)
+priv fn selects() -> u32 needs { Data } { Data.selects().raw().to_u32() }
+/// Whether a port is in what a `select` asked for: any of its sets, or the one of an event.
+@inline(always) @overflow(wrap)
+priv fn asked_for(waiter: u32, port: u32) -> bool needs { std.Unsafe } { (get(waiter, ASKED) | get(waiter, ASKED + 8) | get(waiter, ASKED + 16)) >> port & 1 != 0 }
+@inline(always) @overflow(wrap)
+priv fn asked_event(waiter: u32, event: u32, port: u32) -> bool needs { std.Unsafe } { get(waiter, ASKED + 8 * event) >> port & 1 != 0 }
+/// Puts a port in the set of an event that a `select` gets back.
+@inline(always) @overflow(wrap)
+priv fn answer(waiter: u32, event: u32, port: u32) needs { std.Unsafe } {
+    let set = get(waiter, SETS + 4 * event)
+    idf.store(set, idf.load(set) | 1u32 << port)
+}
+
+/// What the UART driver's interrupt calls when a port has something to read or room to write, or an error: events
+/// 0, 1 and 2. It has C's name because the component's `linker.lf` puts it in IRAM by that.
+@export("select_notif_callback_isr")
+@overflow(wrap)
+pub fn notified(port: u32, event: u32, woken: u32) {
+    provide { std.Unsafe, Data, Os, idf.Rtos } {
+        idf.enter(selects() + TABLE_LOCK)
+        for i in 0..get(selects(), COUNT) {
+            let waiter = idf.load(get(selects(), TABLE) + 4 * i)
+            if waiter != 0 && event <= 2 && asked_event(waiter, event, port) {
+                answer(waiter, event, port)
+                Os.wake_from_isr(get(waiter, IS_LOCAL), get(waiter, SEMAPHORE), woken)
+            }
+        }
+        idf.exit(selects() + TABLE_LOCK)
+    }
+}
+
+/// `register_select`.
+@inline(always) @overflow(wrap)
+priv fn enlist(waiter: u32) -> bool needs { std.Unsafe, Data, Os, idf.Rtos } {
+    let at = selects()
+    idf.enter_from_task(at + TABLE_LOCK)
+    let n = get(at, COUNT)
+    let table = Os.realloc(get(at, TABLE), 4 * (n + 1), CAPS)
+    if table != 0 {
+        set(at, TABLE, table)
+        set(table, 4 * n, waiter)
+        set(at, COUNT, n + 1)
+    }
+    idf.exit_from_task(at + TABLE_LOCK)
+    table != 0
+}
+
+/// `unregister_select`: the last one takes its place.
+@inline(always) @overflow(wrap)
+priv fn delist(waiter: u32) -> i32 needs { std.Unsafe, Data, Os, idf.Rtos } {
+    let (at, code) = (selects(), idf.INVALID_STATE)
+    idf.enter_from_task(at + TABLE_LOCK)
+    let (table, n) = (get(at, TABLE), get(at, COUNT))
+    for i in 0..n {
+        if get(table, 4 * i) != waiter { continue }
+        set(table, 4 * i, get(table, 4 * (n - 1)))
+        set(at, TABLE, Os.realloc(table, 4 * (n - 1), CAPS))
+        set(at, COUNT, n - 1)
+        code = idf.OK
+        break
+    }
+    idf.exit_from_task(at + TABLE_LOCK)
+    code
+}
+
+/// `uart_start_select`. The sets come back empty but for ports with something to read already.
+@export("blood_uart_vfs_start_select")
+@overflow(wrap)
+pub fn start_select(n: i32, read: u32, write: u32, error: u32, is_local: u32, semaphore: u32, state: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Uart, idf.Rtos, idf.Libc } {
+        idf.store(state, 0)
+        let end = if n < 0 { 0 } else if n < 3 { n.to_u32() } else { PORTS }
+        let asked = idf.load(read) | idf.load(write) | idf.load(error)
+        for port in 0..end { if asked >> port & 1 != 0 && !Uart.installed(port) { return idf.INVALID_STATE } }
+        let waiter = Os.malloc(SELECT_BYTES, CAPS)
+        if waiter == 0 { return idf.NO_MEM }
+        set(waiter, IS_LOCAL, is_local)
+        set(waiter, SEMAPHORE, semaphore)
+        take(waiter, 0, read)
+        take(waiter, 1, write)
+        take(waiter, 2, error)
+        // Everything is in place before an interrupt can look.
+        let lock = Uart.select_lock()
+        idf.enter_from_task(lock)
+        for port in 0..end {
+            if !asked_for(waiter, port) { continue }
+            let waiting = selects() + WAITING + 4 * port
+            if idf.load(waiting) == 0 { Uart.on_ready(port, Data.notified().raw().to_u32()) }
+            idf.store(waiting, idf.load(waiting) + 1)
+        }
+        for port in 0..end {
+            if !asked_event(waiter, 0, port) { continue }
+            let bytes: u32 = 0
+            if Uart.buffered(port, mut bytes) == idf.OK && bytes > 0 {
+                answer(waiter, 0, port)
+                Os.wake(is_local, semaphore)
+            }
+        }
+        let listed = enlist(waiter)
+        idf.exit_from_task(lock)
+        if !listed {
+            idf.Libc.free(waiter)
+            return idf.NO_MEM
+        }
+        idf.store(state, waiter)
+        idf.OK
+    }
+}
+/// Remembers a set, where it is and what it holds, and empties it.
+@inline @overflow(wrap)
+priv fn take(waiter: u32, event: u32, set_at: u32) needs { std.Unsafe } {
+    set(waiter, SETS + 4 * event, set_at)
+    idf.store_i64(waiter + ASKED + 8 * event, idf.load_i64(set_at))
+    idf.store_i64(set_at, 0)
+}
+
+/// `uart_end_select`. As in C it stops at the first port it finds, so the count of any after that stays up, and
+/// its callback in place.
+@export("blood_uart_vfs_end_select")
+@overflow(wrap)
+pub fn end_select(waiter: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Uart, idf.Rtos, idf.Libc } {
+        let lock = Uart.select_lock()
+        idf.enter_from_task(lock)
+        let code = delist(waiter)
+        for port in 0..PORTS {
+            if !asked_for(waiter, port) { continue }
+            let waiting = selects() + WAITING + 4 * port
+            idf.store(waiting, idf.load(waiting) - 1)
+            if idf.load(waiting) == 0 { Uart.on_ready(port, 0) }
+            break
+        }
+        idf.exit_from_task(lock)
+        idf.Libc.free(waiter)
+        code
+    }
+}
+
+// With `CONFIG_VFS_SUPPORT_TERMIOS`.
+
+/// `struct termios`: 16 bits of input flags and, at 4, of control flags, then the two speeds.
+priv const INPUT: u32 = 0
+priv const CONTROL: u32 = 4
+priv const INPUT_SPEED: u32 = 20
+priv const OUTPUT_SPEED: u32 = 24
+priv const TERMIOS_BYTES: u32 = 28
+/// `IGNCR` and `ICRNL`.
+priv const IGNORE_CR: u32 = 8
+priv const CR_TO_LF: u32 = 2
+/// `CSIZE`, whose four values are `uart_word_length_t`'s too, `CSTOPB`, `PARENB`, `PARODD`, `CBAUD | CBAUDEX` and `BOTHER`.
+priv const DATA_BITS: u32 = 3
+priv const TWO_STOP_BITS: u32 = 4
+priv const PARITY: u32 = 16
+priv const ODD: u32 = 32
+priv const HAS_SPEED: u32 = 0x300
+priv const OTHER_SPEED: u32 = 0x400
+priv const RATES: u32 = 31
+
+@inline(always)
+priv fn load_u16(at: u32) -> u32 needs { std.Unsafe } { std.ffi.Ptr<u16>.from_raw(at.to_u64()).read_unchecked().to_u32() }
+@inline(always)
+priv fn store_u16(at: u32, value: u32) needs { std.Unsafe } { std.ffi.MutPtr<u16>.from_raw(at.to_u64()).write_unchecked(value.to_u16()) }
+@inline(always) @overflow(wrap)
+priv fn rate(row: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.rates().raw().to_u32() + 4 * row) }
+
+/// The error the first two functions here give for a port or settings that aren't there, or 0.
+@inline(always)
+priv fn refusal(fd: i32, settings: u32) -> i32 { if fd.to_u32() >= PORTS { idf.EBADF } else if settings == 0 { idf.EINVAL } else { 0 } }
+
+/// `TCSANOW`, `TCSADRAIN` and `TCSAFLUSH` for `when`. The output's line endings stay: termios has no way to say
+/// LF to CR.
+@export("blood_uart_vfs_tcsetattr")
+@overflow(wrap)
+pub fn tcsetattr(fd: i32, when: i32, settings: u32) -> i32 {
+    provide { std.Unsafe, Data, Uart, idf.Errno } {
+        let refused = refusal(fd, settings)
+        if refused != 0 { return idf.fails(refused) }
+        let port = fd.to_u32()
+        if configure(port, when, settings) { 0 } else { idf.fails(idf.EINVAL) }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn configure(port: u32, when: i32, settings: u32) -> bool needs { std.Unsafe, Data, Uart } {
+    if when.to_u32() > 2 { return false }
+    if when == 1 && Uart.wait_sent(port, idf.FOREVER) != idf.OK { return false }
+    if when != 0 && Uart.flush_input(port) != idf.OK { return false }
+    let input = load_u16(settings + INPUT)
+    set(context(port), RX_ENDINGS, (if input & IGNORE_CR != 0 { CRLF } else if input & CR_TO_LF != 0 { CR } else { LF }) ^ RX_DEFAULT)
+    let control = load_u16(settings + CONTROL)
+    if Uart.set_bits(port, control & DATA_BITS) != idf.OK { return false }
+    if Uart.set_stop(port, if control & TWO_STOP_BITS != 0 { 3 } else { 1 }) != idf.OK { return false }
+    if Uart.set_parity(port, if control & PARITY == 0 { 0 } else if control & ODD != 0 { 3 } else { 2 }) != idf.OK { return false }
+    if control & HAS_SPEED == 0 { return true }
+    let speed = get(settings, INPUT_SPEED)
+    if speed != get(settings, OUTPUT_SPEED) { return false }
+    if control & OTHER_SPEED == 0 {
+        if speed >= RATES { return false }
+        speed = rate(speed)
+    }
+    Uart.set_rate(port, speed) == idf.OK
+}
+
+@export("blood_uart_vfs_tcgetattr")
+@overflow(wrap)
+pub fn tcgetattr(fd: i32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Uart, idf.Libc, idf.Errno } {
+        let refused = refusal(fd, out)
+        if refused != 0 { return idf.fails(refused) }
+        let port = fd.to_u32()
+        let _ = idf.Libc.fill(out, 0, TERMIOS_BYTES)
+        let endings = rx_endings(context(port))
+        store_u16(out + INPUT, if endings == CRLF { IGNORE_CR } else if endings == CR { CR_TO_LF } else { 0 })
+        // C fills in the flags as it goes, so a failure leaves those before it.
+        let (value, flags): (u32, u32) = (0, 0)
+        if Uart.bits(port, mut value) != idf.OK { return idf.fails(idf.EINVAL) }
+        if value > 3 { return idf.fails(idf.ENOSYS) }
+        flags = value
+        store_u16(out + CONTROL, flags)
+        if Uart.stop(port, mut value) != idf.OK { return idf.fails(idf.EINVAL) }
+        // termios has no one and a half.
+        if value != 1 && value != 3 { return idf.fails(idf.ENOSYS) }
+        if value == 3 { flags |= TWO_STOP_BITS }
+        store_u16(out + CONTROL, flags)
+        if Uart.parity(port, mut value) != idf.OK { return idf.fails(idf.EINVAL) }
+        if value == 2 { flags |= PARITY } else if value == 3 { flags |= PARITY | ODD } else if value != 0 { return idf.fails(idf.ENOSYS) }
+        store_u16(out + CONTROL, flags)
+        value = 0
+        if Uart.rate(port, mut value) != idf.OK { return idf.fails(idf.EINVAL) }
+        flags |= HAS_SPEED
+        let row: u32 = 0
+        while row < RATES && rate(row) != value { row += 1 }
+        if row < RATES { value = row } else { flags |= OTHER_SPEED }
+        store_u16(out + CONTROL, flags)
+        set(out, INPUT_SPEED, value)
+        set(out, OUTPUT_SPEED, value)
+        0
+    }
+}
+
+@export("blood_uart_vfs_tcdrain")
+pub fn tcdrain(fd: i32) -> i32 {
+    provide { std.Unsafe, Uart, idf.Errno } {
+        if fd.to_u32() >= PORTS { return idf.fails(idf.EBADF) }
+        if Uart.wait_sent(fd.to_u32(), idf.FOREVER) == idf.OK { 0 } else { idf.fails(idf.EINVAL) }
+    }
+}
+
+/// Only `TCIFLUSH`, 0, of what came in: output can't be thrown away.
+@export("blood_uart_vfs_tcflush")
+pub fn tcflush(fd: i32, what: i32) -> i32 {
+    provide { std.Unsafe, Uart, idf.Errno } {
+        if fd.to_u32() >= PORTS { return idf.fails(idf.EBADF) }
+        if what == 0 && Uart.flush_input(fd.to_u32()) == idf.OK { 0 } else { idf.fails(idf.EINVAL) }
+    }
+}
+
+// What the app and the start-up code call. Those of the first group have an older name each, as aliases in `port.cmake`.
+
+@export("esp_vfs_uart_get_vfs")
+pub fn ops() -> u32 { provide { Data } { Data.ops().raw().to_u32() } }
+
+@export("uart_vfs_dev_register")
+pub fn register() {
+    provide { Data, Os, idf.Libc } {
+        idf.check_error(Os.register(c"/dev/uart", Data.ops().raw().to_u32(), STATIC, 0), c"uart_vfs.c", 1083, c"uart_vfs_dev_register",
+            c"esp_vfs_register_fs(\"/dev/uart\", &s_vfs_uart, ESP_VFS_FLAG_STATIC, NULL)")
+    }
+}
+
+@export("uart_vfs_dev_port_set_rx_line_endings")
+pub fn set_port_rx_endings(port: i32, endings: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Errno } {
+        if port.to_u32() >= PORTS { return idf.fails(idf.EBADF) }
+        set(context(port.to_u32()), RX_ENDINGS, endings ^ RX_DEFAULT)
+        0
+    }
+}
+@export("uart_vfs_dev_port_set_tx_line_endings")
+pub fn set_port_tx_endings(port: i32, endings: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Errno } {
+        if port.to_u32() >= PORTS { return idf.fails(idf.EBADF) }
+        set(context(port.to_u32()), TX_ENDINGS, endings ^ TX_DEFAULT)
+        0
+    }
+}
+@export("uart_vfs_dev_set_rx_line_endings")
+pub fn set_rx_endings(endings: u32) { provide { std.Unsafe, Data } { for port in 0..PORTS { set(context(port), RX_ENDINGS, endings ^ RX_DEFAULT) } } }
+@export("uart_vfs_dev_set_tx_line_endings")
+pub fn set_tx_endings(endings: u32) { provide { std.Unsafe, Data } { for port in 0..PORTS { set(context(port), TX_ENDINGS, endings ^ TX_DEFAULT) } } }
+
+@inline(never) @overflow(wrap)
+priv fn drive(port: i32, yes: bool) needs { std.Unsafe, Data, Os } {
+    let at = context(port.to_u32())
+    Os.lock(at + READ_LOCK)
+    Os.lock(at + WRITE_LOCK)
+    mark(at, DRIVEN, yes)
+    Os.unlock(at + WRITE_LOCK)
+    Os.unlock(at + READ_LOCK)
+}
+@export("uart_vfs_dev_use_nonblocking")
+pub fn use_polling(port: i32) { provide { std.Unsafe, Data, Os } { drive(port, false) } }
+@export("uart_vfs_dev_use_driver")
+pub fn use_driver(port: i32) { provide { std.Unsafe, Data, Os } { drive(port, true) } }
+
+/// `CONFIG_ESP_CONSOLE_UART`: registers the driver at start-up, by [[Data.init_record]].
+@export("__esp_system_init_fn_init_vfs_uart")
+pub fn init() -> i32 {
+    register()
+    idf.OK
+}
+
+/// What the component's `-u` option names, so that the linker takes this object, the record included.
+@export("uart_vfs_include_dev_init")
+pub fn include() {}
+
+pub fn root() {}
