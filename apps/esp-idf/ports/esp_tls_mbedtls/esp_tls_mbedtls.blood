@@ -1,0 +1,936 @@
+// SPDX-FileCopyrightText: 2019-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/esp_tls_mbedtls.c.
+
+/// TLS over mbedTLS, either end: every function `components/esp-tls/esp_tls_mbedtls.c` exports, on a chip without the later ones' key
+/// hardware. mbedTLS itself, all of the protocol, the certificates and the ciphers, stays C. What is decided here is what it has to
+/// check, and that no answer of its but 0 is a yes.
+///
+/// A client has to say how the server proves itself: by the certificate bundle, the global store, a CA of its own, a shared key
+/// or a session of before. Without any of them there is no connection, unless `CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY` is on.
+/// `tls.blood` has the connection's layout, `config.blood` a client's settings.
+namespace esp_tls_mbedtls;
+
+/// mbedTLS's structures in `struct esp_tls`, and fields of those, as `tls.blood` has its numbers: `layout.c` defines them.
+/// The `ssl` one is first. A server's certificate and key are in the client's places.
+priv extern service Place {
+    @c_symbol("blood_tls_entropy") fn entropy() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_random") fn random() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_conf") fn conf() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ca") fn ca() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ca_used") fn ca_used() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_cert") fn cert() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_key") fn key() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ssl_state") fn ssl_state() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ssl_version") fn ssl_version() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_conf_least_version") fn least_version() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_conf_most_version") fn most_version() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_conf_user") fn user() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_conf_select") fn select() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ticket_entropy") fn ticket_entropy() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ticket_random") fn ticket_random() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_ticket_keys") fn ticket_keys() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_cert_bytes") fn cert_bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_session_bytes") fn session_bytes() -> std.ffi.Ptr<u32>;
+    /// `MBEDTLS_SSL_OUT_CONTENT_LEN`: the most one record takes.
+    @c_symbol("blood_tls_record_most") fn record_most() -> std.ffi.Ptr<u32>;
+}
+
+/// `esp_tls_cfg_server_t`: like a client's settings up to the password. A `bool`, a pointer with `CONFIG_ESP_TLS_SERVER_SESSION_TICKETS`, the
+/// app's own, and one more with `CONFIG_ESP_TLS_SERVER_CERT_SELECT_HOOK`.
+priv const S_SECURE_ELEMENT: u32 = 38
+priv const S_TICKETS: u32 = 40
+priv const S_USER: u32 = 40 + 4 * sdkconfig.ESP_TLS_SERVER_SESSION_TICKETS
+priv const S_SELECT: u32 = 44 + 4 * sdkconfig.ESP_TLS_SERVER_SESSION_TICKETS
+
+/// `psk_hint_key_t`.
+priv const P_KEY: u32 = 0
+priv const P_BYTES: u32 = 4
+priv const P_HINT: u32 = 8
+
+/// `esp_tls_role_t` and `esp_tls_proto_ver_t`.
+priv const CLIENT: u32 = 0
+priv const SERVER: u32 = 1
+priv const ANY_VERSION: u32 = 0
+priv const ONLY_1_2: u32 = 1
+priv const ONLY_1_3: u32 = 2
+
+/// mbedTLS's constants.
+priv const VERSION_1_2: u32 = 0x303
+priv const VERSION_1_3: u32 = 0x304
+priv const VERIFY_NONE: i32 = 0
+priv const VERIFY_OPTIONAL: i32 = 1
+priv const VERIFY_REQUIRED: i32 = 2
+priv const STREAM: i32 = 0
+priv const AES_256_GCM: i32 = 16
+priv const WANT_WRITE: i32 = -0x6880
+priv const PEER_CLOSED: i32 = -0x7880
+priv const NEW_TICKET: i32 = -0x7B00
+/// `MBEDTLS_SSL_TLS1_3_NEW_SESSION_TICKET`.
+priv const TICKET_STATE: u32 = 28
+
+/// `ESP_ERR_*` and `ESP_ERR_MBEDTLS_*`.
+priv const FAIL: i32 = -1
+priv const PARTLY_OK: i32 = 0x8010
+priv const SEED_FAILED: i32 = 0x8011
+priv const HOSTNAME_FAILED: i32 = 0x8012
+priv const DEFAULTS_FAILED: i32 = 0x8013
+priv const ALPN_FAILED: i32 = 0x8014
+priv const PARSE_FAILED: i32 = 0x8015
+priv const OWN_CERT_FAILED: i32 = 0x8016
+priv const SETUP_FAILED: i32 = 0x8017
+priv const WRITE_FAILED: i32 = 0x8018
+priv const KEY_FAILED: i32 = 0x8019
+priv const HANDSHAKE_FAILED: i32 = 0x801A
+priv const PSK_FAILED: i32 = 0x801B
+priv const TICKETS_FAILED: i32 = 0x801C
+
+priv const HAS_1_3: bool = sdkconfig.MBEDTLS_SSL_PROTO_TLS1_3 != 0
+priv const HAS_SESSIONS: bool = sdkconfig.ESP_TLS_CLIENT_SESSION_TICKETS != 0
+priv const HAS_TICKETS: bool = sdkconfig.ESP_TLS_SERVER_SESSION_TICKETS != 0
+priv const HAS_SELECT: bool = sdkconfig.ESP_TLS_SERVER_CERT_SELECT_HOOK != 0
+/// `CONFIG_LOG_DEFAULT_LEVEL_DEBUG` or `_VERBOSE`: an error is spelled out too.
+priv const EXPLAINS: bool = sdkconfig.LOG_DEFAULT_LEVEL >= idf.DEBUG
+
+priv extern service Data {
+    /// `global_cacert`.
+    @c_static("blood_tls_global_ca", init: [0]) fn global_ca() -> std.ffi.MutPtr<u32>;
+    /// `error_buf`.
+    @c_static("blood_tls_error_text", init: [0; 25]) fn error_text() -> std.ffi.MutPtr<u32>;
+    /// `esp_tls_server_params_t`: [[set_server]].
+    @c_static("blood_tls_server_params", init: ["blood_tls_set_server"], const: true) fn server_params() -> std.ffi.Ptr<u32>;
+}
+priv const ERROR_TEXT_BYTES: u32 = 100
+
+priv extern service Ssl {
+    fn init(ssl: u32) = "mbedtls_ssl_init";
+    fn setup(ssl: u32, conf: u32) -> i32 = "mbedtls_ssl_setup";
+    fn set_transfer(ssl: u32, socket: u32, send: u32, receive: u32, receive_timeout: u32) = "mbedtls_ssl_set_bio";
+    fn set_host(ssl: u32, name: u32) -> i32 = "mbedtls_ssl_set_hostname";
+    fn handshake(ssl: u32) -> i32 = "mbedtls_ssl_handshake";
+    fn read(ssl: u32, data: u32, bytes: u32) -> i32 = "mbedtls_ssl_read";
+    fn write(ssl: u32, data: u32, bytes: u32) -> i32 = "mbedtls_ssl_write";
+    fn available(ssl: u32) -> i32 = "mbedtls_ssl_get_bytes_avail";
+    fn verdict(ssl: u32) -> i32 = "mbedtls_ssl_get_verify_result";
+    fn free(ssl: u32) = "mbedtls_ssl_free";
+    fn ciphers() -> u32 = "mbedtls_ssl_list_ciphersuites";
+}
+priv extern service Conf {
+    fn init(conf: u32) = "mbedtls_ssl_config_init";
+    fn defaults(conf: u32, end: i32, transport: i32, preset: i32) -> i32 = "mbedtls_ssl_config_defaults";
+    fn set_random(conf: u32, f: u32, context: u32) = "mbedtls_ssl_conf_rng";
+    fn set_verify(conf: u32, mode: i32) = "mbedtls_ssl_conf_authmode";
+    fn set_ca(conf: u32, chain: u32, revoked: u32) = "mbedtls_ssl_conf_ca_chain";
+    fn set_own(conf: u32, cert: u32, key: u32) -> i32 = "mbedtls_ssl_conf_own_cert";
+    fn set_alpn(conf: u32, protocols: u32) -> i32 = "mbedtls_ssl_conf_alpn_protocols";
+    fn set_ciphers(conf: u32, list: u32) = "mbedtls_ssl_conf_ciphersuites";
+    fn set_renegotiation(conf: u32, is_on: i32) = "mbedtls_ssl_conf_renegotiation";
+    fn set_tickets(conf: u32, are_on: i32) = "mbedtls_ssl_conf_session_tickets";
+    fn set_ticket_calls(conf: u32, write: u32, parse: u32, context: u32) = "mbedtls_ssl_conf_session_tickets_cb";
+    fn set_psk(conf: u32, key: u32, bytes: u32, hint: u32, hint_bytes: u32) -> i32 = "mbedtls_ssl_conf_psk";
+    fn set_debug(conf: u32, level: i32) = "mbedtls_esp_enable_debug_log";
+    fn free(conf: u32) = "mbedtls_ssl_config_free";
+}
+priv extern service Session {
+    fn get(ssl: u32, session: u32) -> i32 = "mbedtls_ssl_get_session";
+    fn set(ssl: u32, session: u32) -> i32 = "mbedtls_ssl_set_session";
+    fn free(session: u32) = "mbedtls_ssl_session_free";
+}
+priv extern service Random {
+    fn init(at: u32) = "mbedtls_ctr_drbg_init";
+    fn seed(at: u32, f: u32, entropy: u32, custom: u32, bytes: u32) -> i32 = "mbedtls_ctr_drbg_seed";
+    fn free(at: u32) = "mbedtls_ctr_drbg_free";
+    fn init_entropy(at: u32) = "mbedtls_entropy_init";
+    fn free_entropy(at: u32) = "mbedtls_entropy_free";
+    fn start_psa() -> i32 = "psa_crypto_init";
+    @c_symbol("mbedtls_ctr_drbg_random") fn draw() -> std.ffi.CFn<u64>;
+    @c_symbol("mbedtls_entropy_func") fn gather() -> std.ffi.CFn<u64>;
+}
+priv extern service Cert {
+    fn init(cert: u32) = "mbedtls_x509_crt_init";
+    fn parse(cert: u32, data: u32, bytes: u32) -> i32 = "mbedtls_x509_crt_parse";
+    fn free(cert: u32) = "mbedtls_x509_crt_free";
+    fn explain(out: u32, bytes: u32, prefix: std.ffi.CStr, flags: i32) -> i32 = "mbedtls_x509_crt_verify_info";
+    fn init_key(key: u32) = "mbedtls_pk_init";
+    fn parse_key(key: u32, data: u32, bytes: u32, password: u32, password_bytes: u32, random: u32, context: u32) -> i32 = "mbedtls_pk_parse_key";
+    fn free_key(key: u32) = "mbedtls_pk_free";
+}
+priv extern service Net {
+    fn free(at: u32) = "mbedtls_net_free";
+    @c_symbol("mbedtls_net_send") fn send() -> std.ffi.CFn<u64>;
+    @c_symbol("mbedtls_net_recv") fn receive() -> std.ffi.CFn<u64>;
+}
+priv extern service Ticket {
+    fn init(keys: u32) = "mbedtls_ssl_ticket_init";
+    fn setup(keys: u32, random: u32, context: u32, cipher: i32, seconds: u32) -> i32 = "mbedtls_ssl_ticket_setup";
+    fn write(keys: u32, session: u32, start: u32, end: u32, bytes: u32, seconds: u32) -> i32 = "mbedtls_ssl_ticket_write";
+    fn parse(keys: u32, session: u32, data: u32, bytes: u32) -> i32 = "mbedtls_ssl_ticket_parse";
+    fn free(keys: u32) = "mbedtls_ssl_ticket_free";
+    @c_symbol("esp_mbedtls_server_session_ticket_write") fn writer() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_mbedtls_server_session_ticket_parse") fn parser() -> std.ffi.CFn<u64>;
+}
+priv extern service Os {
+    fn length(s: u32) -> u32 = "strlen";
+    fn duplicate(s: u32, bytes: u32) -> u32 = "strndup";
+    fn name_of(code: i32) -> u32 = "esp_err_to_name";
+    fn explain(code: i32, out: u32, bytes: u32) = "mbedtls_strerror";
+}
+
+/// This file's own, by the names C's side has for them.
+priv extern service Own {
+    fn new(host: u32, host_bytes: u32, settings: u32, t: u32, server: u32) -> i32 = "esp_create_mbedtls_handle";
+    fn set_client(host: u32, host_bytes: u32, settings: u32, t: u32) -> i32 = "set_client_config";
+    fn cleanup(t: u32) = "esp_mbedtls_cleanup";
+    fn check(t: u32) = "esp_mbedtls_verify_certificate";
+    fn new_ca_store() -> i32 = "esp_mbedtls_init_global_ca_store";
+    fn free_ca_store() = "esp_mbedtls_free_global_ca_store";
+    fn free_tickets(context: u32) = "esp_mbedtls_server_session_ticket_ctx_free";
+    @c_symbol("esp_mbedtls_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_mbedtls_write") fn write() -> std.ffi.CFn<u64>;
+}
+priv extern service Call {
+    @indirect fn set_server(f: u64, settings: u32, t: u32) -> i32;
+    @indirect fn attach(f: u64, conf: u32) -> i32;
+}
+
+// The log.
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const INFO: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+priv extern service Out {
+    fn returned(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, what: u32, code: i32) = "esp_log_write";
+    fn named(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, code: i32, name: u32) = "esp_log_write";
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, code: i32) = "esp_log_write";
+    fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32) = "esp_log_write";
+}
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", text) }
+}
+@inline(always)
+priv fn info(text: std.ffi.CStr) needs { idf.Log } {
+    if INFO { idf.Log.text(idf.INFO, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", text) }
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if DEBUG { idf.Log.text(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", text) }
+}
+
+/// `mbedtls_print_error_msg`.
+@inline(always)
+priv fn explain(code: i32) needs { Data, Os, Out, idf.Log } {
+    if EXPLAINS && INFO {
+        let text = Data.error_text().raw().to_u32()
+        Os.explain(code, text, ERROR_TEXT_BYTES)
+        Out.named(idf.INFO, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;32mI (%lu) %s: (%04X): %s\u{1b}[0m\n" } else { c"I (%lu) %s: (%04X): %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", code, text)
+    }
+}
+
+/// What mbedTLS refused, in the log and in the connection's errors. The text comes as an address, because a Blood function that
+/// takes a `CStr` checks it, which brings in the runtime.
+@export("blood_tls_refused")
+@overflow(wrap)
+pub fn note_refusal(what: u32, code: i32, t: u32) {
+    provide { std.Unsafe, Data, Os, Out, idf.Log, tls.At, tls.Errors } {
+        if ERROR { Out.returned(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s returned -0x%04X\u{1b}[0m\n" } else { c"E (%lu) %s: %s returned -0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", what, 0 - code) }
+        explain(code)
+        if t != 0 { tls.capture(t, tls.MBEDTLS, 0 - code) }
+    }
+}
+priv extern service Refusal { fn note(what: std.ffi.CStr, code: i32, t: u32) = "blood_tls_refused"; }
+
+/// A line that ends in one of IDF's errors, `[0x8015] (ESP_ERR_...)`.
+@inline(always)
+priv fn error_named(format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) needs { Os, Out, idf.Log } {
+    if ERROR { Out.named(idf.ERROR, c"esp-tls-mbedtls", if COLORS { colored } else { format }, idf.Log.timestamp(), c"esp-tls-mbedtls", code, Os.name_of(code)) }
+}
+
+/// mbedTLS's part `offset` bytes into a connection.
+@inline(always) @overflow(wrap)
+priv fn at(t: u32, offset: std.ffi.Ptr<u32>) -> u32 { t + offset.raw().to_u32() }
+@inline(always)
+priv fn conf(t: u32) -> u32 needs { Place } { at(t, Place.conf()) }
+@inline(always)
+priv fn random(t: u32) -> u32 needs { Place } { at(t, Place.random()) }
+
+@inline(always)
+priv fn is_waiting(code: i32) -> bool { code == config.WANT_READ || code == WANT_WRITE }
+
+// A connection's start.
+
+/// `esp_create_mbedtls_handle`: gets a connection ready for its handshake, with `server` 0 for a client. An error frees what mbedTLS has.
+@export("esp_create_mbedtls_handle")
+pub fn new(host: u32, host_bytes: u32, settings: u32, t: u32, server: u32) -> i32 {
+    provide { std.Unsafe, Place, Data, Os, Own, Out, Refusal, Ssl, Conf, Random, Net, idf.Libc, idf.Log, tls.At, tls.Errors } {
+        idf.check(settings != 0, c"esp_tls_mbedtls.c", 87, c"esp_create_mbedtls_handle", c"cfg != NULL")
+        idf.check(t != 0, c"esp_tls_mbedtls.c", 88, c"esp_create_mbedtls_handle", c"tls != NULL")
+        if HAS_1_3 {
+            let code = Random.start_psa()
+            if code != 0 {
+                if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Failed to initialize PSA crypto, returned %d\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to initialize PSA crypto, returned %d\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", code) }
+                return FAIL
+            }
+        }
+        idf.store(tls.server_fd(t), idf.load(tls.tail(t)))
+        Ssl.init(t)
+        Random.init(random(t))
+        Conf.init(conf(t))
+        Random.init_entropy(at(t, Place.entropy()))
+        let code = Random.seed(random(t), Random.gather().raw().to_u32(), at(t, Place.entropy()), 0, 0)
+        let answer: i32 = idf.OK
+        if code != 0 {
+            Refusal.note(c"mbedtls_ctr_drbg_seed", code, t)
+            answer = SEED_FAILED
+        } else {
+            Conf.set_random(conf(t), Random.draw().raw().to_u32(), random(t))
+            let role = tls.get(tls.tail(t), tls.ROLE)
+            if role == CLIENT { answer = set_up_client(host, host_bytes, settings, t) } else if role == SERVER {
+                // As in C, this one return frees nothing.
+                if server == 0 { return idf.INVALID_ARG }
+                let f = idf.load(server)
+                answer = if f == 0 { FAIL } else { provide { Call } { Call.set_server(f.to_u64(), settings, t) } }
+                if answer != idf.OK { error_named(c"E (%lu) %s: Failed to set server configurations, returned [0x%04X] (%s)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to set server configurations, returned [0x%04X] (%s)\u{1b}[0m\n", answer) }
+            }
+        }
+        if answer == idf.OK {
+            if sdkconfig.MBEDTLS_DEBUG != 0 { Conf.set_debug(conf(t), sdkconfig.MBEDTLS_DEBUG_LEVEL.to_i32()) }
+            let code = Ssl.setup(t, conf(t))
+            if code == 0 {
+                Ssl.set_transfer(t, tls.server_fd(t), Net.send().raw().to_u32(), Net.receive().raw().to_u32(), 0)
+                return idf.OK
+            }
+            Refusal.note(c"mbedtls_ssl_setup", code, t)
+            answer = SETUP_FAILED
+        }
+        Own.cleanup(t)
+        answer
+    }
+}
+
+/// The client's settings, and the version of TLS they ask for.
+@inline(always)
+priv fn set_up_client(host: u32, host_bytes: u32, settings: u32, t: u32) -> i32 needs { std.Unsafe, Place, Os, Own, Out, idf.Log } {
+    let code = Own.set_client(host, host_bytes, settings, t)
+    if code != idf.OK {
+        error_named(c"E (%lu) %s: Failed to set client configurations, returned [0x%04X] (%s)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to set client configurations, returned [0x%04X] (%s)\u{1b}[0m\n", code)
+        return code
+    }
+    let version = tls.get(settings, config.VERSION)
+    if version == ONLY_1_3 {
+        if HAS_1_3 { set_version(t, VERSION_1_3) } else if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+            idf.Log.text(idf.WARN, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", c"TLS 1.3 is not enabled in config, continuing with default TLS protocol")
+        }
+    } else if version == ONLY_1_2 { set_version(t, VERSION_1_2) } else if version != ANY_VERSION {
+        error(c"Unsupported protocol version")
+        return idf.INVALID_ARG
+    }
+    idf.OK
+}
+/// `mbedtls_ssl_conf_min_tls_version` and `_max_`.
+@inline(always)
+priv fn set_version(t: u32, version: u32) needs { std.Unsafe, Place, Out, idf.Log } {
+    if DEBUG { Out.number(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: Setting TLS version to 0x%4x\u{1b}[0m\n" } else { c"D (%lu) %s: Setting TLS version to 0x%4x\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", version.to_i32()) }
+    idf.store(at(conf(t), Place.least_version()), version)
+    idf.store(at(conf(t), Place.most_version()), version)
+}
+
+/// Has mbedTLS insist on a certificate that `chain` vouches for.
+@inline(always)
+priv fn require(t: u32, chain: u32) needs { std.Unsafe, Place, Conf } {
+    idf.store(at(t, Place.ca_used()), chain)
+    Conf.set_verify(conf(t), VERIFY_REQUIRED)
+    Conf.set_ca(conf(t), chain, 0)
+}
+
+/// `set_ca_cert`: the settings' own CA. Some of its certificates may be unreadable, as long as one isn't.
+@inline(never)
+priv fn require_ca(settings: u32, t: u32) -> i32 needs { std.Unsafe, Place, Cert, Conf, Out, Refusal, idf.Log } {
+    let ca = at(t, Place.ca())
+    idf.store(at(t, Place.ca_used()), ca)
+    Cert.init(ca)
+    let code = Cert.parse(ca, tls.get(settings, config.CA), tls.get(settings, config.CA_BYTES))
+    if code < 0 {
+        Refusal.note(c"mbedtls_x509_crt_parse of CA cert", code, t)
+        return PARSE_FAILED
+    }
+    if code > 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { Out.number(idf.WARN, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;33mW (%lu) %s: mbedtls_x509_crt_parse was partly successful. No. of failed certificates: %d\u{1b}[0m\n" } else { c"W (%lu) %s: mbedtls_x509_crt_parse was partly successful. No. of failed certificates: %d\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", code) }
+    require(t, ca)
+    idf.OK
+}
+
+/// `set_pki_context`: this end's own certificate and key, which the settings of both ends have in the same places.
+@inline(never)
+priv fn set_own(settings: u32, t: u32) -> i32 needs { std.Unsafe, Place, Cert, Conf, Random, Refusal } {
+    let (cert, key) = (at(t, Place.cert()), at(t, Place.key()))
+    Cert.init(cert)
+    Cert.init_key(key)
+    let code = Cert.parse(cert, tls.get(settings, config.CERT), tls.get(settings, config.CERT_BYTES))
+    if code < 0 {
+        Refusal.note(c"mbedtls_x509_crt_parse of public cert", code, t)
+        return PARSE_FAILED
+    }
+    code = Cert.parse_key(key, tls.get(settings, config.KEY), tls.get(settings, config.KEY_BYTES), tls.get(settings, config.PASSWORD), tls.get(settings, config.PASSWORD_BYTES), Random.draw().raw().to_u32(), random(t))
+    if code < 0 {
+        Refusal.note(c"mbedtls_pk_parse_keyfile", code, t)
+        return KEY_FAILED
+    }
+    code = Conf.set_own(conf(t), cert, key)
+    if code < 0 {
+        Refusal.note(c"mbedtls_ssl_conf_own_cert", code, t)
+        return OWN_CERT_FAILED
+    }
+    idf.OK
+}
+
+/// `mbedtls_ssl_config_defaults` for one end.
+@inline(always)
+priv fn set_defaults(t: u32, end: i32) -> i32 needs { std.Unsafe, Place, Conf, Refusal } {
+    let code = Conf.defaults(conf(t), end, STREAM, 0)
+    if code == 0 { return idf.OK }
+    Refusal.note(c"mbedtls_ssl_config_defaults", code, t)
+    DEFAULTS_FAILED
+}
+
+/// The name the server's certificate has to have: the settings' own, or the host's. With `skip_common_name` any name does.
+@inline(always)
+priv fn set_name(host: u32, host_bytes: u32, settings: u32, t: u32) -> i32 needs { std.Unsafe, Os, Ssl, Refusal, idf.Libc } {
+    if tls.flag(settings, config.SKIP_COMMON_NAME) {
+        let _ = Ssl.set_host(t, 0)
+        return idf.OK
+    }
+    let own = tls.get(settings, config.COMMON_NAME)
+    let name = if own != 0 { Os.duplicate(own, Os.length(own)) } else { Os.duplicate(host, host_bytes) }
+    if name == 0 { return idf.NO_MEM }
+    let code = Ssl.set_host(t, name)
+    if code != 0 { Refusal.note(c"mbedtls_ssl_set_hostname", code, t) }
+    idf.Libc.free(name)
+    if code == 0 { idf.OK } else { HOSTNAME_FAILED }
+}
+
+/// How the server proves itself. Only the first way the settings name is taken, in C's order. The mode mbedTLS starts a client with is already to
+/// insist, so one that names a shared key or a session alone still refuses a certificate nobody vouches for.
+@inline(always)
+priv fn set_proof(settings: u32, t: u32) -> i32 needs { std.Unsafe, Call, Place, Data, Os, Cert, Conf, Out, Refusal, idf.Log } {
+    let attach = tls.get(settings, config.BUNDLE_ATTACH)
+    if attach != 0 {
+        if sdkconfig.MBEDTLS_CERTIFICATE_BUNDLE == 0 {
+            error(c"use_crt_bundle configured but not enabled in menuconfig: Please enable MBEDTLS_CERTIFICATE_BUNDLE option")
+            return idf.INVALID_STATE
+        }
+        debug(c"Use certificate bundle")
+        Conf.set_verify(conf(t), VERIFY_REQUIRED)
+        let _ = Call.attach(attach.to_u64(), conf(t))
+        return idf.OK
+    }
+    if tls.flag(settings, config.USE_GLOBAL_CA) {
+        let ca = idf.load(Data.global_ca().raw().to_u32())
+        if ca == 0 {
+            error(c"global_cacert is NULL")
+            return idf.INVALID_STATE
+        }
+        require(t, ca)
+        return idf.OK
+    }
+    if tls.get(settings, config.CA) != 0 { return require_ca(settings, t) }
+    let psk = tls.get(settings, config.PSK)
+    if psk != 0 {
+        if sdkconfig.ESP_TLS_PSK_VERIFICATION == 0 {
+            error(c"psk_hint_key configured but not enabled in menuconfig: Please enable ESP_TLS_PSK_VERIFICATION option")
+            return idf.INVALID_STATE
+        }
+        debug(c"ssl psk authentication")
+        let hint = tls.get(psk, P_HINT)
+        let code = Conf.set_psk(conf(t), tls.get(psk, P_KEY), tls.get(psk, P_BYTES), hint, Os.length(hint))
+        if code == 0 { return idf.OK }
+        Refusal.note(c"mbedtls_ssl_conf_psk", code, t)
+        return PSK_FAILED
+    }
+    if HAS_SESSIONS && tls.get(settings, config.SESSION) != 0 {
+        debug(c"Reusing the saved client session")
+        return idf.OK
+    }
+    if sdkconfig.ESP_TLS_SKIP_SERVER_CERT_VERIFY != 0 {
+        Conf.set_verify(conf(t), VERIFY_NONE)
+        return idf.OK
+    }
+    error(c"No server verification option set in esp_tls_cfg_t structure. Check esp_tls API reference")
+    SETUP_FAILED
+}
+
+/// `set_client_config`, no `static` in C.
+@export("set_client_config")
+pub fn set_client(host: u32, host_bytes: u32, settings: u32, t: u32) -> i32 {
+    provide { std.Unsafe, Place, Data, Os, Cert, Conf, Random, Ssl, Out, Refusal, idf.Libc, idf.Log } {
+        idf.check(settings != 0, c"esp_tls_mbedtls.c", 693, c"set_client_config", c"cfg != NULL")
+        idf.check(t != 0, c"esp_tls_mbedtls.c", 694, c"set_client_config", c"tls != NULL")
+        let code = set_name(host, host_bytes, settings, t)
+        if code != idf.OK { return code }
+        code = set_defaults(t, 0)
+        if code != idf.OK { return code }
+        if sdkconfig.MBEDTLS_SSL_RENEGOTIATION != 0 { Conf.set_renegotiation(conf(t), 1) }
+        let protocols = tls.get(settings, config.ALPN)
+        if protocols != 0 {
+            if sdkconfig.MBEDTLS_SSL_ALPN == 0 {
+                error(c"alpn_protos configured but not enabled in menuconfig: Please enable MBEDTLS_SSL_ALPN option")
+                return idf.INVALID_STATE
+            }
+            code = Conf.set_alpn(conf(t), protocols)
+            if code != 0 {
+                Refusal.note(c"mbedtls_ssl_conf_alpn_protocols", code, t)
+                return ALPN_FAILED
+            }
+        }
+        if HAS_SESSIONS {
+            debug(c"Enabling client-side tls session ticket support")
+            Conf.set_tickets(conf(t), 1)
+            Conf.set_renegotiation(conf(t), 1)
+        }
+        code = provide { Call } { set_proof(settings, t) }
+        if code != idf.OK { return code }
+
+        // What the server gets to see of this end.
+        let (cert, key) = (tls.get(settings, config.CERT), tls.get(settings, config.KEY))
+        if tls.flag(settings, config.USE_SECURE_ELEMENT) {
+            error(c"Please enable secure element support for ESP-TLS in menuconfig")
+            return FAIL
+        }
+        if tls.get(settings, config.DS_DATA) != 0 {
+            error(c"Please enable the DS peripheral support for the ESP-TLS in menuconfig. (only supported for the ESP32-S2 chip)")
+            return FAIL
+        }
+        if tls.flag(settings, config.USE_ECDSA) {
+            error(c"Please enable the support for signing using ECDSA peripheral in menuconfig.")
+            return FAIL
+        }
+        if cert != 0 && key != 0 {
+            code = set_own(settings, t)
+            if code != idf.OK {
+                error(c"Failed to set client pki context")
+                return code
+            }
+        } else if cert != 0 || key != 0 {
+            error(c"You have to provide both clientcert_buf and clientkey_buf for mutual authentication")
+            return idf.INVALID_STATE
+        }
+        let ciphers = tls.get(settings, config.CIPHERS)
+        if ciphers != 0 && idf.load(ciphers) != 0 {
+            debug(c"Set the ciphersuites list")
+            Conf.set_ciphers(conf(t), ciphers)
+        }
+        idf.OK
+    }
+}
+
+/// `set_server_config`. A server asks for a client's certificate only when it has a CA to check it by.
+@export("blood_tls_set_server")
+pub fn set_server(settings: u32, t: u32) -> i32 {
+    provide { std.Unsafe, Place, Cert, Conf, Random, Out, Refusal, Ticket, idf.Libc, idf.Log } {
+        idf.check(settings != 0, c"esp_tls_mbedtls.c", 560, c"set_server_config", c"cfg != NULL")
+        idf.check(t != 0, c"esp_tls_mbedtls.c", 561, c"set_server_config", c"tls != NULL")
+        let code = set_defaults(t, 1)
+        if code != idf.OK { return code }
+        idf.store(at(conf(t), Place.user()), tls.get(settings, S_USER))
+        if sdkconfig.MBEDTLS_SSL_ALPN != 0 && tls.get(settings, config.ALPN) != 0 { let _ = Conf.set_alpn(conf(t), tls.get(settings, config.ALPN)) }
+        let select = if HAS_SELECT { tls.get(settings, S_SELECT) } else { 0 }
+        if select != 0 {
+            info(c"Initializing server side cert selection cb")
+            idf.store(at(conf(t), Place.select()), select)
+        }
+        if tls.get(settings, config.CA) != 0 {
+            code = require_ca(settings, t)
+            if code != idf.OK { return code }
+        } else { Conf.set_verify(conf(t), if sdkconfig.ESP_TLS_SERVER_MIN_AUTH_MODE_OPTIONAL != 0 { VERIFY_OPTIONAL } else { VERIFY_NONE }) }
+
+        if tls.flag(settings, S_SECURE_ELEMENT) {
+            error(c"Please enable secure element support for ESP-TLS in menuconfig")
+            return FAIL
+        }
+        if tls.flag(settings, config.USE_ECDSA) {
+            error(c"Please enable the support for signing using ECDSA peripheral in menuconfig.")
+            return FAIL
+        }
+        if tls.get(settings, config.CERT) == 0 || tls.get(settings, config.KEY) == 0 {
+            if select != 0 {
+                debug(c"Missing server cert and/or key, but cert selection cb is defined.")
+                return idf.OK
+            }
+            error(if HAS_SELECT { c"No cert select cb is defined" } else { c"Missing server certificate and/or key" })
+            return idf.INVALID_STATE
+        }
+        code = set_own(settings, t)
+        if code != idf.OK {
+            error(c"Failed to set server pki context")
+            return code
+        }
+        if HAS_TICKETS && tls.get(settings, S_TICKETS) != 0 {
+            debug(c"Enabling server-side tls session ticket support")
+            Conf.set_ticket_calls(conf(t), Ticket.writer().raw().to_u32(), Ticket.parser().raw().to_u32(), at(tls.get(settings, S_TICKETS), Place.ticket_keys()))
+        }
+        idf.OK
+    }
+}
+
+// The handshake, and what comes after.
+
+/// Whether the settings check the server by a certificate, which may be why the handshake failed.
+@inline(never)
+priv fn tells_by_certificate(settings: u32) -> bool needs { std.Unsafe } { tls.get(settings, config.BUNDLE_ATTACH) != 0 || tls.get(settings, config.CA) != 0 || tls.flag(settings, config.USE_GLOBAL_CA) }
+/// Notes a handshake that failed. Nothing but 0 from mbedTLS and its two ways to say "not yet" is anything else.
+@inline(never)
+priv fn note_failure(code: i32, t: u32) needs { std.Unsafe, Refusal, tls.At, tls.Errors } {
+    Refusal.note(c"mbedtls_ssl_handshake", code, t)
+    tls.capture(t, tls.ESP, HANDSHAKE_FAILED)
+}
+
+@inline(never) @overflow(wrap)
+priv fn note_session(code: i32) -> i32 needs { Out, idf.Log } {
+    if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s:  mbedtls_ssl_conf_session returned -0x%04X\u{1b}[0m\n" } else { c"E (%lu) %s:  mbedtls_ssl_conf_session returned -0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", 0 - code) }
+    -1
+}
+
+/// `esp_mbedtls_handshake`: 1 once mbedTLS has accepted the server, 0 while it waits for more, and -1 for a refusal.
+@export("esp_mbedtls_handshake")
+@overflow(wrap)
+pub fn handshake(t: u32, settings: u32) -> i32 {
+    provide { std.Unsafe, Own, Out, Ssl, Session, Refusal, idf.Log, tls.At, tls.Errors } {
+        if HAS_SESSIONS && tls.get(settings, config.SESSION) != 0 {
+            debug(c"Reusing the already saved client session context")
+            let code = Session.set(t, tls.get(settings, config.SESSION))
+            if code != 0 { return note_session(code) }
+        }
+        let code = Ssl.handshake(t)
+        if code == 0 {
+            tls.set(tls.tail(t), tls.STATE, tls.DONE)
+            return 1
+        }
+        if is_waiting(code) { return 0 }
+        note_failure(code, t)
+        if tells_by_certificate(settings) { Own.check(t) }
+        tls.set(tls.tail(t), tls.STATE, tls.FAILED)
+        -1
+    }
+}
+
+/// Says in the log and in the connection's errors what was wrong with the peer's certificate. A connection is refused already by then.
+@export("esp_mbedtls_verify_certificate")
+pub fn check(t: u32) {
+    provide { std.Unsafe, Data, Cert, Out, Ssl, idf.Log, tls.At, tls.Errors } {
+        let flags = Ssl.verdict(t)
+        if flags == 0 {
+            info(c"Certificate verified.")
+            return
+        }
+        info(c"Failed to verify peer certificate!")
+        tls.capture(t, tls.CERT_FLAGS, flags)
+        if EXPLAINS && DEBUG {
+            let text = Data.error_text().raw().to_u32()
+            idf.store_u8(text, 0)
+            let _ = Cert.explain(text, ERROR_TEXT_BYTES, c"  ! ", flags)
+            Out.three(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: verification info: %s\u{1b}[0m\n" } else { c"D (%lu) %s: verification info: %s\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", text, 0, 0)
+        }
+    }
+}
+
+/// `esp_mbedtls_read`: how many bytes, 0 when the peer has closed the connection in order, or a negative error.
+@export("esp_mbedtls_read")
+@overflow(wrap)
+pub fn read(t: u32, data: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Place, Data, Os, Out, Ssl, idf.Log, tls.At, tls.Errors } {
+        let n = Ssl.read(t, data, bytes)
+        if HAS_1_3 && sdkconfig.MBEDTLS_CLIENT_SSL_SESSION_TICKETS != 0 && idf.load(at(t, Place.ssl_version())) == VERSION_1_3 {
+            while n == NEW_TICKET || idf.load(at(t, Place.ssl_state())) == TICKET_STATE {
+                debug(c"got session ticket in TLS 1.3 connection, retry read")
+                n = Ssl.read(t, data, bytes)
+            }
+        }
+        if n >= 0 || is_waiting(n) { return n }
+        if n == PEER_CLOSED { return 0 }
+        tls.capture(t, tls.MBEDTLS, 0 - n)
+        if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: read error :-0x%04X\u{1b}[0m\n" } else { c"E (%lu) %s: read error :-0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", 0 - n) }
+        explain(n)
+        n
+    }
+}
+
+/// What [[write]] answers when mbedTLS took nothing: how much it took before, or why. Out of line, so that nothing is kept on the stack for it while mbedTLS
+/// runs, which is deep.
+@inline(never) @overflow(wrap)
+priv fn stopped(code: i32, t: u32, written: u32) -> i32 needs { std.Unsafe, Data, Os, Out, idf.Log, tls.At, tls.Errors } {
+    if code == 0 || is_waiting(code) {
+        if DEBUG { Out.three(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: mbedtls_ssl_write() returned -0x%04X, already written %lu, exiting...\u{1b}[0m\n" } else { c"D (%lu) %s: mbedtls_ssl_write() returned -0x%04X, already written %lu, exiting...\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", (0 - code).to_u32(), written, 0) }
+        explain(code)
+        return if written > 0 { written.to_i32() } else { code }
+    }
+    tls.capture(t, tls.MBEDTLS, 0 - code)
+    tls.capture(t, tls.ESP, WRITE_FAILED)
+    if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: write error :-0x%04X\u{1b}[0m\n" } else { c"E (%lu) %s: write error :-0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", 0 - code) }
+    explain(code)
+    code
+}
+
+/// `esp_mbedtls_write`: how many bytes went out, a record's worth at a time, or a negative error.
+@export("esp_mbedtls_write")
+@overflow(wrap)
+pub fn write(t: u32, data: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Place, Data, Os, Out, Ssl, idf.Log, tls.At, tls.Errors } {
+        let (next, left) = (data, bytes)
+        while left != 0 {
+            let most = Place.record_most().raw().to_u32()
+            if DEBUG && bytes > most { Out.three(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: Fragmenting data of excessive size :%lu, offset: %lu, size %lu\u{1b}[0m\n" } else { c"D (%lu) %s: Fragmenting data of excessive size :%lu, offset: %lu, size %lu\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", bytes, bytes - left, if left > most { most } else { left }) }
+            let n = Ssl.write(t, next, if left > most { most } else { left })
+            if n <= 0 { return stopped(n, t, bytes - left) }
+            next += n.to_u32()
+            left -= n.to_u32()
+        }
+        bytes.to_i32()
+    }
+}
+
+@export("esp_mbedtls_get_bytes_avail")
+pub fn available(t: u32) -> i32 {
+    provide { Ssl, idf.Log } {
+        if t == 0 {
+            error(c"empty arg passed to esp_tls_get_bytes_avail()")
+            return FAIL
+        }
+        Ssl.available(t)
+    }
+}
+@export("esp_mbedtls_get_ssl_context")
+pub fn context(t: u32) -> u32 {
+    provide { idf.Log } {
+        if t == 0 { error(c"Invalid arguments") }
+        t
+    }
+}
+@export("esp_mbedtls_get_ciphersuites_list")
+pub fn ciphers() -> u32 { provide { Ssl } { Ssl.ciphers() } }
+
+// A connection's end.
+
+/// `esp_mbedtls_conn_delete`. Closing mbedTLS's socket closes the connection's, which is the same one.
+@export("esp_mbedtls_conn_delete")
+pub fn delete(t: u32) {
+    provide { std.Unsafe, Net, Own, tls.At } {
+        if t == 0 { return }
+        Own.cleanup(t)
+        if tls.flag(tls.tail(t), tls.IS_TLS) && idf.load_i32(tls.server_fd(t)) != -1 {
+            Net.free(tls.server_fd(t))
+            idf.store_i32(tls.tail(t), -1)
+        }
+    }
+}
+
+/// Frees what mbedTLS has in a connection. The global store is not the connection's to free.
+@export("esp_mbedtls_cleanup")
+pub fn cleanup(t: u32) {
+    provide { std.Unsafe, Place, Data, Cert, Conf, Random, Ssl } {
+        if t == 0 { return }
+        let used = idf.load(at(t, Place.ca_used()))
+        if used != idf.load(Data.global_ca().raw().to_u32()) { Cert.free(used) }
+        idf.store(at(t, Place.ca_used()), 0)
+        Cert.free(at(t, Place.ca()))
+        Cert.free(at(t, Place.cert()))
+        Cert.free_key(at(t, Place.key()))
+        Random.free_entropy(at(t, Place.entropy()))
+        Conf.free(conf(t))
+        Random.free(random(t))
+        Ssl.free(t)
+    }
+}
+
+// A server.
+
+/// `esp_mbedtls_server_session_create`: 0 once a client has connected, -1, or mbedTLS's error.
+@export("esp_mbedtls_server_session_create")
+pub fn serve(settings: u32, fd: i32, t: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own, Out, Ssl, Refusal, idf.Log, tls.At, tls.Errors } {
+        if t == 0 || settings == 0 { return -1 }
+        tls.set(tls.tail(t), tls.ROLE, SERVER)
+        tls.set_signed(tls.tail(t), tls.SOCKET, fd)
+        let code = Own.new(0, 0, settings, t, Data.server_params().raw().to_u32())
+        if code != idf.OK {
+            error_named(c"E (%lu) %s: create_ssl_handle failed, returned [0x%04X] (%s)\n", c"\u{1b}[0;31mE (%lu) %s: create_ssl_handle failed, returned [0x%04X] (%s)\u{1b}[0m\n", code)
+            tls.capture(t, tls.ESP, code)
+            tls.set(tls.tail(t), tls.STATE, tls.FAILED)
+            return -1
+        }
+        tls.set(tls.tail(t), tls.READ, Own.read().raw().to_u32())
+        tls.set(tls.tail(t), tls.WRITE, Own.write().raw().to_u32())
+        while true {
+            let code = Ssl.handshake(t)
+            if code == 0 { return 0 }
+            if !is_waiting(code) {
+                note_failure(code, t)
+                tls.set(tls.tail(t), tls.STATE, tls.FAILED)
+                return code
+            }
+        }
+        0
+    }
+}
+@export("esp_mbedtls_server_session_delete")
+pub fn stop_serving(t: u32) {
+    provide { std.Unsafe, Own, idf.Libc, tls.At, tls.Errors } {
+        if t == 0 { return }
+        Own.cleanup(t)
+        tls.Errors.free(tls.get(tls.tail(t), tls.ERRORS))
+        idf.Libc.free(t)
+    }
+}
+
+// The global store.
+
+@export("esp_mbedtls_get_global_ca_store")
+pub fn ca_store() -> u32 { provide { std.Unsafe, Data } { idf.load(Data.global_ca().raw().to_u32()) } }
+
+@export("esp_mbedtls_init_global_ca_store")
+pub fn new_ca_store() -> i32 {
+    provide { std.Unsafe, Place, Data, Cert, idf.Libc, idf.Log } {
+        let store = Data.global_ca().raw().to_u32()
+        if idf.load(store) != 0 { return idf.OK }
+        let ca = idf.Libc.calloc_r(0, 1, Place.cert_bytes().raw().to_u32())
+        idf.store(store, ca)
+        if ca == 0 {
+            error(c"global_cacert not allocated")
+            return idf.NO_MEM
+        }
+        Cert.init(ca)
+        idf.OK
+    }
+}
+
+/// Adds certificates to the store. When none of them can be read the whole store goes.
+@export("esp_mbedtls_set_global_ca_store")
+pub fn set_ca_store(pem: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Cert, Own, Out, Refusal, idf.Log } {
+        if sdkconfig.MBEDTLS_DYNAMIC_FREE_CA_CERT != 0 {
+            error(c"Please disable dynamic freeing of ca cert in mbedtls (CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT)\n in order to use the global ca_store")
+            return FAIL
+        }
+        if pem == 0 {
+            error(c"cacert_pem_buf is null")
+            return idf.INVALID_ARG
+        }
+        let code = Own.new_ca_store()
+        if code != idf.OK { return code }
+        code = Cert.parse(idf.load(Data.global_ca().raw().to_u32()), pem, bytes)
+        if code < 0 {
+            Refusal.note(c"mbedtls_x509_crt_parse of global CA cert", code, 0)
+            Own.free_ca_store()
+            return FAIL
+        }
+        if code == 0 { return idf.OK }
+        if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: mbedtls_x509_crt_parse was partly successful. No. of failed certificates: %d\u{1b}[0m\n" } else { c"E (%lu) %s: mbedtls_x509_crt_parse was partly successful. No. of failed certificates: %d\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", code) }
+        PARTLY_OK
+    }
+}
+
+@export("esp_mbedtls_free_global_ca_store")
+pub fn free_ca_store() {
+    provide { std.Unsafe, Data, Cert, idf.Libc } {
+        let store = Data.global_ca().raw().to_u32()
+        let ca = idf.load(store)
+        if ca == 0 { return }
+        Cert.free(ca)
+        idf.Libc.free(ca)
+        idf.store(store, 0)
+    }
+}
+
+// Sessions taken up again.
+
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS`: a copy of a connection's session, or 0.
+@export("esp_mbedtls_get_client_session")
+pub fn session(t: u32) -> u32 {
+    provide { Place, Data, Os, Out, Session, idf.Libc, idf.Log } {
+        if t == 0 {
+            error(c"esp_tls session context cannot be NULL")
+            return 0
+        }
+        let session = idf.Libc.calloc_r(0, 1, Place.session_bytes().raw().to_u32())
+        if session == 0 {
+            error(c"Failed to allocate memory for client session ctx")
+            return 0
+        }
+        let code = Session.get(t, session)
+        if code == 0 { return session }
+        error(c"Error in obtaining the client ssl session")
+        explain(code)
+        idf.Libc.free(session)
+        0
+    }
+}
+@export("esp_mbedtls_free_client_session")
+pub fn free_session(session: u32) {
+    provide { Session, idf.Libc } {
+        if session == 0 { return }
+        Session.free(session)
+        idf.Libc.free(session)
+    }
+}
+
+/// `CONFIG_ESP_TLS_SERVER_SESSION_TICKETS`: the keys a server seals its tickets with.
+@export("esp_mbedtls_server_session_ticket_ctx_init")
+pub fn new_tickets(context: u32) -> i32 {
+    provide { Place, Own, Random, Refusal, Ticket } {
+        if context == 0 { return idf.INVALID_ARG }
+        let (random, entropy, keys) = (at(context, Place.ticket_random()), at(context, Place.ticket_entropy()), at(context, Place.ticket_keys()))
+        Random.init(random)
+        Random.init_entropy(entropy)
+        Ticket.init(keys)
+        let code = Random.seed(random, Random.gather().raw().to_u32(), entropy, 0, 0)
+        if code != 0 {
+            Refusal.note(c"mbedtls_ctr_drbg_seed", code, 0)
+            Own.free_tickets(context)
+            return SEED_FAILED
+        }
+        code = Ticket.setup(keys, Random.draw().raw().to_u32(), random, AES_256_GCM, sdkconfig.ESP_TLS_SERVER_SESSION_TICKET_TIMEOUT)
+        if code != 0 {
+            Refusal.note(c"mbedtls_ssl_ticket_setup", code, 0)
+            Own.free_tickets(context)
+            return TICKETS_FAILED
+        }
+        idf.OK
+    }
+}
+/// C calls `mbedtls_ctr_drbg_init` here, not `_free`, and so does this: it forgets the generator's state without wiping it.
+@export("esp_mbedtls_server_session_ticket_ctx_free")
+pub fn free_tickets(context: u32) {
+    provide { Place, Random, Ticket } {
+        if context == 0 { return }
+        Ticket.free(at(context, Place.ticket_keys()))
+        Random.init(at(context, Place.ticket_random()))
+        Random.free_entropy(at(context, Place.ticket_entropy()))
+    }
+}
+@export("esp_mbedtls_server_session_ticket_write")
+@overflow(wrap)
+pub fn write_ticket(keys: u32, session: u32, start: u32, end: u32, bytes: u32, seconds: u32) -> i32 {
+    provide { Data, Os, Out, Ticket, idf.Log } {
+        let code = Ticket.write(keys, session, start, end, bytes, seconds)
+        if code != 0 && sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 {
+            if ERROR { Out.number(idf.ERROR, c"esp-tls-mbedtls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Writing session ticket resulted in error code -0x%04X\u{1b}[0m\n" } else { c"E (%lu) %s: Writing session ticket resulted in error code -0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", 0 - code) }
+            explain(code)
+        }
+        code
+    }
+}
+@export("esp_mbedtls_server_session_ticket_parse")
+@overflow(wrap)
+pub fn parse_ticket(keys: u32, session: u32, data: u32, bytes: u32) -> i32 {
+    provide { Data, Os, Out, Ticket, idf.Log } {
+        let code = Ticket.parse(keys, session, data, bytes)
+        if code != 0 && sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0 {
+            if DEBUG { Out.number(idf.DEBUG, c"esp-tls-mbedtls", if COLORS { c"D (%lu) %s: Parsing session ticket resulted in error code -0x%04X\u{1b}[0m\n" } else { c"D (%lu) %s: Parsing session ticket resulted in error code -0x%04X\n" }, idf.Log.timestamp(), c"esp-tls-mbedtls", 0 - code) }
+            explain(code)
+        }
+        code
+    }
+}
+
+pub fn root() {}

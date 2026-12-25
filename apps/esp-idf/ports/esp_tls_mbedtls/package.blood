@@ -1,0 +1,2 @@
+/// `components/esp-tls/esp_tls_mbedtls.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_tls_mbedtls", entry: "esp_tls_mbedtls.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
