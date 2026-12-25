@@ -1,0 +1,2 @@
+/// `components/esp_mm/esp_cache.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_cache", entry: "esp_cache.root", ffi: Ffi { symbols: ["*", "@asm"] } }

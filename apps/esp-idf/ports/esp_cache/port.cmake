@@ -1,0 +1,5 @@
+if(CONFIG_APP_BUILD_TYPE_PURE_RAM_APP)
+    message(STATUS "Blood: an app in RAM has no cache to look after, so esp_cache stays out")
+else()
+    blood_replace(COMPONENT esp_mm OBJECT esp_cache SOURCES esp_cache.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
+endif()

@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_mm/esp_cache.c.
+
+/// Keeping the cache and memory the same, stopping the cache, and allocations that share no cache line: every function
+/// `components/esp_mm/esp_cache.c` exports. The ESP32's cache can't be written back by address, so one direction does
+/// nothing here.
+///
+/// It may be called with the flash cache off, and IDF's own `linker.lf` keeps the whole file in RAM, strings included.
+namespace esp_cache;
+
+/// `ESP_CACHE_MSYNC_FLAG_UNALIGNED`, `_DIR_C2M`, `_DIR_M2C`, `_TYPE_DATA` and `_TYPE_INST`.
+priv const UNALIGNED: u32 = 1 << 1
+priv const TO_MEMORY: u32 = 1 << 2
+priv const TO_CACHE: u32 = 1 << 3
+priv const OF_DATA: u32 = 1 << 4
+priv const OF_CODE: u32 = 1 << 5
+
+/// `CACHE_LL_LEVEL_INT_MEM` and `_EXT_MEM`, `CACHE_TYPE_DATA`, `_INSTRUCTION` and `_ALL`.
+priv const INTERNAL_LEVEL: u32 = 0
+priv const EXTERNAL_LEVEL: u32 = 1
+priv const DATA: u32 = 0
+priv const CODE: u32 = 1
+priv const ALL: u32 = 2
+
+/// `MALLOC_CAP_DMA`, `_SPIRAM` and `_INTERNAL`.
+priv const CAP_DMA: u32 = 1 << 3
+priv const CAP_EXTERNAL: u32 = 1 << 10
+priv const CAP_INTERNAL: u32 = 1 << 11
+
+priv const FAIL: i32 = -1
+
+priv extern service Hal {
+    @c_static("blood_cache_mux", init: [0xB33FFFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    fn place(address: u32, bytes: u32, mut level: u32, mut id: u32) -> bool = "cache_hal_vaddr_to_cache_level_id";
+    fn line_bytes(level: u32, kind: u32) -> u32 = "cache_hal_get_cache_line_size";
+    fn invalidate(address: u32, bytes: u32) -> bool = "cache_hal_invalidate_addr";
+    fn suspend(level: u32, kind: u32) = "cache_hal_suspend";
+    fn resume(level: u32, kind: u32) = "cache_hal_resume";
+    fn alloc(alignment: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_aligned_alloc";
+    /// C's `%`, which leaves division by zero to the CPU.
+    @asm("remu %0, %1, %2") fn remainder(a: u32, b: u32) -> u32;
+}
+
+priv extern service Out {
+    fn unaligned(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, func: std.ffi.CStr, line: i32, address: u32, bytes: u32, cache_line: u32) = "esp_rom_printf";
+}
+
+/// `ESP_RETURN_ON_FALSE_ISR`.
+/// In line at each place, as gcc has it: the texts are literals then, and no check for a null brings in Blood's panic.
+@inline(always)
+priv fn refuse(func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && idf.early_on() {
+        idf.Early.check(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"cache", func, line, text)
+    }
+    idf.INVALID_ARG
+}
+
+@export("esp_cache_msync")
+@overflow(wrap)
+pub fn sync(address: u32, bytes: u32, flags: u32) -> i32 {
+    provide { std.Unsafe, Hal, Out, idf.Rtos, idf.Libc, idf.Log, idf.Early } {
+        if address == 0 { return refuse(c"esp_cache_msync", 87, c"null pointer") }
+        let end = address + bytes
+        if idf.early_on_at(idf.VERBOSE) {
+            idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: addr_end: 0x%lx\u{1b}[0m\n" } else { c"V (%lu) %s: addr_end: 0x%lx\n" }, idf.Log.timestamp(), c"cache", end)
+        }
+        if end < address { return refuse(c"esp_cache_msync", 92, c"wrong size, total size overflow") }
+        if flags & (TO_MEMORY | TO_CACHE) == TO_MEMORY | TO_CACHE || flags & (OF_DATA | OF_CODE) == OF_DATA | OF_CODE {
+            return refuse(c"esp_cache_msync", 96, c"both C2M and M2C directions, or both data and instruction type are selected, you should only select one direction or one type")
+        }
+        let level: u32 = 0
+        let id: u32 = 0
+        if !Hal.place(address, bytes, mut level, mut id) { return refuse(c"esp_cache_msync", 103, c"invalid addr or null pointer") }
+        let line = Hal.line_bytes(level, if flags & OF_CODE != 0 { CODE } else { DATA })
+        if flags & UNALIGNED == 0 && (Hal.remainder(address, line) != 0 || Hal.remainder(bytes, line) != 0) {
+            if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && idf.early_on() {
+                let format = if sdkconfig.LOG_COLORS != 0 {
+                    c"\u{1b}[0;31mE (%lu) %s: %s(%d): start address: 0x%lx, or the size: 0x%lx is(are) not aligned with cache line size (0x%lx)B\u{1b}[0m\n"
+                } else {
+                    c"E (%lu) %s: %s(%d): start address: 0x%lx, or the size: 0x%lx is(are) not aligned with cache line size (0x%lx)B\n"
+                }
+                Out.unaligned(format, idf.Log.timestamp(), c"cache", c"esp_cache_msync", 112, address, bytes, line)
+            }
+            return idf.INVALID_ARG
+        }
+        if flags & TO_CACHE != 0 {
+            idf.early_verbose(c"cache", c"M2C DIR")
+            if flags & UNALIGNED != 0 { return refuse(c"esp_cache_msync", 120, c"M2C direction doesn't allow ESP_CACHE_MSYNC_FLAG_UNALIGNED") }
+            idf.enter(mux())
+            let valid = Hal.invalidate(address, bytes)
+            idf.exit(mux())
+            idf.check(valid, c"esp_cache.c", 127, c"esp_cache_msync", c"valid")
+        } else {
+            idf.early_verbose(c"cache", c"C2M DIR")
+            if flags & OF_CODE != 0 { return refuse(c"esp_cache_msync", 131, c"C2M direction doesn't support instruction type") }
+        }
+        idf.OK
+    }
+}
+
+@inline
+priv fn mux() -> u32 needs { Hal } { Hal.mux().raw().to_u32() }
+
+@export("esp_cache_suspend_ext_mem_cache")
+pub fn suspend() { provide { Hal } { Hal.suspend(EXTERNAL_LEVEL, ALL) } }
+@export("esp_cache_resume_ext_mem_cache")
+pub fn resume() { provide { Hal } { Hal.resume(EXTERNAL_LEVEL, ALL) } }
+
+/// The level of the cache that memory with these capabilities is behind.
+@inline
+priv fn level_of(caps: u32) -> u32 { if caps & CAP_EXTERNAL != 0 { EXTERNAL_LEVEL } else { INTERNAL_LEVEL } }
+
+/// `esp_cache_aligned_malloc_internal`: whole cache lines, or words where there is no cache.
+@inline(never) @overflow(wrap)
+priv fn allocate(bytes: u32, caps: u32, out: u32, actual: u32) -> i32 needs { std.Unsafe, Hal, idf.Log, idf.Early } {
+    if out == 0 { return refuse(c"esp_cache_aligned_malloc_internal", 191, c"null pointer") }
+    if caps & (CAP_EXTERNAL | CAP_INTERNAL | CAP_DMA) == 0 { return refuse(c"esp_cache_aligned_malloc_internal", 193, c"not supported cap matches") }
+    let line = Hal.line_bytes(level_of(caps), DATA)
+    if line == 0 { line = 4 }
+    let whole = bytes + line - 1 & ~(line - 1)
+    let p = Hal.alloc(line, whole, caps)
+    if p == 0 { return idf.NO_MEM }
+    idf.store(out, p)
+    if actual != 0 { idf.store(actual, whole) }
+    idf.OK
+}
+
+@export("esp_cache_aligned_malloc")
+pub fn aligned_malloc(bytes: u32, caps: u32, out: u32, actual: u32) -> i32 {
+    provide { std.Unsafe, Hal, idf.Log, idf.Early } { allocate(bytes, caps, out, actual) }
+}
+
+/// Tries each of the `n` sets of capabilities that follow, in turn.
+@export("esp_cache_aligned_malloc_prefer", variadic: true)
+@overflow(wrap)
+pub fn aligned_malloc_prefer(bytes: u32, out: u32, actual: u32, n: u32, mut choices: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, Hal, idf.Log, idf.Early } {
+        if out == 0 { return refuse(c"esp_cache_aligned_malloc_prefer", 231, c"null pointer") }
+        idf.store(out, 0)
+        let code = FAIL
+        let left = n
+        while left != 0 && code != idf.OK {
+            code = allocate(bytes, choices.next_u32(), out, actual)
+            left -= 1
+        }
+        code
+    }
+}
+
+/// `__builtin_mul_overflow`, by the whole product.
+@inline @overflow(wrap)
+priv fn product(n: u32, bytes: u32) -> u64 { n.to_u64() * bytes.to_u64() }
+
+@export("esp_cache_aligned_calloc")
+@overflow(wrap)
+pub fn aligned_calloc(n: u32, bytes: u32, caps: u32, out: u32, actual: u32) -> i32 {
+    provide { std.Unsafe, Hal, idf.Libc, idf.Log, idf.Early } {
+        if out == 0 { return refuse(c"esp_cache_aligned_calloc", 253, c"null pointer") }
+        let all = product(n, bytes)
+        if all >> 32 != 0 { return refuse(c"esp_cache_aligned_calloc", 260, c"wrong size, total size overflow") }
+        let code = allocate(all.to_u32(), caps, out, actual)
+        if code == idf.OK { let _ = idf.Libc.fill(idf.load(out), 0, all.to_u32()) }
+        code
+    }
+}
+
+@export("esp_cache_aligned_calloc_prefer", variadic: true)
+@overflow(wrap)
+pub fn aligned_calloc_prefer(n: u32, bytes: u32, out: u32, actual: u32, count: u32, mut choices: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, Hal, idf.Libc, idf.Log, idf.Early } {
+        if out == 0 { return refuse(c"esp_cache_aligned_calloc_prefer", 274, c"null pointer") }
+        idf.store(out, 0)
+        let all = product(n, bytes)
+        if all >> 32 != 0 { return refuse(c"esp_cache_aligned_calloc_prefer", 282, c"wrong size, total size overflow") }
+        let code = FAIL
+        let left = count
+        while left != 0 && code != idf.OK {
+            code = allocate(all.to_u32(), choices.next_u32(), out, actual)
+            left -= 1
+        }
+        if code == idf.OK { let _ = idf.Libc.fill(idf.load(out), 0, all.to_u32()) }
+        code
+    }
+}
+
+@export("esp_cache_get_alignment")
+pub fn get_alignment(caps: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Hal, idf.Log } {
+        if out == 0 {
+            if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                idf.Log.check(idf.ERROR, c"cache", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"cache", c"esp_cache_get_alignment", 307, c"null pointer")
+            }
+            return idf.INVALID_ARG
+        }
+        idf.store(out, Hal.line_bytes(level_of(caps), DATA))
+        idf.OK
+    }
+}
+
+pub fn root() {}
