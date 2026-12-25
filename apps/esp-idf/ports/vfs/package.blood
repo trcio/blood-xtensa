@@ -1,0 +1,2 @@
+/// `components/vfs/vfs.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "vfs", entry: "vfs.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

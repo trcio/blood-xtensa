@@ -1,0 +1,1160 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/vfs/vfs.c.
+
+/// The virtual file system: every function `components/vfs/vfs.c` exports. newlib's own names for them,
+/// `_open_r`, `select` and so on, are aliases `port.cmake` gives them.
+///
+/// Drivers register an entry each, with a path prefix and a table of functions. A call that names a file
+/// goes to the entry with the longest prefix the path has. A call on a descriptor goes to the entry the
+/// descriptor's row names, with the driver's own number for it. A driver may ask for a pointer of its own in
+/// front of the arguments.
+///
+/// `select` hands each driver the descriptors that are its own, and waits for any of them on one semaphore.
+/// Sockets, when some are asked for, bring theirs: then lwIP's `select` does the waiting and the other
+/// drivers wake that.
+namespace vfs;
+
+/// `vfs_entry_t`, by byte offset.
+priv const FLAGS: u32 = 0
+priv const OPS: u32 = 4
+priv const PREFIX: u32 = 8
+priv const PREFIX_LENGTH: u32 = 24
+priv const CONTEXT: u32 = 28
+priv const INDEX: u32 = 32
+priv const ENTRY_BYTES: u32 = 36
+/// `ESP_VFS_PATH_MAX`.
+priv const PREFIX_MAX: u32 = 15
+/// `LEN_PATH_PREFIX_IGNORED`: an entry no path leads to, which has descriptors only.
+priv const NO_PREFIX: u32 = 0xFFFF_FFFF
+
+/// `ESP_VFS_FLAG_CONTEXT_PTR`, `ESP_VFS_FLAG_READONLY_FS` and `ESP_VFS_FLAG_STATIC`.
+priv const WITH_CONTEXT: u32 = 2
+priv const READ_ONLY: u32 = 4
+priv const STATIC: u32 = 8
+
+/// `esp_vfs_fs_ops_t`: eleven functions, then a pointer to each group of functions the configuration has.
+priv const WRITE: u32 = 0
+priv const LSEEK: u32 = 4
+priv const READ: u32 = 8
+priv const PREAD: u32 = 12
+priv const PWRITE: u32 = 16
+priv const OPEN: u32 = 20
+priv const CLOSE: u32 = 24
+priv const FSTAT: u32 = 28
+priv const FCNTL: u32 = 32
+priv const IOCTL: u32 = 36
+priv const FSYNC: u32 = 40
+priv const DIR: u32 = 44
+priv const TERMIOS: u32 = DIR + 4 * sdkconfig.VFS_SUPPORT_DIR
+priv const SELECT: u32 = TERMIOS + 4 * sdkconfig.VFS_SUPPORT_TERMIOS
+priv const OPS_BYTES: u32 = SELECT + 4 * sdkconfig.VFS_SUPPORT_SELECT
+
+priv const HAS_DIR: bool = sdkconfig.VFS_SUPPORT_DIR != 0
+priv const HAS_TERMIOS: bool = sdkconfig.VFS_SUPPORT_TERMIOS != 0
+priv const HAS_SELECT: bool = sdkconfig.VFS_SUPPORT_SELECT != 0
+
+/// `esp_vfs_dir_ops_t`.
+priv const STAT: u32 = 0
+priv const LINK: u32 = 4
+priv const UNLINK: u32 = 8
+priv const RENAME: u32 = 12
+priv const OPENDIR: u32 = 16
+priv const READDIR: u32 = 20
+priv const READDIR_R: u32 = 24
+priv const TELLDIR: u32 = 28
+priv const SEEKDIR: u32 = 32
+priv const CLOSEDIR: u32 = 36
+priv const MKDIR: u32 = 40
+priv const RMDIR: u32 = 44
+priv const ACCESS: u32 = 48
+priv const TRUNCATE: u32 = 52
+priv const FTRUNCATE: u32 = 56
+priv const UTIME: u32 = 60
+priv const DIR_BYTES: u32 = 64
+
+/// `esp_vfs_termios_ops_t`.
+priv const TCSETATTR: u32 = 0
+priv const TCGETATTR: u32 = 4
+priv const TCDRAIN: u32 = 8
+priv const TCFLUSH: u32 = 12
+priv const TCFLOW: u32 = 16
+priv const TCGETSID: u32 = 20
+priv const TCSENDBREAK: u32 = 24
+priv const TERMIOS_BYTES: u32 = 28
+
+/// `esp_vfs_select_ops_t`.
+priv const START_SELECT: u32 = 0
+priv const SOCKET_SELECT: u32 = 4
+priv const STOP_SOCKET_SELECT: u32 = 8
+priv const STOP_SOCKET_SELECT_ISR: u32 = 12
+priv const SOCKET_SEMAPHORE: u32 = 16
+priv const END_SELECT: u32 = 20
+priv const SELECT_BYTES: u32 = 24
+
+/// `esp_vfs_t`, the older table: the flags, the same functions in groups that are not the newer one's, and no
+/// pointers. Its first eight functions are `esp_vfs_fs_ops_t`'s, then twelve of `esp_vfs_dir_ops_t`'s, three
+/// more of the first, and the last four of the second.
+priv const OLD_FIRST: u32 = 4
+priv const FIRST_BYTES: u32 = 32
+priv const OLD_DIR: u32 = 36
+priv const DIR_FIRST_BYTES: u32 = 48
+priv const OLD_REST: u32 = OLD_DIR + DIR_FIRST_BYTES * sdkconfig.VFS_SUPPORT_DIR
+priv const REST_BYTES: u32 = 12
+priv const OLD_DIR_REST: u32 = OLD_REST + REST_BYTES
+priv const DIR_REST_BYTES: u32 = 16
+priv const OLD_TERMIOS: u32 = OLD_DIR_REST + DIR_REST_BYTES * sdkconfig.VFS_SUPPORT_DIR
+priv const OLD_SELECT: u32 = OLD_TERMIOS + TERMIOS_BYTES * sdkconfig.VFS_SUPPORT_TERMIOS
+
+/// `CONFIG_VFS_MAX_COUNT`, and 1 without it, when nothing links this file's functions.
+priv const ENTRIES: u32 = if sdkconfig.VFS_MAX_COUNT != 0 { sdkconfig.VFS_MAX_COUNT } else { 1 }
+/// `MAX_FDS`, which is `FD_SETSIZE`.
+priv const FDS: u32 = 64
+/// `VFS_MALLOC_FLAGS`: `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT` when an interrupt may read the memory with the
+/// flash cache off.
+priv const CAPS: u32 = if sdkconfig.VFS_SELECT_IN_RAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+
+/// `fd_table_t`, three bytes: flags, the entry's index, and the driver's number for the descriptor.
+priv const FD_BYTES: u32 = 3
+priv const FD_INDEX: u32 = 1
+priv const FD_LOCAL: u32 = 2
+/// A descriptor of a driver that keeps it, a socket's. One closed while a `select` waits on it, which goes when
+/// that ends, and one that a `select` waits on.
+priv const PERMANENT: u32 = 1
+priv const PENDING_CLOSE: u32 = 2
+priv const PENDING_SELECT: u32 = 4
+/// The index of a free row.
+priv const NOBODY: u32 = 255
+
+/// Error numbers `idf` leaves out.
+priv const EINTR: i32 = 4
+priv const EXDEV: i32 = 18
+priv const EROFS: i32 = 30
+/// `O_ACCMODE` and `O_RDONLY`.
+priv const ACCESS_MODE: i32 = 3
+priv const READING: i32 = 0
+
+priv extern service Data {
+    /// `s_vfs`, each registered entry or null. Defined in `layout.c`, as its size depends on the configuration.
+    @c_symbol("blood_vfs_entries") fn entries() -> std.ffi.MutPtr<u32>;
+    /// `s_vfs_count`: one more than the highest index ever used.
+    @c_static("blood_vfs_count", init: [0]) fn count() -> std.ffi.MutPtr<u32>;
+    /// `s_fd_table`: 64 free rows, `{0, 255, 255}`.
+    @c_static("blood_vfs_fds", init: [0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FFFF, 0xFFFF_00FF])
+    fn fds() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_vfs_fds_lock", init: [0]) fn fds_lock() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Os {
+    fn malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn calloc(n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_calloc";
+    fn length(s: u32) -> u32 = "strlen";
+    fn copy_string(to: u32, from: u32) -> u32 = "strcpy";
+    fn compare(a: u32, b: u32, n: u32) -> i32 = "memcmp";
+    fn compare_string(a: u32, b: u32, n: u32) -> i32 = "strncmp";
+    fn lock(at: u32) = "_lock_acquire";
+    fn unlock(at: u32) = "_lock_release";
+    /// This task's `struct _reent`, whose first word is its `errno`.
+    fn reent() -> u32 = "__getreent";
+    fn error_name(code: i32) -> u32 = "esp_err_to_name";
+    fn queue(length: u32, size: u32, kind: u8) -> u32 = "xQueueGenericCreate";
+    fn give_from_isr(semaphore: u32, woken: u32) -> i32 = "xQueueGiveFromISR";
+}
+
+/// `fprintf`.
+priv extern service File {
+    fn text(file: u32, format: std.ffi.CStr) -> i32 = "fprintf";
+    fn descriptor(file: u32, format: std.ffi.CStr, ...prefix: u32, fd: u32, local: u32) -> i32 = "fprintf";
+    fn socket(file: u32, format: std.ffi.CStr, ...fd: u32, local: u32) -> i32 = "fprintf";
+    fn entry(file: u32, format: std.ffi.CStr, ...index: u32, prefix: u32, ops: u32) -> i32 = "fprintf";
+    fn no_entry(file: u32, format: std.ffi.CStr, ...index: u32, prefix: std.ffi.CStr, ops: u32) -> i32 = "fprintf";
+}
+
+/// This file's own functions, by their C names: a direct call would compile the body a second time.
+priv extern service Own {
+    fn register_common(path: u32, length: u32, ops: u32, context: u32, index: u32) -> i32 = "esp_vfs_register_common";
+    fn register_fd(id: i32, local: i32, permanent: u32, fd: u32) -> i32 = "esp_vfs_register_fd_with_local_fd";
+    fn unregister(id: i32) -> i32 = "esp_vfs_unregister_with_id";
+    fn entry_for(path: u32) -> u32 = "get_vfs_for_path";
+    fn seek_directory(dir: u32, to: i32) = "esp_vfs_seekdir";
+}
+
+/// A driver's function. The callers have checked it for null, or know as C does that it is there. Those
+/// of up to four arguments are all called with four: they are in registers, and one that takes fewer
+/// does not look at the rest.
+priv extern service Driver {
+    @indirect fn call(f: u64, a: u32, b: u32, c: u32, d: u32) -> i32;
+    @indirect fn call_with(f: u64, context: u32, a: u32, b: u32, c: u32, d: u32) -> i32;
+    @indirect fn ioctl(f: u64, fd: u32, command: i32, args: std.ffi.VaList) -> i32;
+    @indirect fn ioctl_with(f: u64, context: u32, fd: u32, command: i32, args: std.ffi.VaList) -> i32;
+    /// `esp_vfs_select_sem_t` goes by value, as its two words.
+    @indirect fn start_select(f: u64, n: i32, read: u32, write: u32, error: u32, is_local: u32, semaphore: u32, state: u32) -> i32;
+    @indirect fn end_select(f: u64, state: u32) -> i32;
+    @indirect fn socket_select(f: u64, n: i32, read: u32, write: u32, error: u32, timeout: u32) -> i32;
+    @indirect fn socket_semaphore(f: u64) -> u32;
+    @indirect fn stop_socket_select(f: u64, semaphore: u32);
+    @indirect fn stop_socket_select_isr(f: u64, semaphore: u32, woken: u32);
+}
+
+// Messages. `CONFIG_VFS_SUPPRESS_SELECT_DEBUG_OUTPUT`, which is on by default, turns off every message of the C
+// file, errors too.
+
+priv const TAG: std.ffi.CStr = c"vfs"
+priv const LOUDEST: u32 = if sdkconfig.VFS_SUPPRESS_SELECT_DEBUG_OUTPUT != 0 { 0 } else { sdkconfig.LOG_MAXIMUM_LEVEL }
+priv const DEBUGS: bool = LOUDEST >= idf.DEBUG
+/// `LOG_RESET_COLOR`, which ends every line, a debug one too.
+priv const END: std.ffi.CStr = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0m" } else { c"" }
+
+priv extern service Out {
+    fn text(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, end: std.ffi.CStr) = "esp_log_write";
+    fn one(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn four(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn registered(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, id: i32, local: i32, permanent: u32, fd: u32, name: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn named(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, name: std.ffi.CStr, end: std.ffi.CStr) = "esp_log_write";
+    fn moved(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, fd: u32, name: std.ffi.CStr, local: u32, index: u32, end: std.ffi.CStr) = "esp_log_write";
+    fn found(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, fd: u32, name: std.ffi.CStr, index: u32, end: std.ffi.CStr) = "esp_log_write";
+}
+
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } { if LOUDEST >= idf.ERROR { idf.log_error(TAG, text) } }
+
+/// `ESP_LOGD`, with a message's text whole and as many numbers as it has.
+@inline(always)
+priv fn debug(format: std.ffi.CStr) needs { idf.Log, Out } { if DEBUGS { Out.text(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, END) } }
+@inline(always)
+priv fn debug_one(format: std.ffi.CStr, a: u32) needs { idf.Log, Out } { if DEBUGS { Out.one(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, a, END) } }
+@inline(always)
+priv fn debug_two(format: std.ffi.CStr, a: u32, b: u32) needs { idf.Log, Out } { if DEBUGS { Out.two(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, a, b, END) } }
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// Sets this call's `errno`, and answers what most of these functions fail with.
+@inline(always)
+priv fn refuse(reent: u32, code: i32) -> i32 needs { std.Unsafe } {
+    idf.store_i32(reent, code)
+    -1
+}
+
+// Entries.
+
+@inline(always)
+priv fn count() -> u32 needs { std.Unsafe, Data } { idf.load(Data.count().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn slot(index: u32) -> u32 needs { Data } { Data.entries().raw().to_u32() + 4 * index }
+/// The entry of an index, or 0. A negative index is a high one here.
+@inline(always)
+priv fn entry_at(index: u32) -> u32 needs { std.Unsafe, Data } { if index < count() { idf.load(slot(index)) } else { 0 } }
+
+@export("get_vfs_for_index")
+pub fn entry_of_index(index: i32) -> u32 { provide { std.Unsafe, Data } { entry_at(index.to_u32()) } }
+
+/// A group's functions, or 0 when the driver has none.
+@inline(always)
+priv fn group(entry: u32, which: u32) -> u32 needs { std.Unsafe } { get(get(entry, OPS), which) }
+/// One function of a group, or 0.
+@inline(always)
+priv fn from_group(entry: u32, which: u32, op: u32) -> u32 needs { std.Unsafe } {
+    let ops = group(entry, which)
+    if ops == 0 { 0 } else { get(ops, op) }
+}
+
+/// `CHECK_AND_CALL`, once its caller has found the function to be there. Asking again keeps Blood from
+/// doing so, with a panic.
+@overflow(wrap)
+priv fn call(entry: u32, f: u32, a: u32, b: u32, c: u32, d: u32) -> i32 needs { Driver, std.Unsafe } {
+    if f == 0 { return -1 }
+    if get(entry, FLAGS) & WITH_CONTEXT != 0 { Driver.call_with(f.to_u64(), get(entry, CONTEXT), a, b, c, d) } else { Driver.call(f.to_u64(), a, b, c, d) }
+}
+
+/// `esp_minify_vfs` and the end of `esp_vfs_duplicate_fs_ops`: a table of its own for a driver, of its functions and
+/// the copies of its groups. Without memory, or when a group's copy is missing, it frees them and answers 0.
+@overflow(wrap)
+priv fn assemble(first: u32, rest: u32, dir: u32, termios: u32, select: u32, whole: bool) -> u32 needs { std.Unsafe, Os, idf.Libc } {
+    let ops = if whole { Os.malloc(OPS_BYTES, CAPS) } else { 0 }
+    if ops == 0 {
+        idf.Libc.free(dir)
+        idf.Libc.free(termios)
+        idf.Libc.free(select)
+        return 0
+    }
+    let _ = idf.Libc.copy(ops, first, FIRST_BYTES)
+    let _ = idf.Libc.copy(ops + FIRST_BYTES, rest, REST_BYTES)
+    if HAS_DIR { set(ops, DIR, dir) }
+    if HAS_TERMIOS { set(ops, TERMIOS, termios) }
+    if HAS_SELECT { set(ops, SELECT, select) }
+    ops
+}
+
+/// A copy of a group at `at`, `bytes` long, or 0. Whether that is as it should be: a driver may have no group,
+/// but one it has needs its copy.
+@derive(Copy)
+priv struct Group { at: u32, ok: bool }
+
+@inline(never)
+priv fn copy_group(at: u32, bytes: u32) -> Group needs { Os, idf.Libc } {
+    if at == 0 { return Group { at: 0, ok: true } }
+    let to = Os.malloc(bytes, CAPS)
+    if to != 0 { let _ = idf.Libc.copy(to, at, bytes) }
+    Group { at: to, ok: to != 0 }
+}
+
+/// Whether any function in `bytes` of an older table is there.
+@overflow(wrap)
+priv fn any(at: u32, bytes: u32) -> bool needs { std.Unsafe } {
+    let (word, end) = (at, at + bytes)
+    while word != end {
+        if idf.load(word) != 0 { return true }
+        word += 4
+    }
+    false
+}
+
+/// `esp_vfs_duplicate_fs_ops`.
+@overflow(wrap)
+priv fn duplicate(ops: u32) -> u32 needs { std.Unsafe, Os, idf.Libc } {
+    let none = Group { at: 0, ok: true }
+    let (dir, termios, select) = (none, none, none)
+    if HAS_DIR { dir = copy_group(get(ops, DIR), DIR_BYTES) }
+    if HAS_TERMIOS && dir.ok { termios = copy_group(get(ops, TERMIOS), TERMIOS_BYTES) }
+    if HAS_SELECT && dir.ok && termios.ok { select = copy_group(get(ops, SELECT), SELECT_BYTES) }
+    assemble(ops, ops + FIRST_BYTES, dir.at, termios.at, select.at, dir.ok && termios.ok && select.ok)
+}
+
+/// `esp_vfs_make_fs_ops`: the same, from the older table, with a group for each that has a function.
+@overflow(wrap)
+priv fn convert(old: u32) -> u32 needs { std.Unsafe, Os, idf.Libc } {
+    let none = Group { at: 0, ok: true }
+    let (dir, termios, select) = (none, none, none)
+    if HAS_DIR && (any(old + OLD_DIR, DIR_FIRST_BYTES) || any(old + OLD_DIR_REST, DIR_REST_BYTES)) {
+        // The two parts are not side by side: twelve functions, and four after another three. Those come along
+        // and are written over.
+        dir = copy_group(old + OLD_DIR, DIR_BYTES)
+        if dir.ok { let _ = idf.Libc.copy(dir.at + DIR_FIRST_BYTES, old + OLD_DIR_REST, DIR_REST_BYTES) }
+    }
+    if HAS_TERMIOS && dir.ok && any(old + OLD_TERMIOS, TERMIOS_BYTES) { termios = copy_group(old + OLD_TERMIOS, TERMIOS_BYTES) }
+    if HAS_SELECT && dir.ok && termios.ok && any(old + OLD_SELECT, SELECT_BYTES) { select = copy_group(old + OLD_SELECT, SELECT_BYTES) }
+    assemble(old + OLD_FIRST, old + OLD_REST, dir.at, termios.at, select.at, dir.ok && termios.ok && select.ok)
+}
+
+/// `esp_vfs_free_fs_ops`.
+priv fn free_ops(ops: u32) needs { std.Unsafe, idf.Libc } {
+    if HAS_TERMIOS { idf.Libc.free(get(ops, TERMIOS)) }
+    if HAS_DIR { idf.Libc.free(get(ops, DIR)) }
+    if HAS_SELECT { idf.Libc.free(get(ops, SELECT)) }
+    idf.Libc.free(ops)
+}
+
+/// `esp_vfs_register_fs_common`: makes an entry for a driver whose table stays where it is.
+@inline(never) @overflow(wrap)
+priv fn register_entry(path: u32, length: u32, ops: u32, flags: u32, context: u32, out: u32) -> i32 needs { std.Unsafe, Data, Os, idf.Libc, idf.Log } {
+    if ops == 0 {
+        error(c"VFS is NULL")
+        return idf.INVALID_ARG
+    }
+    if length != NO_PREFIX {
+        // "" is a prefix and "/" is not. A longer one starts with a slash and doesn't end with one.
+        if length == 1 || length > PREFIX_MAX { return idf.INVALID_ARG }
+        if length >= 2 && (idf.load_u8(path) != '/' || idf.load_u8(path + length - 1) == '/') { return idf.INVALID_ARG }
+    }
+    let index: u32 = 0
+    while index < ENTRIES && idf.load(slot(index)) != 0 { index += 1 }
+    if index == ENTRIES { return idf.NO_MEM }
+    if index == count() { idf.store(Data.count().raw().to_u32(), index + 1) }
+    let entry = Os.malloc(ENTRY_BYTES, CAPS)
+    if entry == 0 { return idf.NO_MEM }
+    idf.store(slot(index), entry)
+    if length != NO_PREFIX { let _ = Os.copy_string(entry + PREFIX, path) } else { let _ = idf.Libc.fill(entry + PREFIX, 0, PREFIX_MAX) }
+    set(entry, PREFIX_LENGTH, length)
+    set(entry, OPS, ops)
+    set(entry, CONTEXT, context)
+    set(entry, INDEX, index)
+    set(entry, FLAGS, flags)
+    if out != 0 { idf.store(out, index) }
+    idf.OK
+}
+
+/// Registers a table made for the driver here, and frees it again when that fails.
+@inline(always)
+priv fn register_own(path: u32, length: u32, ops: u32, flags: u32, context: u32, out: u32) -> i32 needs { std.Unsafe, Data, Os, idf.Libc, idf.Log } {
+    if ops == 0 { return idf.NO_MEM }
+    let code = register_entry(path, length, ops, flags, context, out)
+    if code != idf.OK { free_ops(ops) }
+    code
+}
+
+@export("esp_vfs_register_fs")
+pub fn register_fs(path: u32, ops: u32, flags: u32, context: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc, idf.Log } {
+        if ops == 0 {
+            error(c"VFS is NULL")
+            return idf.INVALID_ARG
+        }
+        if flags & STATIC != 0 { return register_entry(path, Os.length(path), ops, flags, context, 0) }
+        let own = duplicate(ops)
+        if own == 0 { return idf.NO_MEM }
+        register_own(path, Os.length(path), own, flags, context, 0)
+    }
+}
+
+@export("esp_vfs_register_common")
+pub fn register_common(path: u32, length: u32, old: u32, context: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc, idf.Log } {
+        if old == 0 {
+            error(c"VFS is NULL")
+            return idf.INVALID_ARG
+        }
+        let flags = idf.load(old)
+        if flags & STATIC != 0 {
+            error(c"ESP_VFS_FLAG_STATIC is not supported for esp_vfs_t, use esp_vfs_register_fs instead")
+            return idf.INVALID_ARG
+        }
+        register_own(path, length, convert(old), flags, context, out)
+    }
+}
+
+@export("esp_vfs_register")
+pub fn register(path: u32, old: u32, context: u32) -> i32 { provide { Os, Own } { Own.register_common(path, Os.length(path), old, context, 0) } }
+
+/// Registers a driver with no path, and gives it the descriptors from `first` up to `end`, which are the
+/// numbers it knows them by. lwIP has its sockets this way.
+@export("esp_vfs_register_fd_range")
+@overflow(wrap)
+pub fn register_fd_range(old: u32, context: u32, first: i32, end: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Index, Out, idf.Libc, idf.Log } {
+        if first < 0 || end < 0 || first > 64 || end > 64 || first > end {
+            if DEBUGS { Out.four(idf.DEBUG, TAG, c"D (%lu) %s: Invalid arguments: esp_vfs_register_fd_range(0x%x, 0x%x, %d, %d)%s\n", idf.Log.timestamp(), TAG, old, context, first.to_u32(), end.to_u32(), END) }
+            return idf.INVALID_ARG
+        }
+        let index = first_index(old, context)
+        if index.code != idf.OK { return index.code }
+        lock_fds()
+        for fd in first.to_u32()..end.to_u32() {
+            if fd_byte(fd, FD_INDEX) != NOBODY {
+                // As in C, this frees the entry and not the table made for it.
+                idf.Libc.free(idf.load(slot(index.at)))
+                idf.store(slot(index.at), 0)
+                for taken in first.to_u32()..fd { if fd_byte(taken, FD_INDEX) == index.at { free_fd(taken) } }
+                unlock_fds()
+                if LOUDEST >= idf.WARN {
+                    idf.warn_number(TAG, c"W (%lu) %s: esp_vfs_register_fd_range cannot set fd %d (used by other VFS)\n",
+                        c"\u{1b}[0;33mW (%lu) %s: esp_vfs_register_fd_range cannot set fd %d (used by other VFS)\u{1b}[0m\n", fd)
+                }
+                return idf.INVALID_ARG
+            }
+            set_fd(fd, fd_byte(fd, 0) | PERMANENT, index.at, fd)
+        }
+        unlock_fds()
+        if DEBUGS { Out.three(idf.DEBUG, TAG, c"D (%lu) %s: esp_vfs_register_fd_range is successful for range <%d; %d) and VFS ID %d%s\n", idf.Log.timestamp(), TAG, first.to_u32(), end.to_u32(), index.at, END) }
+        idf.OK
+    }
+}
+
+/// An entry without a path, and the index it got.
+@derive(Copy)
+priv struct Registered { code: i32, at: u32 }
+@inline(always)
+priv fn first_index(old: u32, context: u32) -> Registered needs { Index } {
+    let at: u32 = 0
+    let code = Index.register_common(0, NO_PREFIX, old, context, mut at)
+    Registered { code, at }
+}
+priv extern service Index { fn register_common(path: u32, length: u32, ops: u32, context: u32, mut index: u32) -> i32 = "esp_vfs_register_common"; }
+
+@export("esp_vfs_register_fs_with_id")
+pub fn register_fs_with_id(ops: u32, flags: u32, context: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc, idf.Log } {
+        if out == 0 { return idf.INVALID_ARG }
+        idf.store_i32(out, -1)
+        register_entry(0, NO_PREFIX, ops, flags, context, out)
+    }
+}
+
+@export("esp_vfs_register_with_id")
+pub fn register_with_id(old: u32, context: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Own } {
+        if out == 0 { return idf.INVALID_ARG }
+        idf.store_i32(out, -1)
+        Own.register_common(0, NO_PREFIX, old, context, out)
+    }
+}
+
+@export("esp_vfs_unregister_with_id")
+@overflow(wrap)
+pub fn unregister_with_id(id: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc } {
+        let index = id.to_u32()
+        if index >= ENTRIES { return idf.INVALID_ARG }
+        let entry = idf.load(slot(index))
+        if entry == 0 { return idf.INVALID_ARG }
+        if get(entry, FLAGS) & STATIC == 0 { free_ops(get(entry, OPS)) }
+        idf.Libc.free(entry)
+        idf.store(slot(index), 0)
+        lock_fds()
+        // C stops at the number of entries, not of descriptors, so later rows keep the index.
+        for fd in 0..ENTRIES { if fd_byte(fd, FD_INDEX) == index { free_fd(fd) } }
+        unlock_fds()
+        idf.OK
+    }
+}
+
+/// The index of the entry with just this prefix, or -1.
+@inline(never) @overflow(wrap)
+priv fn index_of(path: u32) -> i32 needs { std.Unsafe, Data, Os } {
+    let length = Os.length(path)
+    for index in 0..count() {
+        let entry = idf.load(slot(index))
+        if entry != 0 && get(entry, PREFIX_LENGTH) == length && Os.compare(path, entry + PREFIX, length) == 0 { return index.to_i32() }
+    }
+    -1
+}
+
+@export("esp_vfs_unregister")
+pub fn unregister(path: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own } {
+        let index = index_of(path)
+        if index < 0 { idf.INVALID_STATE } else { Own.unregister(index) }
+    }
+}
+
+/// For the helpers that mount a file system, which can't set the flag before they register it.
+@export("esp_vfs_set_readonly_flag")
+pub fn set_read_only(path: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        let index = index_of(path)
+        if index < 0 { return idf.INVALID_STATE }
+        let entry = idf.load(slot(index.to_u32()))
+        set(entry, FLAGS, get(entry, FLAGS) | READ_ONLY)
+        idf.OK
+    }
+}
+
+/// The entry with the longest prefix `path` has, whole names only: `/data` is no prefix of `/data1`. An empty
+/// prefix matches every path that no other one does.
+@export("get_vfs_for_path")
+@overflow(wrap)
+pub fn entry_for_path(path: u32) -> u32 {
+    provide { std.Unsafe, Data, Os } {
+        let (best, best_length): (u32, i32) = (0, -1)
+        let length = Os.length(path)
+        for index in 0..count() {
+            let entry = idf.load(slot(index))
+            if entry == 0 { continue }
+            let prefix = get(entry, PREFIX_LENGTH)
+            if prefix == NO_PREFIX || length < prefix || Os.compare(path, entry + PREFIX, prefix) != 0 { continue }
+            if prefix == 0 && best == 0 {
+                best = entry
+                continue
+            }
+            if length > prefix && idf.load_u8(path + prefix) != '/' { continue }
+            if best_length < prefix.to_i32() {
+                best_length = prefix.to_i32()
+                best = entry
+            }
+        }
+        best
+    }
+}
+
+/// `translate_path`: what follows the prefix, and "/" for the prefix itself.
+@inline(never) @overflow(wrap)
+priv fn within(entry: u32, path: u32) -> u32 needs { std.Unsafe, Os, Root, idf.Libc } {
+    let prefix = get(entry, PREFIX_LENGTH)
+    idf.check(Os.compare_string(path, entry + PREFIX, prefix) == 0, c"vfs.c", 764, c"translate_path", c"strncmp(src_path, vfs->path_prefix, vfs->path_prefix_len) == 0")
+    if Os.length(path) == prefix { Root.path().raw().to_u32() } else { path + prefix }
+}
+priv extern service Root { @c_static("blood_vfs_root", init: [0x2F], const: true) fn path() -> std.ffi.Ptr<u32>; }
+
+// Descriptors.
+
+@inline(always)
+priv fn lock_fds() needs { Data, Os } { Os.lock(Data.fds_lock().raw().to_u32()) }
+@inline(always)
+priv fn unlock_fds() needs { Data, Os } { Os.unlock(Data.fds_lock().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn row(fd: u32) -> u32 needs { Data } { Data.fds().raw().to_u32() + FD_BYTES * fd }
+@inline(always) @overflow(wrap)
+priv fn fd_byte(fd: u32, field: u32) -> u32 needs { std.Unsafe, Data } { idf.load_u8(row(fd) + field) }
+@overflow(wrap)
+priv fn set_fd(fd: u32, flags: u32, index: u32, local: u32) needs { std.Unsafe, Data } {
+    let at = row(fd)
+    idf.store_u8(at, flags)
+    idf.store_u8(at + FD_INDEX, index)
+    idf.store_u8(at + FD_LOCAL, local)
+}
+/// `FD_TABLE_ENTRY_UNUSED`.
+@inline
+priv fn free_fd(fd: u32) needs { std.Unsafe, Data } { set_fd(fd, 0, NOBODY, 255) }
+/// The first free row, or [[FDS]].
+priv fn free_row() -> u32 needs { std.Unsafe, Data } {
+    let fd: u32 = 0
+    while fd < FDS && fd_byte(fd, FD_INDEX) != NOBODY { fd += 1 }
+    fd
+}
+
+/// `get_vfs_for_fd`. The index is one byte, so reading it takes no lock. A free row's is past every entry.
+@inline
+priv fn entry_of(fd: i32) -> u32 needs { std.Unsafe, Data } { if fd.to_u32() < FDS { entry_at(fd_byte(fd.to_u32(), FD_INDEX)) } else { 0 } }
+
+@export("esp_vfs_register_fd")
+pub fn register_fd(id: i32, fd: u32) -> i32 { provide { Own } { Own.register_fd(id, -1, 1, fd) } }
+
+/// Gives an entry the first free descriptor. Without a number of its own, the driver knows it by the same one.
+@export("esp_vfs_register_fd_with_local_fd")
+pub fn register_fd_with_local(id: i32, local: i32, permanent: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Out, idf.Log } {
+        if id.to_u32() >= count() || out == 0 {
+            if DEBUGS { Out.four(idf.DEBUG, TAG, c"D (%lu) %s: Invalid arguments for esp_vfs_register_fd_with_local_fd(%d, %d, %d, 0x%p)%s\n", idf.Log.timestamp(), TAG, id.to_u32(), local.to_u32(), permanent, out, END) }
+            return idf.INVALID_ARG
+        }
+        let code = idf.NO_MEM
+        lock_fds()
+        let fd = free_row()
+        if fd < FDS {
+            set_fd(fd, fd_byte(fd, 0) & ~PERMANENT | (if permanent != 0 { PERMANENT } else { 0 }), id.to_u32(), if local >= 0 { local.to_u32() } else { fd })
+            idf.store(out, fd)
+            code = idf.OK
+        }
+        unlock_fds()
+        if DEBUGS { Out.registered(idf.DEBUG, TAG, c"D (%lu) %s: esp_vfs_register_fd_with_local_fd(%d, %d, %d, 0x%p) finished with %s%s\n", idf.Log.timestamp(), TAG, id, local, permanent, out, Os.error_name(code), END) }
+        code
+    }
+}
+
+/// Takes back a descriptor that is the entry's to keep and has the same number for both.
+@export("esp_vfs_unregister_fd")
+pub fn unregister_fd(id: i32, fd: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Out, idf.Log } {
+        if id.to_u32() >= count() || fd.to_u32() >= FDS {
+            debug_two(c"D (%lu) %s: Invalid arguments for esp_vfs_unregister_fd(%d, %d)%s\n", id.to_u32(), fd.to_u32())
+            return idf.INVALID_ARG
+        }
+        let at = fd.to_u32()
+        lock_fds()
+        let code = if fd_byte(at, 0) & PERMANENT != 0 && fd_byte(at, FD_INDEX) == id.to_u32() && fd_byte(at, FD_LOCAL) == at {
+            free_fd(at)
+            idf.OK
+        } else { idf.INVALID_ARG }
+        unlock_fds()
+        if DEBUGS { Out.three(idf.DEBUG, TAG, c"D (%lu) %s: esp_vfs_unregister_fd(%d, %d) finished with %s%s\n", idf.Log.timestamp(), TAG, id.to_u32(), at, Os.error_name(code), END) }
+        code
+    }
+}
+
+@export("esp_vfs_dump_fds")
+@overflow(wrap)
+pub fn dump_fds(file: u32) {
+    provide { std.Unsafe, Data, Os, File } {
+        let _ = File.text(file, c"------------------------------------------------------\n")
+        let _ = File.text(file, c"<VFS Path Prefix>-<FD seen by App>-<FD seen by driver>\n")
+        let _ = File.text(file, c"------------------------------------------------------\n")
+        lock_fds()
+        for fd in 0..FDS {
+            let index = fd_byte(fd, FD_INDEX)
+            if index == NOBODY { continue }
+            let prefix = idf.load(slot(index)) + PREFIX
+            let local = fd_byte(fd, FD_LOCAL)
+            if idf.load_u8(prefix) != 0 { let _ = File.descriptor(file, c"(%s) - 0x%x - 0x%x\n", prefix, fd, local) } else { let _ = File.socket(file, c"(socket) - 0x%x - 0x%x\n", fd, local) }
+        }
+        unlock_fds()
+    }
+}
+
+@export("esp_vfs_dump_registered_paths")
+@overflow(wrap)
+pub fn dump_paths(file: u32) {
+    provide { std.Unsafe, Data, File } {
+        let _ = File.text(file, c"------------------------------------------------------\n")
+        let _ = File.text(file, c"<index>:<VFS Path Prefix> -> <VFS entry ptr>\n")
+        let _ = File.text(file, c"------------------------------------------------------\n")
+        for index in 0..ENTRIES {
+            let entry = idf.load(slot(index))
+            if entry != 0 { let _ = File.entry(file, c"%d:%s -> %p\n", index, entry + PREFIX, get(entry, OPS)) } else { let _ = File.no_entry(file, c"%d:%s -> %p\n", index, c"NULL", 0) }
+        }
+    }
+}
+
+// Calls that name a file, or a descriptor. Each finds the entry, then the driver's function.
+
+@export("esp_vfs_open")
+@overflow(wrap)
+pub fn open(reent: u32, path: u32, flags: i32, mode: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own, Root, idf.Libc } { provide { Driver } {
+        let entry = Own.entry_for(path)
+        if entry == 0 { return refuse(reent, idf.ENOENT) }
+        if flags & ACCESS_MODE != READING && get(entry, FLAGS) & READ_ONLY != 0 { return refuse(reent, EROFS) }
+        let name = within(entry, path)
+        let f = group(entry, OPEN)
+        if f == 0 { return refuse(reent, idf.ENOSYS) }
+        let local = call(entry, f, name, flags.to_u32(), mode.to_u32(), 0)
+        if local < 0 { return refuse(reent, idf.load_i32(Os.reent())) }
+        lock_fds()
+        let fd = free_row()
+        if fd < FDS { set_fd(fd, fd_byte(fd, 0) & ~PERMANENT, get(entry, INDEX), local.to_u32()) }
+        unlock_fds()
+        if fd < FDS { return fd.to_i32() }
+        let close = group(entry, CLOSE)
+        if close == 0 { return refuse(reent, idf.ENOSYS) }
+        let _ = call(entry, close, local.to_u32(), 0, 0, 0)
+        refuse(reent, idf.ENOMEM)
+    } }
+}
+
+/// A call on a descriptor, with up to three arguments after it.
+@inline(never)
+priv fn on_fd(reent: u32, fd: i32, op: u32, a: u32, b: u32, c: u32) -> i32 needs { Driver, std.Unsafe, Data } {
+    let entry = entry_of(fd)
+    if entry == 0 { return refuse(reent, idf.EBADF) }
+    let f = group(entry, op)
+    if f == 0 { return refuse(reent, idf.ENOSYS) }
+    call(entry, f, fd_byte(fd.to_u32(), FD_LOCAL), a, b, c)
+}
+
+@export("esp_vfs_write")
+pub fn write(reent: u32, fd: i32, data: u32, size: u32) -> i32 { provide { std.Unsafe, Data } { provide { Driver } { on_fd(reent, fd, WRITE, data, size, 0) } } }
+@export("esp_vfs_lseek")
+pub fn lseek(reent: u32, fd: i32, to: i32, mode: i32) -> i32 { provide { std.Unsafe, Data } { provide { Driver } { on_fd(reent, fd, LSEEK, to.to_u32(), mode.to_u32(), 0) } } }
+@export("esp_vfs_read")
+pub fn read(reent: u32, fd: i32, data: u32, size: u32) -> i32 { provide { std.Unsafe, Data } { provide { Driver } { on_fd(reent, fd, READ, data, size, 0) } } }
+@export("esp_vfs_pread")
+pub fn pread(fd: i32, data: u32, size: u32, offset: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_fd(Os.reent(), fd, PREAD, data, size, offset.to_u32()) } } }
+@export("esp_vfs_pwrite")
+pub fn pwrite(fd: i32, data: u32, size: u32, offset: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_fd(Os.reent(), fd, PWRITE, data, size, offset.to_u32()) } } }
+@export("esp_vfs_fstat")
+pub fn fstat(reent: u32, fd: i32, out: u32) -> i32 { provide { std.Unsafe, Data } { provide { Driver } { on_fd(reent, fd, FSTAT, out, 0, 0) } } }
+@export("esp_vfs_fcntl_r")
+pub fn fcntl(reent: u32, fd: i32, command: i32, arg: i32) -> i32 { provide { std.Unsafe, Data } { provide { Driver } { on_fd(reent, fd, FCNTL, command.to_u32(), arg.to_u32(), 0) } } }
+@export("esp_vfs_fsync")
+pub fn fsync(fd: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_fd(Os.reent(), fd, FSYNC, 0, 0, 0) } } }
+
+/// Frees the descriptor whatever the driver answers, unless it is the driver's to keep.
+@export("esp_vfs_close")
+pub fn close(reent: u32, fd: i32) -> i32 {
+    provide { std.Unsafe, Data, Os } { provide { Driver } {
+        let entry = entry_of(fd)
+        if entry == 0 { return refuse(reent, idf.EBADF) }
+        let f = group(entry, CLOSE)
+        if f == 0 { return refuse(reent, idf.ENOSYS) }
+        let at = fd.to_u32()
+        let result = call(entry, f, fd_byte(at, FD_LOCAL), 0, 0, 0)
+        lock_fds()
+        let flags = fd_byte(at, 0)
+        if flags & PERMANENT == 0 { if flags & PENDING_SELECT != 0 { idf.store_u8(row(at), flags | PENDING_CLOSE) } else { free_fd(at) } }
+        unlock_fds()
+        result
+    } }
+}
+
+@export("esp_vfs_ioctl", variadic: true)
+pub fn ioctl(fd: i32, command: i32, mut args: std.ffi.VaList) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        let entry = entry_of(fd)
+        if entry == 0 { return refuse(Os.reent(), idf.EBADF) }
+        let f = group(entry, IOCTL)
+        if f == 0 { return refuse(Os.reent(), idf.ENOSYS) }
+        let local = fd_byte(fd.to_u32(), FD_LOCAL)
+        if get(entry, FLAGS) & WITH_CONTEXT != 0 { provide { Driver } { Driver.ioctl_with(f.to_u64(), get(entry, CONTEXT), local, command, args) } } else { provide { Driver } { Driver.ioctl(f.to_u64(), local, command, args) } }
+    }
+}
+
+// With `CONFIG_VFS_SUPPORT_DIR`.
+
+/// A call on a file by its path, with one argument after it. `writes` ones refuse a read-only file system.
+@inline(never)
+priv fn on_path(reent: u32, path: u32, op: u32, a: u32, writes: bool) -> i32 needs { Driver, std.Unsafe, Os, Own, Root, idf.Libc } {
+    let entry = Own.entry_for(path)
+    let code = if entry == 0 { idf.ENOENT } else if writes && get(entry, FLAGS) & READ_ONLY != 0 { EROFS } else {
+        let name = within(entry, path)
+        let f = from_group(entry, DIR, op)
+        if f != 0 { return call(entry, f, name, a, 0, 0) }
+        idf.ENOSYS
+    }
+    refuse(reent, code)
+}
+
+@export("esp_vfs_stat")
+pub fn stat(reent: u32, path: u32, out: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(reent, path, STAT, out, false) } } }
+@export("esp_vfs_utime")
+pub fn utime(path: u32, times: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(Os.reent(), path, UTIME, times, false) } } }
+@export("esp_vfs_unlink")
+pub fn unlink(reent: u32, path: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(reent, path, UNLINK, 0, true) } } }
+@export("esp_vfs_mkdir")
+pub fn mkdir(path: u32, mode: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(Os.reent(), path, MKDIR, mode, true) } } }
+@export("esp_vfs_rmdir")
+pub fn rmdir(path: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(Os.reent(), path, RMDIR, 0, true) } } }
+@export("esp_vfs_access")
+pub fn access(path: u32, mode: i32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(Os.reent(), path, ACCESS, mode.to_u32(), false) } } }
+@export("esp_vfs_truncate")
+pub fn truncate(path: u32, length: i32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_path(Os.reent(), path, TRUNCATE, length.to_u32(), true) } } }
+
+/// A call with two paths, which have to be in one file system. The two callers look for a read-only one
+/// before and after they look for that.
+@inline(never)
+priv fn on_paths(reent: u32, from: u32, to: u32, op: u32) -> i32 needs { Driver, std.Unsafe, Os, Own, Root, idf.Libc } {
+    let entry = Own.entry_for(from)
+    if entry == 0 { return refuse(reent, idf.ENOENT) }
+    let read_only = get(entry, FLAGS) & READ_ONLY != 0
+    if op == RENAME && read_only { return refuse(reent, EROFS) }
+    if Own.entry_for(to) != entry { return refuse(reent, EXDEV) }
+    if read_only { return refuse(reent, EROFS) }
+    let name = within(entry, from)
+    let new_name = within(entry, to)
+    let f = from_group(entry, DIR, op)
+    if f == 0 { return refuse(reent, idf.ENOSYS) }
+    call(entry, f, name, new_name, 0, 0)
+}
+
+@export("esp_vfs_link")
+pub fn link(reent: u32, from: u32, to: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_paths(reent, from, to, LINK) } } }
+@export("esp_vfs_rename")
+pub fn rename(reent: u32, from: u32, to: u32) -> i32 { provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } { on_paths(reent, from, to, RENAME) } } }
+
+/// The first field of a driver's `DIR` is the index of its entry, 16 bits.
+@export("esp_vfs_opendir")
+@overflow(wrap)
+pub fn opendir(path: u32) -> u32 {
+    provide { std.Unsafe, Os, Own, Root, idf.Libc } { provide { Driver } {
+        let entry = Own.entry_for(path)
+        let code = if entry == 0 { idf.ENOENT } else {
+            let name = within(entry, path)
+            let f = from_group(entry, DIR, OPENDIR)
+            if f != 0 {
+                let dir = call(entry, f, name, 0, 0, 0).to_u32()
+                if dir != 0 { std.ffi.MutPtr<u16>.from_raw(dir.to_u64()).write_unchecked(get(entry, INDEX).to_u16()) }
+                return dir
+            }
+            idf.ENOSYS
+        }
+        let _ = refuse(Os.reent(), code)
+        0
+    } }
+}
+
+/// A call on an open directory, with up to two arguments after it.
+@inline(never)
+priv fn on_dir(dir: u32, op: u32, a: u32, b: u32, failure: i32) -> i32 needs { Driver, std.Unsafe, Data, Os } {
+    let entry = entry_at(std.ffi.Ptr<u16>.from_raw(dir.to_u64()).read_unchecked().to_u32())
+    let code = if entry == 0 { idf.EBADF } else {
+        let f = from_group(entry, DIR, op)
+        if f != 0 { return call(entry, f, dir, a, b, 0) }
+        idf.ENOSYS
+    }
+    let _ = refuse(Os.reent(), code)
+    failure
+}
+
+@export("esp_vfs_readdir")
+pub fn readdir(dir: u32) -> u32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_dir(dir, READDIR, 0, 0, 0).to_u32() } } }
+@export("esp_vfs_readdir_r")
+pub fn readdir_r(dir: u32, entry: u32, out: u32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_dir(dir, READDIR_R, entry, out, -1) } } }
+@export("esp_vfs_telldir")
+pub fn telldir(dir: u32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_dir(dir, TELLDIR, 0, 0, -1) } } }
+@export("esp_vfs_seekdir")
+pub fn seekdir(dir: u32, to: i32) { provide { std.Unsafe, Data, Os } { provide { Driver } { let _ = on_dir(dir, SEEKDIR, to.to_u32(), 0, -1) } } }
+@export("esp_vfs_rewinddir")
+pub fn rewinddir(dir: u32) { provide { Own } { Own.seek_directory(dir, 0) } }
+@export("esp_vfs_closedir")
+pub fn closedir(dir: u32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_dir(dir, CLOSEDIR, 0, 0, -1) } } }
+
+/// A call on a descriptor by a function of a group, with up to two arguments after it. `writes` ones refuse a
+/// read-only file system.
+@inline(never)
+priv fn on_group(fd: i32, which: u32, op: u32, a: u32, b: u32, writes: bool) -> i32 needs { Driver, std.Unsafe, Data, Os } {
+    let entry = entry_of(fd)
+    let code = if entry == 0 { idf.EBADF } else if writes && get(entry, FLAGS) & READ_ONLY != 0 { EROFS } else {
+        let f = from_group(entry, which, op)
+        if f != 0 { return call(entry, f, fd_byte(fd.to_u32(), FD_LOCAL), a, b, 0) }
+        idf.ENOSYS
+    }
+    refuse(Os.reent(), code)
+}
+
+@export("esp_vfs_ftruncate")
+pub fn ftruncate(fd: i32, length: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, DIR, FTRUNCATE, length.to_u32(), 0, true) } } }
+
+// With `CONFIG_VFS_SUPPORT_TERMIOS`. `port.cmake` gives the first two their C names, which Blood's compiler keeps.
+
+@export("blood_tcgetattr")
+pub fn tcgetattr(fd: i32, out: u32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCGETATTR, out, 0, false) } } }
+@export("blood_tcsetattr")
+pub fn tcsetattr(fd: i32, when: i32, settings: u32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCSETATTR, when.to_u32(), settings, false) } } }
+@export("tcdrain")
+pub fn tcdrain(fd: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCDRAIN, 0, 0, false) } } }
+@export("tcflush")
+pub fn tcflush(fd: i32, what: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCFLUSH, what.to_u32(), 0, false) } } }
+@export("tcflow")
+pub fn tcflow(fd: i32, action: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCFLOW, action.to_u32(), 0, false) } } }
+@export("tcgetsid")
+pub fn tcgetsid(fd: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCGETSID, 0, 0, false) } } }
+@export("tcsendbreak")
+pub fn tcsendbreak(fd: i32, duration: i32) -> i32 { provide { std.Unsafe, Data, Os } { provide { Driver } { on_group(fd, TERMIOS, TCSENDBREAK, duration.to_u32(), 0, false) } } }
+
+// With `CONFIG_VFS_SUPPORT_SELECT`.
+
+/// `fds_triple_t`, what `select` asks of one driver: whether there is anything, and three `fd_set`s of two words.
+priv const ASKED: u32 = 0
+priv const ASKED_READ: u32 = 4
+priv const ASKED_WRITE: u32 = 12
+priv const ASKED_ERROR: u32 = 20
+priv const TRIPLE_BYTES: u32 = 28
+
+/// The caller's three sets, any of which may be null.
+@derive(Copy)
+priv struct Sets { read: u32, write: u32, error: u32 }
+
+/// `FD_ISSET`, false for no set, and `FD_SET`. Both take only descriptors below [[FDS]].
+@inline @overflow(wrap)
+priv fn has(set: u32, fd: u32) -> bool needs { std.Unsafe } { set != 0 && idf.load(set + (fd >> 5) * 4) >> (fd & 31) & 1 != 0 }
+@inline @overflow(wrap)
+priv fn add(set: u32, fd: u32) needs { std.Unsafe } {
+    let at = set + (fd >> 5) * 4
+    idf.store(at, idf.load(at) | 1u32 << (fd & 31))
+}
+/// `FD_ZERO`, of a set that may be null.
+@inline
+priv fn clear(set: u32) needs { std.Unsafe } { if set != 0 { idf.store_i64(set, 0) } }
+
+/// `esp_vfs_log_fd_set`.
+@inline(always)
+priv fn debug_set(name: std.ffi.CStr, set: u32) needs { std.Unsafe, idf.Log, Out } {
+    if DEBUGS && set != 0 {
+        Out.named(idf.DEBUG, TAG, c"D (%lu) %s: FDs in %s =%s\n", idf.Log.timestamp(), TAG, name, END)
+        for fd in 0..FDS { if has(set, fd) { debug_one(c"D (%lu) %s: %d%s\n", fd) } }
+    }
+}
+@inline(always)
+priv fn debug_sets(s: Sets) needs { std.Unsafe, idf.Log, Out } {
+    debug_set(c"readfds", s.read)
+    debug_set(c"writefds", s.write)
+    debug_set(c"errorfds", s.error)
+}
+
+/// Moves a descriptor from the caller's set to its driver's, by the driver's number.
+@inline(always) @overflow(wrap)
+priv fn hand_over(name: std.ffi.CStr, set: u32, fd: u32, asked: u32, field: u32, local: u32, index: u32) needs { std.Unsafe, idf.Log, Out } {
+    if !has(set, fd) { return }
+    idf.store(asked + ASKED, 1)
+    add(asked + field, local)
+    let at = set + (fd >> 5) * 4
+    idf.store(at, idf.load(at) & ~(1u32 << (fd & 31)))
+    if DEBUGS { Out.moved(idf.DEBUG, TAG, c"D (%lu) %s: removing %d from %s and adding as local FD %d to fd_set of VFS ID %d%s\n", idf.Log.timestamp(), TAG, fd, name, local, index, END) }
+}
+
+/// Puts a descriptor its driver left in its set back into the caller's. How many that is, 0 or 1.
+@inline(always) @overflow(wrap)
+priv fn hand_back(name: std.ffi.CStr, set: u32, fd: u32, asked: u32, field: u32, local: u32, index: u32) -> i32 needs { std.Unsafe, idf.Log, Out } {
+    if set == 0 || !has(asked + field, local) { return 0 }
+    if DEBUGS { Out.found(idf.DEBUG, TAG, c"D (%lu) %s: FD %d in %s was set from VFS ID %d%s\n", idf.Log.timestamp(), TAG, fd, name, index, END) }
+    add(set, fd)
+    1
+}
+
+/// `set_global_fd_sets`: how many descriptors are ready.
+@inline(never) @overflow(wrap)
+priv fn collect(asked: u32, n: u32, s: Sets) -> i32 needs { std.Unsafe, Data, idf.Log, Out } {
+    let ready: i32 = 0
+    for index in 0..n {
+        let of = asked + TRIPLE_BYTES * index
+        if idf.load(of + ASKED) == 0 { continue }
+        for fd in 0..FDS {
+            if fd_byte(fd, FD_INDEX) != index { continue }
+            let local = fd_byte(fd, FD_LOCAL)
+            ready += hand_back(c"readfds", s.read, fd, of, ASKED_READ, local, index)
+            ready += hand_back(c"writefds", s.write, fd, of, ASKED_WRITE, local, index)
+            ready += hand_back(c"errorfds", s.error, fd, of, ASKED_ERROR, local, index)
+        }
+    }
+    ready
+}
+
+/// `call_end_selects`, for the first `n` entries.
+@inline(never) @overflow(wrap)
+priv fn end_selects(n: u32, asked: u32, states: u32) needs { Driver, std.Unsafe, Data, Os, idf.Log, Out } {
+    for index in 0..n {
+        let entry = entry_at(index)
+        if entry == 0 || idf.load(asked + TRIPLE_BYTES * index + ASKED) == 0 { continue }
+        let f = from_group(entry, SELECT, END_SELECT)
+        if f == 0 { continue }
+        let code = Driver.end_select(f.to_u64(), idf.load(states + 4 * index))
+        if DEBUGS && code != idf.OK { debug_one(c"D (%lu) %s: end_select failed: %s%s\n", Os.error_name(code)) }
+    }
+}
+
+/// `CONFIG_FREERTOS_HZ` as `portTICK_PERIOD_MS`.
+priv const TICK_MS: u32 = 1000 / sdkconfig.FREERTOS_HZ
+/// `queueQUEUE_TYPE_BINARY_SEMAPHORE`.
+priv const BINARY: u8 = 3
+
+/// Milliseconds in a `struct timeval`, whose seconds are 64 bits. C works in 64 and keeps the low 32, which
+/// these are.
+@inline(always) @overflow(wrap)
+priv fn milliseconds(timeout: u32) -> u32 needs { std.Unsafe } { idf.load(timeout) * 1000 + (idf.load_i32(timeout + 8) / 1000).to_u32() }
+
+@export("esp_vfs_select")
+@overflow(wrap)
+pub fn select(nfds: i32, read: u32, write: u32, error_set: u32, timeout: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Out, idf.Libc, idf.Log, idf.Semaphore } { provide { Driver } {
+        let s = Sets { read, write, error: error_set }
+        let reent = Os.reent()
+        debug_one(c"D (%lu) %s: esp_vfs_select starts with nfds = %d%s\n", nfds.to_u32())
+        if DEBUGS && timeout != 0 { debug_two(c"D (%lu) %s: timeout is %lds + %ldus%s\n", idf.load(timeout), idf.load(timeout + 8)) }
+        debug_sets(s)
+        if nfds.to_u32() > FDS {
+            debug(c"D (%lu) %s: incorrect nfds%s\n")
+            return refuse(reent, idf.EINVAL)
+        }
+        // A driver may come or go meanwhile. A lock would keep it out for as long as this waits.
+        let n = count()
+        let asked = Os.calloc(n, TRIPLE_BYTES, CAPS)
+        if asked == 0 {
+            debug(c"D (%lu) %s: calloc is unsuccessful%s\n")
+            return refuse(reent, idf.ENOMEM)
+        }
+        let (semaphore, socket_select): (u32, u32) = (0, 0)
+        for fd in 0..nfds.to_u32() {
+            lock_fds()
+            let flags = fd_byte(fd, 0)
+            let index = fd_byte(fd, FD_INDEX)
+            let local = fd_byte(fd, FD_LOCAL)
+            if has(s.error, fd) { idf.store_u8(row(fd), flags | PENDING_SELECT) }
+            unlock_fds()
+            if index == NOBODY { continue }
+            if flags & PERMANENT != 0 {
+                // A socket. The first one asked for tells how to wait for them all.
+                if socket_select == 0 && (has(s.read, fd) || has(s.write, fd) || has(s.error, fd)) {
+                    let ops = group(idf.load(slot(index)), SELECT)
+                    socket_select = get(ops, SOCKET_SELECT)
+                    // C calls it unasked. lwIP, the one driver with sockets, has it.
+                    let own = get(ops, SOCKET_SEMAPHORE)
+                    if own != 0 { semaphore = Driver.socket_semaphore(own.to_u64()) }
+                }
+                continue
+            }
+            let of = asked + TRIPLE_BYTES * index
+            hand_over(c"readfds", s.read, fd, of, ASKED_READ, local, index)
+            hand_over(c"writefds", s.write, fd, of, ASKED_WRITE, local, index)
+            hand_over(c"errorfds", s.error, fd, of, ASKED_ERROR, local, index)
+        }
+        // From here the caller's sets hold sockets only.
+        let is_local = socket_select == 0
+        if is_local {
+            semaphore = Os.queue(1, 0, BINARY)
+            if semaphore == 0 {
+                idf.Libc.free(asked)
+                debug(c"D (%lu) %s: cannot create select semaphore%s\n")
+                return refuse(reent, idf.ENOMEM)
+            }
+        }
+        // What each driver wants to be given when the wait is over. As in C, the semaphore stays behind when
+        // there is no memory for these.
+        let states = Os.calloc(n, 4, CAPS)
+        if states == 0 {
+            idf.Libc.free(asked)
+            debug(c"D (%lu) %s: calloc is unsuccessful for driver args%s\n")
+            return refuse(reent, idf.ENOMEM)
+        }
+        for index in 0..n {
+            let entry = entry_at(index)
+            let f = if entry == 0 { 0 } else { from_group(entry, SELECT, START_SELECT) }
+            if f == 0 {
+                debug_one(c"D (%lu) %s: start_select function callback for this vfs (s_vfs[%d]) is not defined%s\n", index)
+                continue
+            }
+            let of = asked + TRIPLE_BYTES * index
+            if idf.load(of + ASKED) == 0 { continue }
+            debug_one(c"D (%lu) %s: calling start_select for VFS ID %d with the following local FDs%s\n", index)
+            debug_sets(Sets { read: of + ASKED_READ, write: of + ASKED_WRITE, error: of + ASKED_ERROR })
+            let code = Driver.start_select(f.to_u64(), nfds, of + ASKED_READ, of + ASKED_WRITE, of + ASKED_ERROR, if is_local { 1 } else { 0 }, semaphore, states + 4 * index)
+            if code != idf.OK {
+                if code != idf.NOT_SUPPORTED { end_selects(index, asked, states) }
+                let _ = collect(asked, n, s)
+                if is_local { idf.Semaphore.delete(semaphore) }
+                idf.Libc.free(asked)
+                idf.Libc.free(states)
+                if DEBUGS { debug_one(c"D (%lu) %s: start_select failed: %s%s\n", Os.error_name(code)) }
+                return refuse(reent, EINTR)
+            }
+        }
+        let ready: i32 = 0
+        if !is_local {
+            debug(c"D (%lu) %s: calling socket_select with the following FDs%s\n")
+            debug_sets(s)
+            ready = Driver.socket_select(socket_select.to_u64(), nfds, s.read, s.write, s.error, timeout)
+            debug_one(c"D (%lu) %s: socket_select returned %d and the FDs are the following%s\n", ready.to_u32())
+            debug_sets(s)
+        } else {
+            clear(s.read)
+            clear(s.write)
+            clear(s.error)
+            let ticks = idf.FOREVER
+            if timeout != 0 {
+                let ms = milliseconds(timeout)
+                ticks = idf.ticks_for(ms.to_i32(), TICK_MS)
+                debug_one(c"D (%lu) %s: timeout is %lums%s\n", ms)
+            }
+            debug(c"D (%lu) %s: waiting without calling socket_select%s\n")
+            let _ = idf.Semaphore.take(semaphore, ticks)
+        }
+        end_selects(n, asked, states)
+        if ready >= 0 { ready += collect(asked, n, s) }
+        if semaphore != 0 {
+            // A socket and another descriptor may have been ready at once, so the sockets' semaphore, which is
+            // this task's own, may have been given a second time.
+            if is_local { idf.Semaphore.delete(semaphore) } else { let _ = idf.Semaphore.take(idf.load(semaphore), 0) }
+        }
+        lock_fds()
+        for fd in 0..nfds.to_u32() { if fd_byte(fd, 0) & PENDING_CLOSE != 0 { free_fd(fd) } }
+        unlock_fds()
+        idf.Libc.free(asked)
+        idf.Libc.free(states)
+        debug_one(c"D (%lu) %s: esp_vfs_select returns %d%s\n", ready.to_u32())
+        debug_sets(s)
+        ready
+    } }
+}
+
+/// The first driver's function that wakes a waiting socket `select`. Only lwIP has one.
+@inline(always)
+priv fn waker(op: u32) -> u32 needs { std.Unsafe, Data } {
+    for index in 0..count() {
+        let entry = idf.load(slot(index))
+        if entry == 0 { continue }
+        let f = from_group(entry, SELECT, op)
+        if f != 0 { return f }
+    }
+    0
+}
+
+/// A driver has something for a waiting `select`. `esp_vfs_select_sem_t` comes by value, as two words, and the
+/// first holds one `bool`.
+@export("esp_vfs_select_triggered")
+pub fn select_triggered(is_local: u32, semaphore: u32) {
+    provide { std.Unsafe, Data, idf.Semaphore } {
+        if is_local & 255 != 0 { let _ = idf.give(semaphore) } else {
+            let f = waker(STOP_SOCKET_SELECT)
+            if f != 0 { provide { Driver } { Driver.stop_socket_select(f.to_u64(), semaphore) } }
+        }
+    }
+}
+
+/// The same from an interrupt, in IRAM with `CONFIG_VFS_SELECT_IN_RAM`.
+@export("esp_vfs_select_triggered_isr")
+pub fn select_triggered_isr(is_local: u32, semaphore: u32, woken: u32) {
+    provide { std.Unsafe, Data, Os } {
+        if is_local & 255 != 0 { let _ = Os.give_from_isr(semaphore, woken) } else {
+            let f = waker(STOP_SOCKET_SELECT_ISR)
+            if f != 0 { provide { Driver } { Driver.stop_socket_select_isr(f.to_u64(), semaphore, woken) } }
+        }
+    }
+}
+
+/// What the component's `-u` option names, so that the linker takes this object for newlib's calls.
+@export("vfs_include_syscalls_impl")
+pub fn include() {}
+
+pub fn root() {}
