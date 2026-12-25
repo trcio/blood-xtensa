@@ -1,0 +1,267 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/mac_addr.c.
+
+/// The chip's MAC addresses: every function `components/esp_hw_support/mac_addr.c` exports. Each kind of address is
+/// read from the eFuses, or worked out from the base address, the first time it is asked for, and kept in a table.
+/// The eFuses are only read.
+namespace mac_addr;
+
+/// `esp_mac_type_t`. 4 is the 802.15.4 address, which the ESP32 lacks.
+priv const STATION: u32 = 0
+priv const SOFT_AP: u32 = 1
+priv const BLUETOOTH: u32 = 2
+priv const ETHERNET: u32 = 3
+priv const BASE: u32 = 5
+priv const FACTORY: u32 = 6
+priv const CUSTOM: u32 = 7
+
+/// `mac_t`: the kind in the low 4 bits, then whether the address is there, a byte of length and the address.
+priv const ENTRY_BYTES: u32 = 8
+priv const STATE: u32 = 0
+priv const SET: u32 = 1 << 4
+priv const ADDRESS: u32 = 2
+priv const BYTES: u32 = 6
+
+priv const NONE: u32 = 0xFFFF_FFFF
+priv const FAIL: i32 = -1
+priv const INVALID_CRC: i32 = 0x109
+priv const INVALID_VERSION: i32 = 0x10A
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+
+priv extern service Data {
+    /// One entry for each kind the ESP32 has: its number and a length of 6.
+    @c_static("blood_mac_table", init: [0x600, 0, 0x601, 0, 0x602, 0, 0x603, 0, 0x605, 0, 0x606, 0, 0x607, 0]) fn table() -> std.ffi.MutPtr<u32>;
+    /// The eFuse fields: `ESP_EFUSE_MAC_FACTORY` and `_CRC`, `ESP_EFUSE_MAC_CUSTOM`, `_CRC` and `_VER`.
+    @c_symbol("ESP_EFUSE_MAC") fn factory() -> std.ffi.Ptr<u32>;
+    @c_symbol("ESP_EFUSE_MAC_CRC") fn factory_crc() -> std.ffi.Ptr<u32>;
+    @c_symbol("ESP_EFUSE_MAC_CUSTOM") fn custom() -> std.ffi.Ptr<u32>;
+    @c_symbol("ESP_EFUSE_CUSTOM_MAC_CRC") fn custom_crc() -> std.ffi.Ptr<u32>;
+    @c_symbol("ESP_EFUSE_MAC_VERSION") fn custom_version() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Fuses {
+    fn bits(field: u32) -> i32 = "esp_efuse_get_field_size";
+    fn read(field: u32, to: u32, bits: u32) -> i32 = "esp_efuse_read_field_blob";
+    fn read_word(field: u32, mut to: u32, bits: u32) -> i32 = "esp_efuse_read_field_blob";
+    fn crc8(address: u32, bytes: u32) -> u8 = "esp_rom_efuse_mac_address_crc8";
+}
+
+priv extern service Out {
+    fn crcs(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, stored: u32, worked_out: u32) = "esp_log_write";
+}
+
+/// `ESP_LOGE`.
+/// In line at each place, as gcc has it: the texts are literals then, and no check for a null brings in Blood's panic.
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.text(idf.ERROR, c"system_api", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"system_api", text)
+    }
+}
+
+/// The table's entry of `kind`, or [[NONE]].
+@inline @overflow(wrap)
+priv fn find(kind: u32) -> u32 needs { Data } {
+    if kind > CUSTOM || kind == 4 { return NONE }
+    Data.table().raw().to_u32() + ENTRY_BYTES * (if kind < 4 { kind } else { kind - 1 })
+}
+
+@inline(never)
+priv fn entry(kind: u32) -> u32 needs { Data, idf.Log } {
+    let at = find(kind)
+    if at == NONE && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.number(idf.ERROR, c"system_api", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %d mac type is incorrect (not found)\u{1b}[0m\n" } else { c"E (%lu) %s: %d mac type is incorrect (not found)\n" }, idf.Log.timestamp(), c"system_api", kind)
+    }
+    at
+}
+
+@inline @overflow(wrap)
+priv fn is_set(at: u32) -> bool needs { std.Unsafe } { idf.load(at + STATE) & SET != 0 }
+@inline @overflow(wrap)
+priv fn mark(at: u32) needs { std.Unsafe } { idf.store(at + STATE, idf.load(at + STATE) | SET) }
+@inline
+priv fn copy(to: u32, from: u32) needs { idf.Libc } { let _ = idf.Libc.copy(to, from, BYTES) }
+
+/// What a wrong checksum does: the message, and then the option's choice between the error and a warning.
+@cold
+priv fn wrong_crc(in_block_0: bool, stored: u32, worked_out: u32) -> i32 needs { Out, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        let format = if COLORS {
+            if in_block_0 { c"\u{1b}[0;31mE (%lu) %s: Base MAC address from BLK0 of EFUSE CRC error, efuse_crc = 0x%02x; calc_crc = 0x%02x\u{1b}[0m\n" } else { c"\u{1b}[0;31mE (%lu) %s: Base MAC address from BLK3 of EFUSE CRC error, efuse_crc = 0x%02x; calc_crc = 0x%02x\u{1b}[0m\n" }
+        } else {
+            if in_block_0 { c"E (%lu) %s: Base MAC address from BLK0 of EFUSE CRC error, efuse_crc = 0x%02x; calc_crc = 0x%02x\n" } else { c"E (%lu) %s: Base MAC address from BLK3 of EFUSE CRC error, efuse_crc = 0x%02x; calc_crc = 0x%02x\n" }
+        }
+        Out.crcs(idf.ERROR, c"system_api", format, idf.Log.timestamp(), c"system_api", stored, worked_out)
+    }
+    if sdkconfig.ESP_MAC_IGNORE_MAC_CRC_ERROR == 0 { return INVALID_CRC }
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN {
+        idf.Log.text(idf.WARN, c"system_api", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"system_api", c"Ignore MAC CRC error")
+    }
+    idf.OK
+}
+
+/// The address Espressif burned into block 0.
+@inline(never)
+priv fn read_factory(mac: u32) -> i32 needs { std.Unsafe, Data, Fuses, Out, idf.Libc, idf.Log } {
+    let bits = Fuses.bits(Data.factory().raw().to_u32())
+    idf.check(bits & 7 == 0, c"mac_addr.c", 272, c"get_efuse_factory_mac", c"(size_bits % 8) == 0")
+    let code = Fuses.read(Data.factory().raw().to_u32(), mac, bits.to_u32())
+    if code != idf.OK { return code }
+    let word: u32 = 0
+    let _ = Fuses.read_word(Data.factory_crc().raw().to_u32(), mut word, 8)
+    let stored = word & 0xFF
+    let worked_out = Fuses.crc8(mac, BYTES).to_u32()
+    if stored == worked_out { return idf.OK }
+    // Espressif keeps this small range for itself, whatever the checksum says.
+    let high = byte(mac, 0) << 8 | byte(mac, 1)
+    let low = byte(mac, 2) << 24 | byte(mac, 3) << 16 | byte(mac, 4) << 8 | byte(mac, 5)
+    if high == 0x18FE && low >= 0x346A_85C7 && low <= 0x346A_85F8 { return idf.OK }
+    wrong_crc(true, stored, worked_out)
+}
+
+/// The address the user may have burned into block 3.
+@inline(never)
+priv fn read_custom(mac: u32) -> i32 needs { std.Unsafe, Data, Fuses, Out, idf.Log } {
+    let word: u32 = 0
+    let _ = Fuses.read_word(Data.custom_version().raw().to_u32(), mut word, 8)
+    let version = word & 0xFF
+    if version != 1 {
+        if version == 0 {
+            // Nothing has been burned.
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+                idf.Log.text(idf.DEBUG, c"system_api", if COLORS { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"system_api", c"No base MAC address in eFuse (version=0)")
+            }
+        } else if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            idf.Log.number(idf.ERROR, c"system_api", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Base MAC address version error, version = %d\u{1b}[0m\n" } else { c"E (%lu) %s: Base MAC address version error, version = %d\n" }, idf.Log.timestamp(), c"system_api", version)
+        }
+        return INVALID_VERSION
+    }
+    let _ = Fuses.read(Data.custom().raw().to_u32(), mac, 48)
+    word = 0
+    let _ = Fuses.read_word(Data.custom_crc().raw().to_u32(), mut word, 8)
+    let stored = word & 0xFF
+    let worked_out = Fuses.crc8(mac, BYTES).to_u32()
+    if stored == worked_out { return idf.OK }
+    wrong_crc(false, stored, worked_out)
+}
+
+@inline @overflow(wrap)
+priv fn byte(mac: u32, i: u32) -> u32 needs { std.Unsafe } { idf.load_u8(mac + i) }
+
+/// Fills in the entry of a kind that comes from the eFuses. Any other that isn't set yet is C's
+/// `ESP_ERR_INVALID_MAC`, which its only caller takes as "work it out".
+priv fn ensure(at: u32, kind: u32) -> bool needs { std.Unsafe, Data, Fuses, Out, idf.Libc, idf.Log } {
+    if is_set(at) { return true }
+    if kind < BASE { return false }
+    let from_custom = kind == CUSTOM || kind == BASE && sdkconfig.ESP_MAC_USE_CUSTOM_MAC_AS_BASE_MAC != 0
+    if (if from_custom { read_custom(address(at)) } else { read_factory(address(at)) }) != idf.OK { return false }
+    mark(at)
+    true
+}
+
+@inline @overflow(wrap)
+priv fn address(at: u32) -> u32 { at + ADDRESS }
+
+@export("esp_mac_addr_len_get")
+pub fn length(kind: u32) -> u32 {
+    provide { Data } { if find(kind) == NONE { 0 } else { BYTES } }
+}
+
+@inline(always)
+priv fn refuse(text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    error(text)
+    idf.INVALID_ARG
+}
+
+@export("esp_iface_mac_addr_set")
+pub fn set(mac: u32, kind: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Libc, idf.Log } {
+        if mac == 0 { return refuse(c"mac address param is NULL") }
+        let at = entry(kind)
+        if at == NONE { return idf.NOT_SUPPORTED }
+        if kind == FACTORY || kind == CUSTOM { return refuse(c"EFUSE MAC can not be set using this API") }
+        if kind == BASE && idf.load_u8(mac) & 1 != 0 { return refuse(c"Base MAC must be a unicast MAC") }
+        copy(address(at), mac)
+        mark(at)
+        idf.OK
+    }
+}
+
+@export("esp_base_mac_addr_set")
+pub fn set_base(mac: u32) -> i32 { set(mac, BASE) }
+
+@export("esp_base_mac_addr_get")
+pub fn get_base(mac: u32) -> i32 { read(mac, BASE) }
+
+@export("esp_efuse_mac_get_custom")
+pub fn get_custom(mac: u32) -> i32 { provide { std.Unsafe, Data, Fuses, Out, idf.Log } { read_custom(mac) } }
+
+@export("esp_efuse_mac_get_default")
+pub fn get_default(mac: u32) -> i32 { provide { std.Unsafe, Data, Fuses, Out, idf.Libc, idf.Log } { read_factory(mac) } }
+
+/// Makes a local address of a universal one, by its second bit. An address that is local already has its third one flipped.
+@export("esp_derive_local_mac")
+pub fn derive_local(local: u32, universal: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc, idf.Log } {
+        if local == 0 || universal == 0 { return refuse(c"mac address param is NULL") }
+        copy(local, universal)
+        let first = idf.load_u8(local) | 2
+        idf.store_u8(local, first)
+        if first == idf.load_u8(universal) { idf.store_u8(local, first ^ 4) }
+        idf.OK
+    }
+}
+
+/// `generate_mac`: an interface's address from the base address, `n` on from it or made local.
+@inline @overflow(wrap)
+priv fn next(mac: u32, base: u32, n: u32) needs { std.Unsafe, idf.Libc } {
+    copy(mac, base)
+    idf.store_u8(mac + 5, idf.load_u8(mac + 5) + n)
+}
+
+@export("esp_read_mac")
+@overflow(wrap)
+pub fn read(mac: u32, kind: u32) -> i32 {
+    provide { std.Unsafe, Data, Fuses, Out, idf.Libc, idf.Log } {
+        if mac == 0 { return refuse(c"mac address param is NULL") }
+        let at = entry(kind)
+        if at == NONE { return idf.NOT_SUPPORTED }
+        if ensure(at, kind) {
+            copy(mac, address(at))
+            return idf.OK
+        }
+        let base_at = find(BASE)
+        if !ensure(base_at, BASE) {
+            error(c"Error reading BASE MAC address")
+            return FAIL
+        }
+        let base = address(base_at)
+        if kind == STATION {
+            copy(mac, base)
+        } else if kind == SOFT_AP {
+            if sdkconfig.ESP_MAC_ADDR_UNIVERSE_WIFI_AP != 0 { next(mac, base, 1) } else { let _ = derive_local(mac, base) }
+        } else if kind == BLUETOOTH {
+            next(mac, base, if sdkconfig.ESP_MAC_UNIVERSAL_MAC_ADDRESSES_FOUR != 0 { 2 } else { 1 })
+        } else if kind == ETHERNET {
+            if sdkconfig.ESP_MAC_ADDR_UNIVERSE_ETH != 0 {
+                next(mac, base, 3)
+            } else {
+                let _ = derive_local(mac, base)
+                idf.store_u8(mac + 5, idf.load_u8(mac + 5) + 1)
+            }
+        } else {
+            error(c"unsupported mac type")
+            error(c"MAC address generation error")
+            return idf.NOT_SUPPORTED
+        }
+        copy(address(at), mac)
+        mark(at)
+        idf.OK
+    }
+}
+
+pub fn root() {}

@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/mac_addr.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "mac_addr", entry: "mac_addr.root", ffi: Ffi { symbols: ["*", "@asm"] } }
