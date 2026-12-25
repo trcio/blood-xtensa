@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/sha/parallel_engine/esp_sha1.c.
+
+/// SHA-1, for mbedTLS: every function `esp_sha1.c` exports. `engine.blood` has what the hashes share.
+namespace esp_sha1;
+
+/// `mbedtls_sha1_context`, by byte offset: how many bytes there were, 64 bits, the five words of the hash, a block that isn't full yet, and where it is hashed.
+priv const TOTAL: u32 = 0
+priv const STATE: u32 = 8
+priv const BUFFER: u32 = 28
+priv const MODE: u32 = 92
+priv const CONTEXT_BYTES: u32 = 96
+priv const BLOCK: u32 = 64
+
+/// This file's own, by a C name. In [[update]] the answer is always 0, as in C.
+priv extern service Own {
+    fn renew(mut words: Words) = "blood_sha1_renew";
+    fn update(context: u32, input: u32, bytes: u32) -> i32 = "mbedtls_sha1_update";
+    fn update_with(context: u32, input: engine.Length, bytes: u32) -> i32 = "mbedtls_sha1_update";
+}
+
+@inline(always)
+priv fn mode(context: u32) -> u32 needs { std.Unsafe } { engine.get(context, MODE) }
+
+@export("mbedtls_sha1_init")
+@overflow(wrap)
+pub fn init(context: u32) { provide { idf.Libc } { let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES) } }
+
+@export("mbedtls_sha1_free")
+pub fn free(context: u32) {
+    provide { std.Unsafe, engine.Engine } {
+        if context == 0 { return }
+        if mode(context) == engine.HARDWARE { engine.Engine.unlock(engine.SHA1) }
+        engine.wipe(context, CONTEXT_BYTES)
+    }
+}
+
+/// A copy of a message as far as it has come. The engine stays with the original, so the copy goes on in software.
+@export("mbedtls_sha1_clone")
+@overflow(wrap)
+pub fn clone(to: u32, from: u32) {
+    provide { std.Unsafe, engine.Engine, idf.Libc } {
+        let _ = idf.Libc.copy(to, from, CONTEXT_BYTES)
+        if mode(from) == engine.HARDWARE {
+            engine.Engine.read(engine.SHA1, to + STATE)
+            engine.set(to, MODE, engine.SOFTWARE)
+        }
+    }
+}
+
+@export("mbedtls_sha1_starts")
+pub fn start(context: u32) -> i32 {
+    provide { std.Unsafe, engine.Engine } {
+        engine.set(context, TOTAL, 0)
+        engine.set(context, TOTAL + 4, 0)
+        engine.set(context, STATE, 0x6745_2301)
+        engine.set(context, STATE + 4, 0xEFCD_AB89)
+        engine.set(context, STATE + 8, 0x98BA_DCFE)
+        engine.set(context, STATE + 12, 0x1032_5476)
+        engine.set(context, STATE + 16, 0xC3D2_E1F0)
+        if mode(context) == engine.HARDWARE { engine.Engine.unlock(engine.SHA1) }
+        engine.set(context, MODE, engine.UNUSED)
+        0
+    }
+}
+
+/// The last 16 words of the message's schedule.
+@repr(C) @derive(Copy)
+priv struct Words { w: [u32; 16] }
+
+/// Makes one word of the next 16 out of four before it.
+@inline(always) @overflow(wrap)
+priv fn renew_one(words: u32, i: u32) needs { std.Unsafe } {
+    idf.store(words + 4 * i, engine.left(idf.load(words + 4 * (i + 13 & 15)) ^ idf.load(words + 4 * (i + 8 & 15)) ^ idf.load(words + 4 * (i + 2 & 15)) ^ idf.load(words + 4 * i), 1))
+}
+/// Makes the next 16 words of the schedule in the place of the last. By address, and in a function of its own: LLVM takes an array it sees all of apart into 16
+/// numbers, and then moves them about on the stack.
+@export("blood_sha1_renew")
+@overflow(wrap)
+pub fn renew(words: u32) {
+    provide { std.Unsafe } {
+        renew_one(words, 0)
+        renew_one(words, 1)
+        renew_one(words, 2)
+        renew_one(words, 3)
+        renew_one(words, 4)
+        renew_one(words, 5)
+        renew_one(words, 6)
+        renew_one(words, 7)
+        renew_one(words, 8)
+        renew_one(words, 9)
+        renew_one(words, 10)
+        renew_one(words, 11)
+        renew_one(words, 12)
+        renew_one(words, 13)
+        renew_one(words, 14)
+        renew_one(words, 15)
+    }
+}
+
+/// One round, on five words that change places instead of being moved.
+@inline(always) @overflow(wrap)
+priv fn round(a: u32, mut b: u32, c: u32, d: u32, mut e: u32, mix: u32, x: u32) {
+    e += engine.left(a, 5) + mix + x
+    b = engine.left(b, 30)
+}
+/// What a round mixes in: in the first 20, in those from 40 to 59, and in the others.
+@inline(always)
+priv fn chosen(b: u32, c: u32, d: u32) -> u32 { d ^ b & (c ^ d) }
+@inline(always)
+priv fn most(b: u32, c: u32, d: u32) -> u32 { b & c | d & (b | c) }
+@inline(always)
+priv fn odd(b: u32, c: u32, d: u32) -> u32 { b ^ c ^ d }
+
+/// `mbedtls_sha1_software_process`. Four rounds at a time mix alike, and the schedule is renewed after every 16, so neither is asked about in each.
+@inline(never) @overflow(wrap)
+priv fn hash_in_software(context: u32, block: u32) needs { std.Unsafe, Own } {
+    let words = Words { w: [0; 16] }
+    for i in 0..16u32 { words.w[(i & 15).to_u64()] = engine.get_big(block + 4 * i) }
+    let (a, b, c, d, e) = (engine.get(context, STATE), engine.get(context, STATE + 4), engine.get(context, STATE + 8), engine.get(context, STATE + 12), engine.get(context, STATE + 16))
+    let t: u32 = 0
+    while t < 80 {
+        let i = (t & 12).to_u64()
+        if i == 0 && t != 0 { Own.renew(mut words) }
+        let (w0, w1, w2, w3) = (words.w[i], words.w[i + 1], words.w[i + 2], words.w[i + 3])
+        if t < 20 {
+            let k: u32 = 0x5A82_7999
+            round(a, mut b, c, d, mut e, chosen(b, c, d) + k, w0)
+            round(e, mut a, b, c, mut d, chosen(a, b, c) + k, w1)
+            round(d, mut e, a, b, mut c, chosen(e, a, b) + k, w2)
+            round(c, mut d, e, a, mut b, chosen(d, e, a) + k, w3)
+        } else if t >= 40 && t < 60 {
+            let k: u32 = 0x8F1B_BCDC
+            round(a, mut b, c, d, mut e, most(b, c, d) + k, w0)
+            round(e, mut a, b, c, mut d, most(a, b, c) + k, w1)
+            round(d, mut e, a, b, mut c, most(e, a, b) + k, w2)
+            round(c, mut d, e, a, mut b, most(d, e, a) + k, w3)
+        } else {
+            let k: u32 = if t < 40 { 0x6ED9_EBA1 } else { 0xCA62_C1D6 }
+            round(a, mut b, c, d, mut e, odd(b, c, d) + k, w0)
+            round(e, mut a, b, c, mut d, odd(a, b, c) + k, w1)
+            round(d, mut e, a, b, mut c, odd(e, a, b) + k, w2)
+            round(c, mut d, e, a, mut b, odd(d, e, a) + k, w3)
+        }
+        let last = a
+        a = b
+        b = c
+        c = d
+        d = e
+        e = last
+        t += 4
+    }
+    engine.set(context, STATE, engine.get(context, STATE) + a)
+    engine.set(context, STATE + 4, engine.get(context, STATE + 4) + b)
+    engine.set(context, STATE + 8, engine.get(context, STATE + 8) + c)
+    engine.set(context, STATE + 12, engine.get(context, STATE + 12) + d)
+    engine.set(context, STATE + 16, engine.get(context, STATE + 16) + e)
+}
+
+@inline(always) @overflow(wrap)
+priv fn add_to_length(context: u32, bytes: u32) needs { std.Unsafe } {
+    let total = engine.get(context, TOTAL) + bytes
+    engine.set(context, TOTAL, total)
+    if total < bytes { engine.set(context, TOTAL + 4, engine.get(context, TOTAL + 4) + 1) }
+}
+
+/// `esp_internal_sha1_parallel_engine_process`: one block. The first one decides where the message is hashed.
+@inline(always) @overflow(wrap)
+priv fn hash(context: u32, block: u32, reads: bool) needs { std.Unsafe, Own, engine.Engine } {
+    let is_first = mode(context) == engine.UNUSED
+    if is_first { engine.set(context, MODE, if engine.Engine.try_lock(engine.SHA1) { engine.HARDWARE } else { engine.SOFTWARE }) }
+    if mode(context) != engine.HARDWARE { return hash_in_software(context, block) }
+    engine.Engine.hash(engine.SHA1, block, is_first)
+    if reads { engine.Engine.read(engine.SHA1, context + STATE) }
+}
+@export("mbedtls_internal_sha1_process")
+pub fn hash_block(context: u32, block: u32) -> i32 {
+    provide { std.Unsafe, Own, engine.Engine } {
+        hash(context, block, true)
+        0
+    }
+}
+
+@export("mbedtls_sha1_update")
+@overflow(wrap)
+pub fn update(context: u32, input: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Own, engine.Engine, idf.Libc } {
+        if bytes == 0 { return 0 }
+        let held = engine.get(context, TOTAL) & (BLOCK - 1)
+        add_to_length(context, bytes)
+        let (next, left) = (input, bytes)
+        if held != 0 && left >= BLOCK - held {
+            let _ = idf.Libc.copy(context + BUFFER + held, next, BLOCK - held)
+            hash(context, context + BUFFER, false)
+            next += BLOCK - held
+            left -= BLOCK - held
+            held = 0
+        }
+        while left >= BLOCK {
+            hash(context, next, false)
+            next += BLOCK
+            left -= BLOCK
+        }
+        if mode(context) == engine.HARDWARE { engine.Engine.read(engine.SHA1, context + STATE) }
+        if left > 0 { let _ = idf.Libc.copy(context + BUFFER + held, next, left) }
+        0
+    }
+}
+
+@export("mbedtls_sha1_finish")
+@overflow(wrap)
+pub fn finish(context: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Own, engine.Data, engine.Engine } {
+        let (low, high) = (engine.get(context, TOTAL), engine.get(context, TOTAL + 4))
+        let length = engine.Length { a: (low >> 29 | high << 3).swap_bytes(), b: (low << 3).swap_bytes(), c: 0, d: 0 }
+        let held = engine.get(context, TOTAL) & (BLOCK - 1)
+        let _ = Own.update(context, engine.Data.padding().raw().to_u32(), (if held < BLOCK - 8 { BLOCK - 8 } else { 2 * BLOCK - 8 }) - held)
+        let _ = Own.update_with(context, length, 8)
+        if mode(context) == engine.HARDWARE { engine.Engine.read(engine.SHA1, context + STATE) }
+        for i in 0..5u32 { engine.set_big(out + 4 * i, engine.get(context, STATE + 4 * i)) }
+        if mode(context) == engine.HARDWARE {
+            engine.Engine.unlock(engine.SHA1)
+            engine.set(context, MODE, engine.SOFTWARE)
+        }
+        0
+    }
+}
+
+pub fn root() {}
