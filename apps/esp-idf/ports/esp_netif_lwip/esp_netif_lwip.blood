@@ -405,6 +405,22 @@ priv fn ask(run: u32, netif: u32, a: u32) -> i32 needs { Callback, Data, Fn, Lwi
     in_lwip(mut m)
 }
 
+/// The same for a function that finds an interface, and puts it where `m.netif` says: that one, or 0. An `@export`, so that its caller has an address to give.
+priv extern service Own { fn ask_for(run: u32, mut netif: u32, a: u32, b: u32) -> i32 = "blood_netif_ask_for"; }
+@export("blood_netif_ask_for")
+pub fn ask_for(run: u32, place: u32, a: u32, b: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        let m = Message { run, netif: place, a, b, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+@inline(always)
+priv fn found(run: u32, a: u32, b: u32) -> u32 needs { Own } {
+    let netif: u32 = 0
+    let _ = Own.ask_for(run, mut netif, a, b)
+    netif
+}
+
 @export("esp_netif_tcpip_exec")
 pub fn exec(f: u32, context: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.exec().raw().to_u32(), f, context) } } }
 @export("blood_netif_exec")
@@ -628,7 +644,7 @@ priv fn configure(netif: u32, config: u32) -> i32 needs { std.Unsafe, Os, idf.Li
     idf.OK
 }
 
-/// `esp_netif_new_api`: the new interface, or 0.
+/// `esp_netif_new_api`: `m.netif` is where the new interface goes.
 @export("blood_netif_new")
 @overflow(wrap)
 pub fn do_new(at: u32) -> i32 {
@@ -638,12 +654,12 @@ pub fn do_new(at: u32) -> i32 {
         let base = if config == 0 { 0 } else { idf.load(config) }
         if base == 0 || get(base, 24) == 0 || List.by_key(get(base, 24)) != 0 {
             if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (config or if_key is NULL or duplicate key)\u{1b}[0m\n" } else { c"E (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (config or if_key is NULL or duplicate key)\n" }, config, 0) }
-            return 0
+            return FAIL
         }
         let both = DHCP_SERVER | DHCP_CLIENT
         if idf.load(base) & both == both {
             if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (DHCP server and client cannot be configured together)\u{1b}[0m\n" } else { c"E (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (DHCP server and client cannot be configured together)\n" }, config, 0) }
-            return 0
+            return FAIL
         }
         let netif = zeroed(NETIF_BYTES)
         let now = if netif == 0 { 0 } else { zeroed(12) }
@@ -653,7 +669,7 @@ pub fn do_new(at: u32) -> i32 {
             idf.Libc.free(before)
             idf.Libc.free(now)
             idf.Libc.free(netif)
-            return 0
+            return FAIL
         }
         set(netif, IP_INFO, now)
         set(netif, OLD_IP_INFO, before)
@@ -664,22 +680,23 @@ pub fn do_new(at: u32) -> i32 {
             if get(netif, DHCPS) == 0 {
                 if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Failed to create dhcp server handle\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to create dhcp server handle\n" }, 0, 0) }
                 end(netif)
-                return 0
+                return FAIL
             }
         }
         let code = configure(netif, config)
         if code != idf.OK {
             if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Initial configuration of esp_netif failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: Initial configuration of esp_netif failed with %d\n" }, code.to_u32(), 0) }
             end(netif)
-            return 0
+            return FAIL
         }
         set(lwip, L_STATE, netif)
         if idf.load(callback_at()) == 0 { Interface.add_callback(callback_at(), Fn.changed().raw().to_u32()) }
-        netif.to_i32()
+        idf.store(m.netif, netif)
+        idf.OK
     }
 }
 @export("esp_netif_new")
-pub fn new(config: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.new().raw().to_u32(), 0, config).to_u32() } } }
+pub fn new(config: u32) -> u32 { provide { Fn, Own } { found(Fn.new().raw().to_u32(), config, 0) } }
 
 /// `esp_netif_lwip_remove`.
 @inline(never)
@@ -727,28 +744,32 @@ pub fn destroy(netif: u32) { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log 
 pub fn do_by_key(at: u32) -> i32 {
     provide { std.Unsafe, List } {
         let m = message(at)
-        List.by_key(m.a).to_i32()
+        idf.store(m.netif, List.by_key(m.a))
+        idf.OK
     }
 }
 @export("esp_netif_get_handle_from_ifkey")
-pub fn by_key(key: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.by_key().raw().to_u32(), 0, key).to_u32() } } }
+pub fn by_key(key: u32) -> u32 { provide { Fn, Own } { found(Fn.by_key().raw().to_u32(), key, 0) } }
 
-/// The first interface the caller's function answers yes for: `m.netif` holds that, and `m.a` what it is given.
+/// The first interface the caller's function, `m.a`, answers yes for when it is given `m.b`.
 @export("blood_netif_find")
 pub fn do_find(at: u32) -> i32 {
     provide { std.Unsafe, List } {
         let m = message(at)
-        if m.netif == 0 { return 0 }
+        if m.a == 0 { return FAIL }
         let next = List.next(0)
         while next != 0 {
-            if provide { Callback } { Callback.matches(m.netif.to_u64(), next, m.a) } { return next.to_i32() }
+            if provide { Callback } { Callback.matches(m.a.to_u64(), next, m.b) } {
+                idf.store(m.netif, next)
+                return idf.OK
+            }
             next = List.next(next)
         }
-        0
+        FAIL
     }
 }
 @export("esp_netif_find_if")
-pub fn find(matches: u32, context: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.find().raw().to_u32(), matches, context).to_u32() } } }
+pub fn find(matches: u32, context: u32) -> u32 { provide { Fn, Own } { found(Fn.find().raw().to_u32(), matches, context) } }
 
 // The driver.
 
