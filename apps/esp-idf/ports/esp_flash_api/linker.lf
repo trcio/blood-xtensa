@@ -1,0 +1,42 @@
+# What esp_flash_api.c marks IRAM_ATTR and DRAM_ATTR, and the messages it prints with the flash cache off. IDF's C keeps
+# the two ways to find out about a chip's id, the protectable regions and the counters in flash, and so does this.
+[mapping:blood_esp_flash_api]
+archive: libspi_flash.a
+entries:
+    esp_flash_api: blood_flash_tag (noflash)
+    esp_flash_api: blood_flash_restore_failed (noflash)
+    if SPI_FLASH_WARN_SETTING_ZERO_TO_ONE = y:
+        esp_flash_api: blood_flash_check_bits (noflash)
+        esp_flash_api: blood_flash_cannot_check (noflash)
+        esp_flash_api: blood_flash_not_erased (noflash)
+        esp_flash_api: blood_flash_sets_bits (noflash)
+    if SPI_FLASH_VERIFY_WRITE = y:
+        esp_flash_api: blood_flash_verify (noflash)
+        esp_flash_api: blood_flash_cannot_verify (noflash)
+    if SPI_FLASH_LOG_FAILED_WRITE = y:
+        esp_flash_api: blood_flash_bad_write (noflash)
+    esp_flash_api: blood_flash_start (noflash)
+    esp_flash_api: blood_flash_end (noflash)
+    esp_flash_api: blood_flash_check_chip (noflash)
+    esp_flash_api: blood_flash_end_and_flush (noflash)
+    esp_flash_api: blood_flash_bring_up (noflash)
+    esp_flash_api: blood_flash_read_id (noflash)
+    esp_flash_api: blood_flash_read_unique_id (noflash)
+    esp_flash_api: blood_flash_detect (noflash)
+    esp_flash_api: esp_flash_chip_driver_initialized (noflash)
+    esp_flash_api: esp_flash_init (noflash)
+    esp_flash_api: esp_flash_init_main (noflash)
+    esp_flash_api: esp_flash_get_physical_size (noflash)
+    esp_flash_api: esp_flash_get_size (noflash)
+    esp_flash_api: esp_flash_erase_chip (noflash)
+    esp_flash_api: esp_flash_erase_region (noflash)
+    esp_flash_api: esp_flash_get_chip_write_protect (noflash)
+    esp_flash_api: esp_flash_set_chip_write_protect (noflash)
+    esp_flash_api: esp_flash_get_protected_region (noflash)
+    esp_flash_api: esp_flash_set_protected_region (noflash)
+    esp_flash_api: esp_flash_read (noflash)
+    esp_flash_api: esp_flash_read_encrypted (noflash)
+    esp_flash_api: esp_flash_write (noflash)
+    esp_flash_api: esp_flash_write_encrypted (noflash)
+    esp_flash_api: esp_flash_get_io_mode (noflash)
+    esp_flash_api: esp_flash_set_io_mode (noflash)

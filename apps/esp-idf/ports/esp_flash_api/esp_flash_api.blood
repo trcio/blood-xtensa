@@ -1,0 +1,1207 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/esp_flash_api.c.
+
+/// The flash driver: everything `components/spi_flash/esp_flash_api.c` exports on the ESP32.
+///
+/// Every operation has the same frame. [[start]] takes the bus and, for the main flash, turns the cache off on both cores; the
+/// chip's driver does the work; [[end]] gives both back. Between the two only IRAM may run and only RAM may be read, and a
+/// buffer in flash or in external RAM has to be copied first. Long reads, writes and erases are cut into pieces with the cache on in
+/// between, so that other tasks and interrupts get their turn. After a write or an erase the last [[end]] waits until
+/// the cache has forgotten what it held.
+///
+/// `linker.lf` places what C marks `IRAM_ATTR`. Nothing here has a checked operation whose trap would report through
+/// flash, and the messages printed with the cache off are statics in RAM. The assertions' are in flash, as C's are.
+///
+/// `chip_drv`, `os_func` and the host's driver are C structs of function pointers. A call through one asks for
+/// null first ([[run]]), where C mostly doesn't.
+namespace esp_flash_api;
+
+/// `esp_flash_t`, by byte offset.
+priv const HOST: u32 = 0
+priv const DRIVER: u32 = 4
+priv const OS_FUNC: u32 = 8
+priv const OS_FUNC_DATA: u32 = 12
+priv const READ_MODE: u32 = 16
+priv const SIZE: u32 = 20
+priv const CHIP_ID: u32 = 24
+
+/// `spi_flash_chip_t`: what a chip's driver can do.
+priv const NAME: u32 = 0
+priv const PROBE: u32 = 8
+priv const DETECT_SIZE: u32 = 16
+priv const ERASE_SECTOR: u32 = 24
+priv const ERASE_BLOCK: u32 = 28
+priv const SECTOR_SIZE: u32 = 32
+priv const BLOCK_SIZE: u32 = 36
+priv const GET_CHIP_WRITE_PROTECT: u32 = 40
+priv const SET_CHIP_WRITE_PROTECT: u32 = 44
+priv const REGION_COUNT: u32 = 48
+priv const REGIONS: u32 = 52
+priv const GET_PROTECTED: u32 = 56
+priv const SET_PROTECTED: u32 = 60
+priv const READ: u32 = 64
+priv const WRITE: u32 = 68
+priv const WRITE_ENCRYPTED: u32 = 80
+priv const SET_IO_MODE: u32 = 88
+priv const GET_IO_MODE: u32 = 92
+priv const READ_ID: u32 = 96
+priv const YIELD: u32 = 104
+priv const SUSPEND_SETUP: u32 = 108
+priv const READ_UNIQUE_ID: u32 = 112
+priv const GET_CAPS: u32 = 116
+/// What [[GET_CAPS]] answers: `SPI_FLASH_CHIP_CAP_SUSPEND`, `_32MB_SUPPORT` and `_UNIQUE_ID`.
+priv const CAN_SUSPEND: u32 = 1
+priv const HAS_32MB: u32 = 2
+priv const HAS_UNIQUE_ID: u32 = 4
+
+/// `esp_flash_os_functions_t`.
+priv const OS_START: u32 = 0
+priv const OS_END: u32 = 4
+priv const OS_REGION_PROTECTED: u32 = 8
+priv const OS_GET_BUFFER: u32 = 16
+priv const OS_RELEASE_BUFFER: u32 = 20
+
+/// `spi_flash_host_inst_t.driver` and `memspi_host_inst_t.spi`, then `spi_flash_host_driver_t`.
+priv const HOST_DRIVER: u32 = 0
+priv const HOST_SPI: u32 = 4
+priv const HOST_CONFIGURE: u32 = 0
+priv const HOST_READ_ID: u32 = 8
+priv const HOST_DIRECT_WRITE: u32 = 36
+priv const HOST_DIRECT_READ: u32 = 48
+priv const HOST_FLUSH: u32 = 68
+
+/// `rom_spiflash_api_func_t`: how an operation starts and ends, how a chip is checked, and how a write ends.
+priv const API_START: u32 = 0
+priv const API_END: u32 = 4
+priv const API_CHECK: u32 = 8
+priv const API_FLUSH: u32 = 12
+
+/// `esp_rom_spiflash_chip_t.device_id` and `.chip_size`.
+priv const ROM_ID: u32 = 0
+priv const ROM_SIZE: u32 = 4
+
+/// `esp_flash_counters_t`: reads, writes and erases, three words each.
+priv const READS: u32 = 0
+priv const WRITES: u32 = 12
+priv const ERASES: u32 = 24
+priv const COUNT: u32 = 0
+priv const TIME: u32 = 4
+priv const BYTES: u32 = 8
+
+/// `esp_flash_io_mode_t`: `SPI_FLASH_SLOWRD`, `_QOUT`, `_QIO` and `_OPI_FLAG`.
+priv const SLOW_READ: u32 = 0
+priv const QUAD_OUT: u32 = 4
+priv const QUAD_IO: u32 = 5
+priv const OCTAL: u32 = 16
+
+priv const INVALID_SIZE: i32 = 0x104
+priv const NO_RESPONSE: i32 = 0x108
+priv const NOT_ALLOWED: i32 = 0x10D
+priv const NOT_INITIALISED: i32 = 0x6003
+priv const UNSUPPORTED_CHIP: i32 = 0x6005
+priv const PROTECTED: i32 = 0x6006
+priv const FAILED: i32 = -1
+
+/// `SOC_DRAM_LOW` and `SOC_DRAM_HIGH`.
+priv const DRAM_LOW: u32 = 0x3FFA_E000
+priv const DRAM_HIGH: u32 = 0x4000_0000
+priv const MAX_READ: u32 = 16384
+priv const MAX_WRITE: u32 = sdkconfig.SPI_FLASH_WRITE_CHUNK_SIZE
+priv const VERIFY_BYTES: u32 = 64
+priv const COUNTERS: bool = sdkconfig.SPI_FLASH_ENABLE_COUNTERS != 0
+priv const VERIFY: bool = sdkconfig.SPI_FLASH_VERIFY_WRITE != 0
+priv const WARN_BITS: bool = sdkconfig.SPI_FLASH_WARN_SETTING_ZERO_TO_ONE != 0
+priv const MIB_16: u32 = 16 * 1024 * 1024
+
+/// 16, 32 and 64 bytes on the stack.
+@repr(C) @derive(Copy)
+pub struct Half { a: u32, b: u32, c: u32, d: u32 }
+@repr(C) @derive(Copy)
+pub struct Row { first: Half, second: Half }
+@repr(C) @derive(Copy)
+pub struct Verified { words: [u32; 16] }
+priv const HALF_BYTES: u32 = 16
+priv const ROW_BYTES: u32 = 32
+
+priv extern service Data {
+    /// `default_spiflash_rom_api` and the pointer to it, which C exports and nothing in IDF changes.
+    @c_static("blood_flash_api", init: ["blood_flash_start", "blood_flash_end", "blood_flash_check_chip", "blood_flash_end_and_flush"]) fn own_api() -> std.ffi.MutPtr<u32>;
+    @c_static("rom_spiflash_api_funcs", init: ["blood_flash_api"]) fn api() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_flash_counters", init: [0; 9]) fn counters() -> std.ffi.MutPtr<u32>;
+    @c_symbol("esp_flash_default_chip") fn default_chip() -> std.ffi.Ptr<u32>;
+    @c_symbol("esp_flash_registered_chips") fn registered() -> std.ffi.Ptr<u32>;
+    @c_symbol("g_rom_flashchip") fn rom_chip() -> std.ffi.Ptr<u32>;
+    // Messages for when the cache is off, each a whole line for `esp_rom_printf`. The first is the tag, "spi_flash".
+    @c_static("blood_flash_tag", init: [0x5F69_7073, 0x7361_6C66, 0x0000_0068], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_restore_failed", init: [0x7325_2045, 0x6572_203A, 0x726F_7473, 0x6163_2065, 0x2065_6863, 0x6C69_6166, 0x0000_0A0A], const: true) fn restore_failed() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_cannot_check", init: [0x7325_2045, 0x6166_203A, 0x6465_6C69, 0x206F_7420, 0x6461_6572, 0x616C_6620, 0x7420_6873, 0x6576_206F, 0x7966_6972, 0x2066_6920, 0x7474_6573, 0x2067_6E69,
+        0x6F72_657A, 0x206F_7420, 0x2C65_6E6F, 0x7272_6520, 0x7830_203A, 0x000A_7825], const: true) fn cannot_check() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_not_erased", init: [0x7325_2057, 0x7257_203A, 0x2065_7469, 0x6F20_7461, 0x6573_6666, 0x7830_2074, 0x6220_7825, 0x6E20_7475, 0x6520_746F, 0x6573_6172, 0x3028_2064, 0x3830_2578,
+        0x000A_2978], const: true) fn not_erased() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_sets_bits", init: [0x7325_2057, 0x7257_203A, 0x2065_7469, 0x6F20_7461, 0x6573_6666, 0x7830_2074, 0x7220_7825, 0x6575_7165, 0x2073_7473, 0x3025_7830, 0x6220_7838, 0x7720_7475,
+        0x206C_6C69, 0x7469_7277, 0x7830_2065, 0x7838_3025, 0x203E_2D20, 0x3025_7830, 0x000A_7838], const: true) fn sets_bits() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_cannot_verify", init: [0x7325_2045, 0x6166_203A, 0x6465_6C69, 0x206F_7420, 0x6461_6572, 0x616C_6620, 0x7420_6873, 0x6576_206F, 0x7966_6972, 0x6572_7020, 0x756F_6976, 0x7277_2073,
+        0x2C65_7469, 0x7272_6520, 0x7830_203A, 0x000A_7825], const: true) fn cannot_verify() -> std.ffi.Ptr<u32>;
+    @c_static("blood_flash_bad_write", init: [0x7325_2045, 0x6142_203A, 0x7277_2064, 0x2065_7469, 0x2520_7461, 0x666F_2064, 0x7465_7366, 0x7830_203A, 0x202C_7825, 0x6570_7865, 0x6465_7463, 0x7830_203A,
+        0x7838_3025, 0x6572_202C, 0x6162_6461, 0x203A_6B63, 0x3025_7830, 0x000A_7838], const: true) fn bad_write() -> std.ffi.Ptr<u32>;
+}
+
+/// Calls through C's function pointers.
+priv extern service Call {
+    @indirect fn one(f: u64, a: u32) -> i32;
+    @indirect fn two(f: u64, a: u32, b: u32) -> i32;
+    @indirect fn three(f: u64, a: u32, b: u32, c: u32) -> i32;
+    @indirect fn four(f: u64, a: u32, b: u32, c: u32, d: u32) -> i32;
+    @indirect fn check(f: u64, mut chip: u32) -> i32;
+    @indirect fn flush(f: u64, chip: u32, e: i32, acquired: bool, at: u32, bytes: u32) -> i32;
+    @indirect fn answer(f: u64, chip: u32, mut out: u32) -> i32;
+    @indirect fn answer_wide(f: u64, chip: u32, mut out: u64) -> i32;
+    @indirect fn with_wide(f: u64, chip: u32, value: u64) -> i32;
+    @indirect fn with_bool(f: u64, chip: u32, value: bool) -> i32;
+    @indirect fn direct(f: u64, host: u32, buffer: u32) -> bool;
+    @indirect fn get_buffer(f: u64, arg: u32, wanted: u32, mut got: u32) -> u32;
+    @indirect fn write_row(f: u64, chip: u32, from: Row, at: u32, bytes: u32) -> i32;
+    @indirect fn read_verified(f: u64, chip: u32, mut to: Verified, at: u32, bytes: u32) -> i32;
+}
+
+/// This file's own functions, called by name: `linker.lf` places each one, and a direct call would bring in a second copy.
+priv extern service Own {
+    fn bring_up(chip: u32, main: bool) -> i32 = "blood_flash_bring_up";
+    fn detect(chip: u32) -> i32 = "blood_flash_detect";
+    fn read_id(chip: u32, out: u32, sure: bool) -> i32 = "blood_flash_read_id";
+    fn read_id_word(chip: u32, mut out: u32, sure: bool) -> i32 = "blood_flash_read_id";
+    fn read_unique_id(chip: u32, out: u32) -> i32 = "blood_flash_read_unique_id";
+    fn physical_size(chip: u32, mut out: u32) -> i32 = "esp_flash_get_physical_size";
+    fn physical_size_to(chip: u32, out: u32) -> i32 = "esp_flash_get_physical_size";
+    fn size(chip: u32, mut out: u32) -> i32 = "esp_flash_get_size";
+    fn erase_region(chip: u32, at: u32, bytes: u32) -> i32 = "esp_flash_erase_region";
+    fn read_encrypted(chip: u32, at: u32, mut to: Half, bytes: u32) -> i32 = "esp_flash_read_encrypted";
+    fn read_encrypted_verified(chip: u32, at: u32, mut to: Verified, bytes: u32) -> i32 = "esp_flash_read_encrypted";
+    fn check_bits(chip: u32, at: u32, bytes: u32, from: u32, encrypted: bool) -> i32 = "blood_flash_check_bits";
+    fn check_bits_row(chip: u32, at: u32, bytes: u32, from: Row, encrypted: bool) -> i32 = "blood_flash_check_bits";
+    fn verify(chip: u32, at: u32, bytes: u32, from: u32, encrypted: bool) -> i32 = "blood_flash_verify";
+    fn verify_row(chip: u32, at: u32, bytes: u32, from: Row, encrypted: bool) -> i32 = "blood_flash_verify";
+    fn dump(file: u32) = "esp_flash_dump_counters";
+}
+
+priv extern service Os {
+    fn map(at: u32, bytes: u32, memory: u32, mut out: u32, mut handle: u32) -> i32 = "spi_flash_mmap";
+    fn unmap(handle: u32) = "spi_flash_munmap";
+    fn enable_functions(chip: u32) -> i32 = "esp_flash_app_enable_os_functions";
+    fn disable_functions(chip: u32) -> i32 = "esp_flash_app_disable_os_functions";
+    fn cpu_hz() -> i32 = "esp_clk_cpu_freq";
+    fn reent() -> u32 = "__getreent";
+    fn copy_half(mut to: Half, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn copy_row(mut to: Row, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn line(file: u32, format: std.ffi.CStr, ...count: u32, time: u32, bytes: u32) -> i32 = "fprintf";
+    @asm("rsr.ccount %0") fn cycles() -> u32;
+}
+
+/// `ESP_DRAM_LOGE` and `ESP_DRAM_LOGW`: the line and the tag in RAM, then what the line takes. The last is for text in flash.
+priv extern service Ram {
+    fn one(format: u32, ...tag: u32, a: i32) = "esp_rom_printf";
+    fn two(format: u32, ...tag: u32, a: u32, b: u32) = "esp_rom_printf";
+    fn four(format: u32, ...tag: u32, a: u32, b: u32, c: u32, d: u32) = "esp_rom_printf";
+    fn text(format: std.ffi.CStr, ...tag: std.ffi.CStr, text: std.ffi.CStr) = "esp_rom_printf";
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"esp_flash_api.c", line, func, expr) }
+
+// Logging. In line, since a function that is handed a `CStr` checks it.
+
+/// `_ESP_LOG_EARLY_ENABLED(level)`.
+@inline(always)
+priv fn early_at(level: u32) -> bool needs { std.Unsafe, idf.Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= level && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= level
+}
+/// `ESP_EARLY_LOGx` for a line that ends in a string C holds: `format` and `colored` are the whole line, without and
+/// with `CONFIG_LOG_COLORS`.
+@inline(always)
+priv fn early_name(level: u32, format: std.ffi.CStr, colored: std.ffi.CStr, name: u32) needs { std.Unsafe, idf.Log, idf.Early } {
+    if early_at(level) { idf.Early.number(if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), c"spi_flash", name) }
+}
+@inline(always)
+priv fn no_caps() needs { std.Unsafe, idf.Log, idf.Early } { idf.early_warn(c"spi_flash", c"get_chip_caps function pointer hasn't been initialized") }
+
+/// `io_mode_str`.
+@inline(always)
+priv fn mode_name(mode: u32) -> std.ffi.CStr {
+    if mode == 0 { c"slowrd" } else if mode == 1 { c"fastrd" } else if mode == 2 { c"dout" } else if mode == 3 { c"dio" } else if mode == 4 { c"qout" } else if mode == 5 { c"qio" } else if mode == 16 {
+        c"opi_str"
+    } else if mode == 17 { c"opi_dtr" } else { c"not used" }
+}
+
+// Calls through pointers
+
+/// The word at `offset` of the struct whose address is at `at`: `chip->chip_drv->read`, say.
+@inline(always) @overflow(wrap)
+priv fn through(at: u32, offset: u32) -> u32 needs { std.Unsafe } { idf.load(idf.load(at) + offset) }
+/// An operation of the chip's driver.
+@inline(always) @overflow(wrap)
+priv fn op(chip: u32, offset: u32) -> u32 needs { std.Unsafe } { through(chip + DRIVER, offset) }
+
+@inline(always)
+priv fn run(f: u32, a: u32) -> i32 needs { Call } {
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.one(f.to_u64(), a)
+}
+@inline(always)
+priv fn run2(f: u32, a: u32, b: u32) -> i32 needs { Call } {
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.two(f.to_u64(), a, b)
+}
+@inline(always)
+priv fn run3(f: u32, a: u32, b: u32, c: u32) -> i32 needs { Call } {
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.three(f.to_u64(), a, b, c)
+}
+@inline(always)
+priv fn run4(f: u32, a: u32, b: u32, c: u32, d: u32) -> i32 needs { Call } {
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.four(f.to_u64(), a, b, c, d)
+}
+
+@inline(always)
+priv fn api(offset: u32) -> u32 needs { std.Unsafe, Data } { through(Data.api().raw().to_u32(), offset) }
+@inline(always)
+priv fn start(chip: u32) -> i32 needs { Call, std.Unsafe, Data } { run(api(API_START), chip) }
+@inline(always) @overflow(wrap)
+priv fn end(chip: u32, e: i32) -> i32 needs { Call, std.Unsafe, Data } { run2(api(API_END), chip, e.to_u32()) }
+/// Ends a write or an erase of a range: the cache forgets it before it is turned on. `acquired` says whether [[start]] is
+/// still to be ended.
+@inline(always)
+priv fn end_and_flush(chip: u32, e: i32, acquired: bool, at: u32, bytes: u32) -> i32 needs { Call, std.Unsafe, Data } {
+    let f = api(API_FLUSH)
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.flush(f.to_u64(), chip, e, acquired, at, bytes)
+}
+/// Puts the main flash in for a null chip, and answers whether the chip can be used.
+@inline(always)
+priv fn checked(mut chip: u32) -> i32 needs { Call, std.Unsafe, Data } {
+    let f = api(API_CHECK)
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.check(f.to_u64(), mut chip)
+}
+/// The same, for one that has to have an operation as well: C's `VERIFY_CHIP_OP`.
+@inline(always)
+priv fn checked_for(mut chip: u32, offset: u32) -> i32 needs { Call, std.Unsafe, Data } {
+    let e = checked(mut chip)
+    if e == idf.OK && op(chip, offset) == 0 { UNSUPPORTED_CHIP } else { e }
+}
+
+/// Whether a write or an erase of this range may go ahead: C's `CHECK_WRITE_ADDRESS`. It looks at the partition table, so the
+/// cache is still on.
+@inline(always) @overflow(wrap)
+priv fn may_write(chip: u32, at: u32, bytes: u32) -> i32 needs { Call, std.Unsafe, idf.Libc } {
+    let f = through(chip + OS_FUNC, OS_REGION_PROTECTED)
+    if f == 0 { return idf.OK }
+    let e = run3(f, idf.load(chip + OS_FUNC_DATA), at, bytes)
+    if e == idf.OK || e == NOT_ALLOWED { return e }
+    if sdkconfig.SPI_FLASH_DANGEROUS_WRITE_ABORTS != 0 { idf.Libc.abort() }
+    idf.INVALID_ARG
+}
+
+/// Lets other tasks in, if the driver has a way to and it is time. Errors stop the operation.
+@inline(always)
+priv fn give_way(chip: u32) -> i32 needs { Call, std.Unsafe } {
+    let f = op(chip, YIELD)
+    if f == 0 { idf.OK } else { run2(f, chip, 0) }
+}
+
+@inline(always)
+priv fn in_dram(at: u32) -> bool { at >= DRAM_LOW && at < DRAM_HIGH }
+/// Whether the hardware can take a buffer as it is, though it isn't in internal memory.
+@inline(always) @overflow(wrap)
+priv fn host_takes(chip: u32, offset: u32, buffer: u32) -> bool needs { Call, std.Unsafe } {
+    let host = idf.load(chip + HOST)
+    let f = through(host + HOST_DRIVER, offset)
+    if f == 0 { return false }
+    Call.direct(f.to_u64(), host, buffer)
+}
+
+// Counting
+
+@inline(always)
+priv fn count_from() -> u32 needs { Os } { if COUNTERS { Os.cycles() } else { 0 } }
+@inline(always) @overflow(wrap)
+priv fn count_to(kind: u32, from: u32) needs { std.Unsafe, Data, Os } {
+    if COUNTERS {
+        let at = Data.counters().raw().to_u32() + kind
+        idf.store(at + COUNT, idf.load(at + COUNT) + 1)
+        let mhz = Os.cpu_hz().to_u32() / 1000000
+        if mhz != 0 { idf.store(at + TIME, idf.load(at + TIME) + (Os.cycles() - from) / mhz) }
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn count_bytes(kind: u32, bytes: u32) needs { std.Unsafe, Data } {
+    if COUNTERS {
+        let at = Data.counters().raw().to_u32() + kind + BYTES
+        idf.store(at, idf.load(at) + bytes)
+    }
+}
+
+@export("esp_flash_get_counters")
+pub fn get_counters() -> u32 { provide { Data } { Data.counters().raw().to_u32() } }
+@export("spi_flash_get_counters")
+pub fn get_counters_old() -> u32 { provide { Data } { Data.counters().raw().to_u32() } }
+@export("esp_flash_reset_counters")
+pub fn reset_counters() { provide { std.Unsafe, Data } { clear_counters() } }
+@export("spi_flash_reset_counters")
+pub fn reset_counters_old() { provide { std.Unsafe, Data } { clear_counters() } }
+@inline(always) @overflow(wrap)
+priv fn clear_counters() needs { std.Unsafe, Data } { for i in 0..9u32 { idf.store(Data.counters().raw().to_u32() + 4 * i, 0) } }
+
+@export("esp_flash_dump_counters")
+@overflow(wrap)
+pub fn dump_counters(file: u32) {
+    provide { std.Unsafe, Data, Os } {
+        if file == 0 { return }
+        let at = Data.counters().raw().to_u32()
+        let _ = Os.line(file, c" read: count=%8ld  time=%8ldus  bytes=%8ld\n", idf.load(at + READS + COUNT), idf.load(at + READS + TIME), idf.load(at + READS + BYTES))
+        let _ = Os.line(file, c"write: count=%8ld  time=%8ldus  bytes=%8ld\n", idf.load(at + WRITES + COUNT), idf.load(at + WRITES + TIME), idf.load(at + WRITES + BYTES))
+        let _ = Os.line(file, c"erase: count=%8ld  time=%8ldus  bytes=%8ld\n", idf.load(at + ERASES + COUNT), idf.load(at + ERASES + TIME), idf.load(at + ERASES + BYTES))
+    }
+}
+/// To `stdout`, the third word of `struct _reent`.
+@export("spi_flash_dump_counters")
+@overflow(wrap)
+pub fn dump_counters_old() { provide { std.Unsafe, Os, Own } { Own.dump(idf.load(Os.reent() + 8)) } }
+
+// The frame of an operation
+
+@export("blood_flash_start")
+@overflow(wrap)
+pub fn start_default(chip: u32) -> i32 {
+    provide { std.Unsafe } { provide { Call } {
+        let functions = idf.load(chip + OS_FUNC)
+        if functions != 0 && idf.load(functions + OS_START) != 0 {
+            let e = run(idf.load(functions + OS_START), idf.load(chip + OS_FUNC_DATA))
+            if e != idf.OK { return e }
+        }
+        let host = idf.load(chip + HOST)
+        let _ = run(through(host + HOST_DRIVER, HOST_CONFIGURE), host)
+        idf.OK
+    } }
+}
+
+/// Answers `e`, the operation's own error, before one of ending it.
+@export("blood_flash_end")
+@overflow(wrap)
+pub fn end_default(chip: u32, e: i32) -> i32 {
+    provide { std.Unsafe } { provide { Call } {
+        let functions = idf.load(chip + OS_FUNC)
+        if functions == 0 || idf.load(functions + OS_END) == 0 { return e }
+        let ended = run(idf.load(functions + OS_END), idf.load(chip + OS_FUNC_DATA))
+        if e == idf.OK { ended } else { e }
+    } }
+}
+
+@export("blood_flash_check_chip")
+@overflow(wrap)
+pub fn check_chip_default(inout: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        if idf.load(inout) == 0 { idf.store(inout, Data.default_chip().read_unchecked()) }
+        let chip = idf.load(inout)
+        if chip == 0 || idf.load(chip + DRIVER) == 0 { NOT_INITIALISED } else { idf.OK }
+    }
+}
+
+@export("blood_flash_end_and_flush")
+@overflow(wrap)
+pub fn end_and_flush_default(chip: u32, given: i32, acquired: bool, at: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let e = given
+        if !acquired {
+            let started = start(chip)
+            if started != idf.OK { return if e == idf.OK { started } else { e } }
+        }
+        let host = idf.load(chip + HOST)
+        let flush = through(host + HOST_DRIVER, HOST_FLUSH)
+        if flush != 0 {
+            let flushed = run3(flush, host, at, bytes)
+            if e == idf.OK { e = flushed }
+        }
+        end(chip, e)
+    } }
+}
+
+// Finding out which chip it is
+
+@export("esp_flash_chip_driver_initialized")
+@overflow(wrap)
+pub fn driver_initialized(chip: u32) -> bool { provide { std.Unsafe } { idf.load(chip + DRIVER) != 0 } }
+
+/// Both ways to set a chip up. The main flash's runs before the log does, and its octal kind isn't asked for its id.
+@export("blood_flash_bring_up")
+@overflow(wrap)
+pub fn bring_up(chip: u32, main: bool) -> i32 {
+    provide { std.Unsafe, Data, Own, idf.Log, idf.Early } { provide { Call } {
+        if chip == 0 || idf.load(chip + HOST) == 0 || through(chip + HOST, HOST_DRIVER) == 0 || through(chip + HOST, HOST_SPI) == 0 { return idf.INVALID_ARG }
+        let octal = main && idf.load(chip + READ_MODE) >= OCTAL
+        let (id, e): (u32, i32) = (0, idf.OK)
+        if octal {
+            id = idf.load(Data.rom_chip().raw().to_u32() + ROM_ID)
+        } else {
+            // One that has just been powered on may answer nonsense at first.
+            let tries: u32 = 11
+            loop {
+                e = Own.read_id_word(chip, mut id, true)
+                tries -= 1
+                if e != NOT_INITIALISED || tries == 0 { break }
+            }
+        }
+        if e != idf.OK { return e }
+        idf.store(chip + CHIP_ID, id)
+        if idf.load(chip + DRIVER) == 0 {
+            e = Own.detect(chip)
+            if e != idf.OK { return e }
+        }
+
+        let size: u32 = 0
+        e = Own.physical_size(chip, mut size)
+        if e != idf.OK {
+            if main { idf.early_error(c"spi_flash", c"failed to get chip size") } else if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                idf.Log.text(idf.ERROR, c"spi_flash", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"spi_flash",
+                    c"failed to get chip size")
+            }
+            return e
+        }
+        let caps = op(chip, GET_CAPS)
+        if caps == 0 { no_caps() } else if run(caps, chip).to_u32() & HAS_32MB == 0 && size > MIB_16 {
+            idf.early_warn(c"spi_flash", c"Detected flash size > 16 MB, but access beyond 16 MB is not supported for this flash model yet.")
+        }
+        let mode = idf.load(chip + READ_MODE)
+        if main {
+            if early_at(idf.INFO) { idf.Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: flash io: %s\u{1b}[0m\n" } else { c"I (%lu) %s: flash io: %s\n" }, idf.Log.timestamp(), c"spi_flash", mode_name(mode)) }
+        } else if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+            idf.Log.text(idf.INFO, c"spi_flash", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: flash io: %s\u{1b}[0m\n" } else { c"I (%lu) %s: flash io: %s\n" }, idf.Log.timestamp(), c"spi_flash", mode_name(mode))
+        }
+
+        e = start(chip)
+        if e != idf.OK { return e }
+        if !octal {
+            e = run(op(chip, SET_IO_MODE), chip)
+            // Some chips, Winbond's for one, can't have quad mode turned off.
+            if e == NO_RESPONSE && mode != QUAD_IO && mode != QUAD_OUT { e = idf.OK }
+        }
+        end(chip, e)
+    } }
+}
+
+@export("esp_flash_init")
+pub fn init(chip: u32) -> i32 { provide { Own } { Own.bring_up(chip, false) } }
+@export("esp_flash_init_main")
+pub fn init_main(chip: u32) -> i32 { provide { Own } { Own.bring_up(chip, true) } }
+
+/// Reads the id by the chip's driver, or by its host's before it has one. To be `sure`, twice.
+@export("blood_flash_read_id")
+@overflow(wrap)
+pub fn read_id_core(chip: u32, out: u32, sure: bool) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let e = start(chip)
+        if e != idf.OK { return e }
+        let own = if idf.load(chip + DRIVER) != 0 { op(chip, READ_ID) } else { 0 }
+        let host = idf.load(chip + HOST)
+        let (f, arg) = if own != 0 { (own, chip) } else { (through(host + HOST_DRIVER, HOST_READ_ID), host) }
+        e = run2(f, arg, out)
+        if sure && e == idf.OK && f != 0 {
+            let again: u32 = 0
+            e = Call.answer(f.to_u64(), arg, mut again)
+            if e == idf.OK && again != idf.load(out) { e = NOT_INITIALISED }
+        }
+        end(chip, e)
+    } }
+}
+
+@export("esp_flash_read_chip_id")
+pub fn read_chip_id(chip: u32, out: u32) -> i32 { provide { Own } { Own.read_id(chip, out, true) } }
+
+@export("esp_flash_read_id")
+pub fn read_id(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Own } { provide { Call } {
+        let chip = given
+        let e = checked(mut chip)
+        // A chip that isn't set up yet has an id too.
+        if e != idf.OK && !(e == NOT_INITIALISED && chip != 0) { return e }
+        if out == 0 { idf.INVALID_ARG } else { Own.read_id(chip, out, false) }
+    } }
+}
+
+@export("blood_flash_read_unique_id")
+pub fn read_unique_id_core(chip: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let e = start(chip)
+        if e != idf.OK { return e }
+        end(chip, run2(op(chip, READ_UNIQUE_ID), chip, out))
+    } }
+}
+
+@export("esp_flash_read_unique_chip_id")
+pub fn read_unique_chip_id(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, idf.Log, idf.Early } { provide { Call } {
+        let chip = given
+        let e = checked(mut chip)
+        if e != idf.OK { return e }
+        let caps = op(chip, GET_CAPS)
+        if caps == 0 { no_caps() } else if run(caps, chip).to_u32() & HAS_UNIQUE_ID == 0 {
+            early_name(idf.ERROR, c"E (%lu) %s: chip %s doesn't support reading unique id\n", c"\u{1b}[0;31mE (%lu) %s: chip %s doesn't support reading unique id\u{1b}[0m\n", op(chip, NAME))
+            return idf.NOT_SUPPORTED
+        }
+        if out == 0 { idf.INVALID_ARG } else { Own.read_unique_id(chip, out) }
+    } }
+}
+
+/// Tries the drivers there are, one operation each, since the list of them may be in flash.
+@export("blood_flash_detect")
+@overflow(wrap)
+pub fn detect(chip: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log, idf.Early } { provide { Call } {
+        let next = Data.registered().read_unchecked()
+        while idf.load(next) != 0 && idf.load(chip + DRIVER) == 0 {
+            idf.store(chip + DRIVER, idf.load(next))
+            early_name(idf.DEBUG, c"D (%lu) %s: trying chip: %s\n", c"D (%lu) %s: trying chip: %s\u{1b}[0m\n", op(chip, NAME))
+            let e = start(chip)
+            if e != idf.OK { return e }
+            if run2(op(chip, PROBE), chip, idf.load(chip + CHIP_ID)) != idf.OK { idf.store(chip + DRIVER, 0) }
+            next += 4
+            e = end(chip, idf.OK)
+            if e != idf.OK { return e }
+        }
+        if idf.load(chip + DRIVER) == 0 { return idf.NOT_FOUND }
+        early_name(idf.INFO, c"I (%lu) %s: detected chip: %s\n", c"\u{1b}[0;32mI (%lu) %s: detected chip: %s\u{1b}[0m\n", op(chip, NAME))
+        idf.OK
+    } }
+}
+
+@export("esp_flash_get_physical_size")
+@overflow(wrap)
+pub fn get_physical_size(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, DETECT_SIZE)
+        if e != idf.OK { return e }
+        if out == 0 { return idf.INVALID_ARG }
+        e = start(chip)
+        if e != idf.OK { return e }
+        let size: u32 = 0
+        let f = op(chip, DETECT_SIZE)
+        if f != 0 { e = Call.answer(f.to_u64(), chip, mut size) }
+        if e == idf.OK {
+            // One that is set already is the project's own setting.
+            if idf.load(chip + SIZE) == 0 { idf.store(chip + SIZE, size) }
+            idf.store(out, size)
+        }
+        end(chip, e)
+    } }
+}
+
+@export("esp_flash_get_size")
+@overflow(wrap)
+pub fn get_size(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Own } { provide { Call } {
+        let chip = given
+        let e = checked(mut chip)
+        if e != idf.OK { return e }
+        if out == 0 { return idf.INVALID_ARG }
+        if idf.load(chip + SIZE) == 0 { return Own.physical_size_to(chip, out) }
+        idf.store(out, idf.load(chip + SIZE))
+        idf.OK
+    } }
+}
+
+// Erasing
+
+@export("esp_flash_erase_chip")
+@overflow(wrap)
+pub fn erase_chip(chip: u32) -> i32 {
+    provide { Own, idf.Log } {
+        let size: u32 = 0
+        let e = Own.size(chip, mut size)
+        if e == idf.OK { return Own.erase_region(chip, 0, size) }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            idf.Log.number(idf.ERROR, c"spi_flash", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_flash_get_size failed, flash error code: %d\u{1b}[0m\n" } else {
+                c"E (%lu) %s: esp_flash_get_size failed, flash error code: %d\n"
+            }, idf.Log.timestamp(), c"spi_flash", e.to_u32())
+        }
+        e
+    }
+}
+
+/// The error, if an area the chip protects reaches into the range.
+@inline(always) @overflow(wrap)
+priv fn check_protected(chip: u32, at: u32, bytes: u32) -> i32 needs { Call, std.Unsafe, Data } {
+    let f = op(chip, GET_PROTECTED)
+    let count = op(chip, REGION_COUNT) & 0xFF
+    if f == 0 || count == 0 { return idf.OK }
+    let e = start(chip)
+    if e != idf.OK { return e }
+    let protected: u64 = 0
+    e = Call.answer_wide(f.to_u64(), chip, mut protected)
+    if e == idf.OK && protected != 0 {
+        let area = op(chip, REGIONS)
+        for i in 0..count {
+            let (start_at, size) = (idf.load(area), idf.load(area + 4))
+            if i < 64 && protected >> i & 1 != 0 && at + bytes > start_at && start_at + size > at { e = PROTECTED }
+            area += 8
+        }
+    }
+    end(chip, e)
+}
+
+@export("esp_flash_erase_region")
+@overflow(wrap)
+pub fn erase_region(given: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, ERASE_SECTOR)
+        if e != idf.OK { return e }
+        if op(chip, ERASE_BLOCK) == 0 { return UNSUPPORTED_CHIP }
+        e = may_write(chip, from, bytes)
+        if e != idf.OK { return e }
+        let (block, sector) = (op(chip, BLOCK_SIZE), op(chip, SECTOR_SIZE))
+        let began = count_from()
+        if sector == 0 || block % sector != 0 { return NOT_INITIALISED }
+        let size = idf.load(chip + SIZE)
+        if from > size || from + bytes > size || from % sector != 0 || bytes % sector != 0 { return idf.INVALID_ARG }
+        if bytes == 0 { return idf.OK }
+        e = check_protected(chip, from, bytes)
+        if e != idf.OK { return e }
+
+        let (at, left) = (from, bytes)
+        // Whether the bus is taken when the loop is left, and so still to be given back.
+        let acquired = false
+        loop {
+            // First, in case the last operation was only just now.
+            e = give_way(chip)
+            if e != idf.OK { return e }
+            e = start(chip)
+            if e != idf.OK { break }
+            acquired = true
+            let whole = sdkconfig.SPI_FLASH_BYPASS_BLOCK_ERASE == 0 && block != 0 && left >= block && at % block == 0
+            let step = if whole { block } else { sector }
+            e = run2(op(chip, if whole { ERASE_BLOCK } else { ERASE_SECTOR }), chip, at)
+            at += step
+            left -= step
+            count_bytes(ERASES, step)
+            check(left < bytes, 683, c"esp_flash_erase_region", c"len_remain < len")
+            // The cache has to forget the range before it is turned on, which `end` does. So the last piece is ended below.
+            if e != idf.OK || left == 0 { break }
+            e = end(chip, idf.OK)
+            if e != idf.OK { break }
+            acquired = false
+        }
+        count_to(ERASES, began)
+        end_and_flush(chip, e, acquired, from, bytes)
+    } }
+}
+
+// Protecting
+
+@export("esp_flash_get_chip_write_protect")
+pub fn get_chip_write_protect(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, GET_CHIP_WRITE_PROTECT)
+        if e != idf.OK { return e }
+        if out == 0 { return idf.INVALID_ARG }
+        e = start(chip)
+        if e != idf.OK { return e }
+        end(chip, run2(op(chip, GET_CHIP_WRITE_PROTECT), chip, out))
+    } }
+}
+
+@export("esp_flash_set_chip_write_protect")
+pub fn set_chip_write_protect(given: u32, protect: bool) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, SET_CHIP_WRITE_PROTECT)
+        if e != idf.OK { return e }
+        e = start(chip)
+        if e != idf.OK { return e }
+        let f = op(chip, SET_CHIP_WRITE_PROTECT)
+        if f != 0 { e = Call.with_bool(f.to_u64(), chip, protect) }
+        end(chip, e)
+    } }
+}
+
+@export("esp_flash_get_protectable_regions")
+pub fn get_protectable_regions(given: u32, out: u32, out_count: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        if out_count != 0 { idf.store(out_count, 0) }
+        let chip = given
+        let e = checked_for(mut chip, GET_PROTECTED)
+        if e != idf.OK { return e }
+        if out == 0 || out_count == 0 { return idf.INVALID_ARG }
+        idf.store(out_count, op(chip, REGION_COUNT) & 0xFF)
+        idf.store(out, op(chip, REGIONS))
+        idf.OK
+    } }
+}
+
+/// Which of the chip's regions this one is, or an error.
+@inline(always) @overflow(wrap)
+priv fn find_region(chip: u32, area: u32, mut index: u32) -> i32 needs { std.Unsafe } {
+    if area == 0 { return idf.INVALID_ARG }
+    let (at, count) = (op(chip, REGIONS), op(chip, REGION_COUNT) & 0xFF)
+    for i in 0..count {
+        if idf.load(at) == idf.load(area) && idf.load(at + 4) == idf.load(area + 4) {
+            index = i
+            return idf.OK
+        }
+        at += 8
+    }
+    idf.NOT_FOUND
+}
+
+@export("esp_flash_get_protected_region")
+pub fn get_protected_region(given: u32, area: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, GET_PROTECTED)
+        if e != idf.OK { return e }
+        if out == 0 { return idf.INVALID_ARG }
+        let index: u32 = 0
+        e = find_region(chip, area, mut index)
+        if e != idf.OK { return e }
+        e = start(chip)
+        if e != idf.OK { return e }
+        let mask: u64 = 0
+        let f = op(chip, GET_PROTECTED)
+        if f != 0 { e = Call.answer_wide(f.to_u64(), chip, mut mask) }
+        if e == idf.OK { idf.store_u8(out, if mask >> (index & 63) & 1 != 0 { 1 } else { 0 }) }
+        end(chip, e)
+    } }
+}
+
+@export("esp_flash_set_protected_region")
+pub fn set_protected_region(given: u32, area: u32, protect: bool) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, SET_PROTECTED)
+        if e != idf.OK { return e }
+        let index: u32 = 0
+        e = find_region(chip, area, mut index)
+        if e != idf.OK { return e }
+        e = start(chip)
+        if e != idf.OK { return e }
+        let mask: u64 = 0
+        let (get, set) = (op(chip, GET_PROTECTED), op(chip, SET_PROTECTED))
+        if get != 0 && set != 0 {
+            e = Call.answer_wide(get.to_u64(), chip, mut mask)
+            if e == idf.OK {
+                let bit = 1u64 << (index & 63)
+                e = Call.with_wide(set.to_u64(), chip, if protect { mask | bit } else { mask & ~bit })
+            }
+        }
+        end(chip, e)
+    } }
+}
+
+// Reading
+
+@export("esp_flash_read")
+@overflow(wrap)
+pub fn read(given: u32, out: u32, from: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, READ)
+        if e != idf.OK { return e }
+        let size = idf.load(chip + SIZE)
+        if out == 0 || from > size || from + bytes > size { return idf.INVALID_ARG }
+        if bytes == 0 { return idf.OK }
+
+        // With the cache off only internal memory can be written: another buffer is filled by way of one there.
+        let (buffer, chunk): (u32, u32) = (0, if bytes < MAX_READ { bytes } else { MAX_READ })
+        // Both are asked, as in C.
+        let taken = host_takes(chip, HOST_DIRECT_READ, out)
+        if !in_dram(out) && !taken {
+            let f = through(chip + OS_FUNC, OS_GET_BUFFER)
+            if f != 0 {
+                let got: u32 = 0
+                buffer = Call.get_buffer(f.to_u64(), idf.load(chip + OS_FUNC_DATA), chunk, mut got)
+                chunk = got
+            }
+            if buffer == 0 { return idf.NO_MEM }
+        }
+        let began = count_from()
+        let (to, at, left) = (out, from, bytes)
+        loop {
+            e = start(chip)
+            if e != idf.OK { break }
+            let n = if chunk < left { chunk } else { left }
+            e = run4(op(chip, READ), chip, if buffer != 0 { buffer } else { to }, at, n)
+            if e != idf.OK {
+                let _ = end(chip, e)
+                break
+            }
+            // Should this fail, what was read is still good.
+            e = end(chip, idf.OK)
+            if buffer != 0 { let _ = idf.Libc.copy(to, buffer, n) }
+            to += n
+            at += n
+            left -= n
+            count_bytes(READS, n)
+            if e != idf.OK || left == 0 { break }
+        }
+        let release = through(chip + OS_FUNC, OS_RELEASE_BUFFER)
+        if release != 0 { let _ = run2(release, idf.load(chip + OS_FUNC_DATA), buffer) }
+        count_to(READS, began)
+        e
+    } }
+}
+
+@export("esp_flash_read_encrypted")
+@overflow(wrap)
+pub fn read_encrypted(given: u32, from: u32, out: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Libc } { provide { Call } {
+        let chip = given
+        let e = checked(mut chip)
+        if e != idf.OK { return e }
+        if from + bytes > idf.load(Data.rom_chip().raw().to_u32() + ROM_SIZE) { return INVALID_SIZE }
+        if bytes == 0 { return idf.OK }
+        if out == 0 { return idf.INVALID_ARG }
+        let began = count_from()
+        // Only the cache decrypts.
+        let into = from & (sdkconfig.MMU_PAGE_SIZE - 1)
+        let (mapped, handle): (u32, u32) = (0, 0)
+        e = Os.map(from - into, bytes + into, 0, mut mapped, mut handle)
+        if e != idf.OK { return e }
+        let _ = idf.Libc.copy(out, mapped + into, bytes)
+        Os.unmap(handle)
+        count_bytes(READS, bytes)
+        count_to(READS, began)
+        idf.OK
+    } }
+}
+
+// Writing
+
+/// With `CONFIG_SPI_FLASH_WARN_SETTING_ZERO_TO_ONE`: warns of a write that wants to set a bit only erasing sets. The
+/// cache is off.
+///
+/// C compares every 64 bytes with the first 64 of the data, and counts words where it prints an offset. So does this.
+@export("blood_flash_check_bits")
+@overflow(wrap)
+pub fn check_bits(chip: u32, from: u32, bytes: u32, data: u32, encrypted: bool) -> i32 {
+    provide { std.Unsafe, Data, Ram, idf.Early } { provide { Call } {
+        let (at, left) = (from, bytes)
+        let found = Verified { words: [0; 16] }
+        while left != 0 {
+            let n = if left < VERIFY_BYTES { left } else { VERIFY_BYTES }
+            let e: i32 = UNSUPPORTED_CHIP
+            let f = op(chip, READ)
+            if f != 0 { e = Call.read_verified(f.to_u64(), chip, mut found, at, n) }
+            if e != idf.OK {
+                if early_at(idf.ERROR) { Ram.one(Data.cannot_check().raw().to_u32(), Data.tag().raw().to_u32(), e) }
+                return e
+            }
+            for r in 0..16u32 {
+                if r >= n / 4 { break }
+                let old = found.words[r]
+                if encrypted {
+                    if old != 0xFFFF_FFFF && early_at(idf.WARN) { Ram.two(Data.not_erased().raw().to_u32(), Data.tag().raw().to_u32(), at + r, old) }
+                } else {
+                    let new = idf.load(data + 4 * r)
+                    if old & new != new && early_at(idf.WARN) { Ram.four(Data.sets_bits().raw().to_u32(), Data.tag().raw().to_u32(), at + r, new, old, old & new) }
+                }
+            }
+            left -= n
+            at += n
+        }
+        idf.OK
+    } }
+}
+
+/// With `CONFIG_SPI_FLASH_VERIFY_WRITE`: reads back what was written. The cache is off, but for encrypted flash.
+@export("blood_flash_verify")
+@overflow(wrap)
+pub fn verify(chip: u32, from: u32, bytes: u32, data: u32, encrypted: bool) -> i32 {
+    provide { std.Unsafe, Data, Own, Ram, idf.Early } { provide { Call } {
+        let (at, left, expected) = (from, bytes, data)
+        let found = Verified { words: [0; 16] }
+        while left != 0 {
+            let n = if left < VERIFY_BYTES { left } else { VERIFY_BYTES }
+            let e: i32 = UNSUPPORTED_CHIP
+            let f = op(chip, READ)
+            if encrypted { e = Own.read_encrypted_verified(chip, at, mut found, n) } else if f != 0 { e = Call.read_verified(f.to_u64(), chip, mut found, at, n) }
+            if e != idf.OK {
+                if early_at(idf.ERROR) { Ram.one(Data.cannot_verify().raw().to_u32(), Data.tag().raw().to_u32(), e) }
+                return e
+            }
+            for r in 0..16u32 {
+                if r >= n / 4 { break }
+                let wanted = idf.load(expected + 4 * r)
+                if found.words[r] != wanted {
+                    if sdkconfig.SPI_FLASH_LOG_FAILED_WRITE != 0 && early_at(idf.ERROR) {
+                        Ram.four(Data.bad_write().raw().to_u32(), Data.tag().raw().to_u32(), r, at + r, wanted, found.words[r])
+                    }
+                    return FAILED
+                }
+            }
+            expected += n
+            left -= n
+            at += n
+        }
+        idf.OK
+    } }
+}
+
+/// Writes one piece, the bus taken, and looks at it before and after if the project says so.
+@inline(always)
+priv fn write_piece(chip: u32, data: u32, at: u32, bytes: u32) -> i32 needs { Call, std.Unsafe, Own } {
+    if WARN_BITS {
+        let e = Own.check_bits(chip, at, bytes, data, false)
+        if e != idf.OK { return e }
+    }
+    let e = run4(op(chip, WRITE), chip, data, at, bytes)
+    if VERIFY && e == idf.OK { Own.verify(chip, at, bytes, data, false) } else { e }
+}
+/// The same for a piece that was copied to the stack.
+@inline(always)
+priv fn write_copied(chip: u32, data: Row, at: u32, bytes: u32) -> i32 needs { Call, std.Unsafe, Own } {
+    if WARN_BITS {
+        let e = Own.check_bits_row(chip, at, bytes, data, false)
+        if e != idf.OK { return e }
+    }
+    let f = op(chip, WRITE)
+    if f == 0 { return UNSUPPORTED_CHIP }
+    let e: i32 = idf.OK
+    e = Call.write_row(f.to_u64(), chip, data, at, bytes)
+    if VERIFY && e == idf.OK { Own.verify_row(chip, at, bytes, data, false) } else { e }
+}
+
+/// `ESP_DRAM_LOGE(TAG, "restore cache fail\n")`.
+@inline(always)
+priv fn restore_failed() needs { std.Unsafe, Data, idf.Early } { idf.ram_error(Data.restore_failed().raw().to_u32(), Data.tag().raw().to_u32()) }
+
+@inline(always)
+priv fn empty_half() -> Half { Half { a: 0, b: 0, c: 0, d: 0 } }
+
+@export("esp_flash_write")
+@overflow(wrap)
+pub fn write(given: u32, data: u32, to: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own, idf.Libc, idf.Early } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, WRITE)
+        if e != idf.OK { return e }
+        e = may_write(chip, to, bytes)
+        if e != idf.OK { return e }
+        let size = idf.load(chip + SIZE)
+        if data == 0 || to > size || to + bytes > size { return idf.INVALID_ARG }
+        if bytes == 0 { return idf.OK }
+
+        // With the cache off only internal memory can be read: other data goes by the stack, 32 bytes at a time.
+        let taken = host_takes(chip, HOST_DIRECT_WRITE, data)
+        let direct = in_dram(data) || taken
+        let most = if direct { MAX_WRITE } else { ROW_BYTES }
+        let copied = Row { first: empty_half(), second: empty_half() }
+        let (from, at, left) = (data, to, bytes)
+        let acquired = false
+        let began = count_from()
+        loop {
+            let n = if left < most { left } else { most }
+            if !direct { let _ = Os.copy_row(mut copied, from, n) }
+            // First, in case the last operation was only just now.
+            e = give_way(chip)
+            if e != idf.OK { return e }
+            e = start(chip)
+            if e != idf.OK { break }
+            acquired = true
+            e = if direct { write_piece(chip, from, at, n) } else { write_copied(chip, copied, at, n) }
+            count_bytes(WRITES, n)
+            if e != idf.OK { break }
+            left -= n
+            check(left < bytes, 1080, c"esp_flash_write", c"len_remain < length")
+            // The cache has to forget the range before it is turned on. So the last piece is ended below.
+            if left == 0 { break }
+            e = end(chip, idf.OK)
+            if e != idf.OK { break }
+            acquired = false
+            at += n
+            from += n
+        }
+        count_to(WRITES, began)
+        let ended = end_and_flush(chip, e, acquired, to, bytes)
+        if e == idf.OK { return ended }
+        if ended != idf.OK { restore_failed() }
+        e
+    } }
+}
+
+/// Writes one row of 32 bytes to encrypted flash, which the hardware encrypts on the way.
+@inline(always)
+priv fn write_row(chip: u32, row: Row, at: u32) -> i32 needs { Call, std.Unsafe } {
+    let f = op(chip, WRITE_ENCRYPTED)
+    if f == 0 { return UNSUPPORTED_CHIP }
+    Call.write_row(f.to_u64(), chip, row, at, ROW_BYTES)
+}
+
+/// The key changes with every 32 bytes, so that much is written at a time. Where the data covers only half of that, the
+/// other half is read first and written again: it encrypts to the same bytes.
+///
+/// Data in internal memory is written with the bus taken once. Other data has to be read with the cache on, between two
+/// rows.
+///
+/// What happens after an error is C's to the letter: the bus is given back once more, even if it had not been taken.
+@export("esp_flash_write_encrypted")
+@overflow(wrap)
+pub fn write_encrypted(given: u32, to: u32, data: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Own, Ram, idf.Libc, idf.Early } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, WRITE)
+        if e != idf.OK { return e }
+        if chip != Data.default_chip().read_unchecked() { return idf.NOT_SUPPORTED }
+        e = may_write(chip, to, bytes)
+        if e != idf.OK { return e }
+        if data == 0 || to + bytes > idf.load(chip + SIZE) { return idf.INVALID_ARG }
+        if to % HALF_BYTES != 0 {
+            encrypted_error(c"flash encrypted write address must be 16 bytes aligned")
+            return idf.INVALID_ARG
+        }
+        if bytes == 0 { return idf.OK }
+        if bytes % HALF_BYTES != 0 {
+            encrypted_error(c"flash encrypted write length must be multiple of 16")
+            return INVALID_SIZE
+        }
+        let once = in_dram(data)
+        let began = count_from()
+        let (before, after) = (empty_half(), empty_half())
+        if to % ROW_BYTES != 0 { let _ = Own.read_encrypted(chip, to - HALF_BYTES, mut before, HALF_BYTES) }
+        if (to + bytes) % ROW_BYTES != 0 { let _ = Own.read_encrypted(chip, to + bytes, mut after, HALF_BYTES) }
+        if once {
+            e = start(chip)
+            if e != idf.OK {
+                encrypted_error(c"flash acquire lock failed")
+                return e
+            }
+        }
+
+        let done: u32 = 0
+        while done < bytes {
+            let at = to + done
+            let row = Row { first: before, second: after }
+            let n = HALF_BYTES
+            if at % ROW_BYTES != 0 {
+                at -= HALF_BYTES
+                let half = empty_half()
+                let _ = Os.copy_half(mut half, data + done, HALF_BYTES)
+                row.second = half
+            } else if bytes - done == HALF_BYTES {
+                let half = empty_half()
+                let _ = Os.copy_half(mut half, data + done, HALF_BYTES)
+                row.first = half
+            } else {
+                n = ROW_BYTES
+                let _ = Os.copy_row(mut row, data + done, ROW_BYTES)
+            }
+            if WARN_BITS {
+                e = Own.check_bits_row(chip, at, ROW_BYTES, row, true)
+                if e != idf.OK {
+                    let _ = end(chip, idf.OK)
+                    break
+                }
+            }
+            if !once {
+                e = start(chip)
+                if e != idf.OK { break }
+            }
+            e = write_row(chip, row, at)
+            if e != idf.OK { break }
+            if !once {
+                e = end(chip, idf.OK)
+                if e != idf.OK { break }
+            }
+            count_bytes(WRITES, ROW_BYTES)
+            if VERIFY {
+                if once {
+                    e = end(chip, idf.OK)
+                    if e != idf.OK { break }
+                }
+                e = Own.verify_row(chip, at, ROW_BYTES, row, true)
+                if e != idf.OK { break }
+                if once {
+                    e = start(chip)
+                    if e != idf.OK { break }
+                }
+            }
+            done += n
+        }
+        if e == idf.OK && once { e = end(chip, idf.OK) }
+        if e == idf.OK {
+            count_to(WRITES, began)
+            return end_and_flush(chip, idf.OK, false, to, bytes)
+        }
+        let _ = end(chip, idf.OK)
+        count_to(WRITES, began)
+        if end_and_flush(chip, e, false, to, bytes) != idf.OK { restore_failed() }
+        e
+    } }
+}
+
+/// `ESP_DRAM_LOGE`, for a message printed with the cache on: it stays in flash, where C keeps it in RAM.
+@inline(always)
+priv fn encrypted_error(text: std.ffi.CStr) needs { std.Unsafe, Ram, idf.Early } { if early_at(idf.ERROR) { Ram.text(c"E %s: %s\n", c"spi_flash", text) } }
+
+// For IDF's tests
+
+@export("esp_flash_get_io_mode")
+pub fn get_io_mode(given: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, GET_IO_MODE)
+        if e != idf.OK { return e }
+        e = start(chip)
+        if e != idf.OK { return e }
+        let mode: u32 = 0
+        let f = op(chip, GET_IO_MODE)
+        if f != 0 { e = Call.answer(f.to_u64(), chip, mut mode) }
+        e = end(chip, e)
+        if e == idf.OK { idf.store_u8(out, if mode == QUAD_OUT { 1 } else { 0 }) }
+        e
+    } }
+}
+
+@export("esp_flash_set_io_mode")
+@overflow(wrap)
+pub fn set_io_mode(given: u32, quad: bool) -> i32 {
+    provide { std.Unsafe, Data } { provide { Call } {
+        let chip = given
+        let e = checked_for(mut chip, SET_IO_MODE)
+        if e != idf.OK { return e }
+        idf.store(chip + READ_MODE, if quad { QUAD_OUT } else { SLOW_READ })
+        e = start(chip)
+        if e != idf.OK { return e }
+        end(chip, run(op(chip, SET_IO_MODE), chip))
+    } }
+}
+
+@export("esp_flash_suspend_cmd_init")
+pub fn suspend_cmd_init(chip: u32) -> i32 {
+    provide { std.Unsafe, idf.Log, idf.Early } { provide { Call } {
+        idf.early_warn(c"spi_flash", c"Flash suspend feature is enabled")
+        let caps = op(chip, GET_CAPS)
+        if caps == 0 {
+            idf.early_error(c"spi_flash", c"get_chip_caps function pointer hasn't been initialized")
+            return idf.INVALID_ARG
+        }
+        if run(caps, chip).to_u32() & CAN_SUSPEND == 0 {
+            idf.early_error(c"spi_flash", c"Suspend and resume may not supported for this flash model yet.")
+            return idf.NOT_SUPPORTED
+        }
+        run(op(chip, SUSPEND_SETUP), chip)
+    } }
+}
+
+@export("esp_flash_app_disable_protect")
+pub fn app_disable_protect(disable: bool) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        let chip = Data.default_chip().read_unchecked()
+        if disable { Os.disable_functions(chip) } else { Os.enable_functions(chip) }
+    }
+}
+
+pub fn root() {}
