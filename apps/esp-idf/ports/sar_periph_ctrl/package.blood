@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/port/esp32/sar_periph_ctrl.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "sar_periph_ctrl", entry: "sar_periph_ctrl.root", ffi: Ffi { symbols: ["*", "@asm"] } }

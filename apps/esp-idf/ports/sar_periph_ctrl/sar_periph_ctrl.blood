@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/sar_periph_ctrl.c, with parts of
+// components/hal/esp32/include/hal/sar_ctrl_ll.h.
+
+/// The power of the SAR, which the ADC and Wi-Fi's power detector share: every function
+/// `components/esp_hw_support/port/esp32/sar_periph_ctrl.c` exports.
+namespace sar_periph_ctrl;
+
+/// `force_xpd_sar` of `SENS_SAR_MEAS_WAIT2_REG`: 0 leaves the power to the state machine, 3 and 2 force it on and off.
+priv const REGISTER: u32 = 0x3FF4_880C
+priv const FIELD: u32 = 3 << 18
+priv const BY_HARDWARE: u32 = 0
+priv const ON: u32 = 3 << 18
+priv const OFF: u32 = 2 << 18
+
+priv extern service Data {
+    /// How many hold the power.
+    @c_static("blood_sar_users", init: [0]) fn users() -> std.ffi.MutPtr<u32>;
+    @c_symbol("rtc_spinlock") fn mux() -> std.ffi.MutPtr<u32>;
+}
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.mux().raw().to_u32() }
+
+@inline
+priv fn set_power(mode: u32) needs { std.Unsafe } { idf.reg_field(REGISTER, FIELD, mode) }
+
+@export("sar_periph_ctrl_init")
+pub fn init() { provide { std.Unsafe } { set_power(ON) } }
+
+@export("sar_periph_ctrl_power_enable")
+pub fn power_enable() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        set_power(ON)
+        idf.exit(mux())
+    }
+}
+
+@export("sar_periph_ctrl_power_disable")
+pub fn power_disable() {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        idf.enter(mux())
+        set_power(OFF)
+        idf.exit(mux())
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn acquire() needs { std.Unsafe, Data, idf.Rtos } {
+    idf.enter(mux())
+    let users = idf.load_i32(Data.users().raw().to_u32()) + 1
+    idf.store_i32(Data.users().raw().to_u32(), users)
+    if users == 1 { set_power(ON) }
+    idf.exit(mux())
+}
+
+@inline(never) @overflow(wrap)
+priv fn release() needs { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } {
+    idf.enter(mux())
+    let users = idf.load_i32(Data.users().raw().to_u32()) - 1
+    idf.store_i32(Data.users().raw().to_u32(), users)
+    if users < 0 {
+        idf.exit_from_task(mux())
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            idf.Log.text(idf.ERROR, c"sar_periph_ctrl", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"sar_periph_ctrl", c"s_sar_power_release called, but s_sar_power_on_cnt == 0")
+        }
+        idf.Libc.abort()
+    } else if users == 0 {
+        set_power(BY_HARDWARE)
+    }
+    idf.exit(mux())
+}
+
+@export("sar_periph_ctrl_pwdet_power_acquire")
+pub fn detector_acquire() { provide { std.Unsafe, Data, idf.Rtos } { acquire() } }
+@export("sar_periph_ctrl_pwdet_power_release")
+pub fn detector_release() { provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } { release() } }
+
+@export("sar_periph_ctrl_adc_oneshot_power_acquire")
+pub fn oneshot_acquire() { provide { std.Unsafe, Data, idf.Rtos } { acquire() } }
+@export("sar_periph_ctrl_adc_oneshot_power_release")
+pub fn oneshot_release() { provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } { release() } }
+
+@export("sar_periph_ctrl_adc_continuous_power_acquire")
+pub fn continuous_acquire() { provide { std.Unsafe, Data, idf.Rtos } { acquire() } }
+@export("sar_periph_ctrl_adc_continuous_power_release")
+pub fn continuous_release() { provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Log } { release() } }
+
+pub fn root() {}
