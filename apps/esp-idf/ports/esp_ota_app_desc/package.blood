@@ -1,0 +1,2 @@
+/// `components/app_update/esp_ota_app_desc.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_ota_app_desc", entry: "esp_ota_app_desc.root", ffi: Ffi { symbols: ["*", "@asm"] } }

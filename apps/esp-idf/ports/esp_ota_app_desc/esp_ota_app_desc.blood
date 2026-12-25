@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: 2017-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/app_update/esp_ota_app_desc.c.
+
+/// The old names of two functions of `esp_app_format`: both functions `components/app_update/esp_ota_app_desc.c`
+/// exports.
+namespace esp_ota_app_desc;
+
+priv extern service App {
+    fn description() -> u32 = "esp_app_get_description";
+    fn elf_sha256(to: u32, room: u32) -> i32 = "esp_app_get_elf_sha256";
+}
+
+@export("esp_ota_get_app_description")
+pub fn app_description() -> u32 { provide { App } { App.description() } }
+
+@export("esp_ota_get_app_elf_sha256")
+pub fn app_elf_sha256(to: u32, room: u32) -> i32 { provide { App } { App.elf_sha256(to, room) } }
+
+pub fn root() {}
