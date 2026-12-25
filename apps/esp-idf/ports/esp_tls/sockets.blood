@@ -1,0 +1,78 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/tcp_transport/transport_internal.c, transport_ssl.c and
+// transport_ws.c, and components/esp-tls/esp_tls.c.
+
+/// lwIP's sockets, for the ports of esp-tls and of the transports: each has a copy of this file, and
+/// `sockets_layout.h` beside it holds gcc to it.
+namespace sockets;
+
+/// `struct timeval`: 64 bits of seconds, in two words, then microseconds.
+@repr(C) @derive(Copy)
+pub struct Time { seconds: u32, seconds_high: u32, micros: i32, gap: u32 }
+pub const NO_TIME: Time = Time { seconds: 0, seconds_high: 0, micros: 0, gap: 0 }
+
+/// `fd_set`. C's macros take -1 for bit 31 of the first word, and so do these.
+@repr(C) @derive(Copy)
+pub struct Files { low: u32, high: u32 }
+@inline(always) @overflow(wrap)
+priv fn bit(fd: i32) -> u32 { fd.to_u32() & 31 }
+@inline(always)
+pub fn only(fd: i32) -> Files {
+    let word = 1u32 << bit(fd)
+    if fd > 31 { Files { low: 0, high: word } } else { Files { low: word, high: 0 } }
+}
+@inline(always)
+pub fn has(files: Files, fd: i32) -> bool { (if fd > 31 { files.high } else { files.low }) >> bit(fd) & 1 != 0 }
+
+/// `SOL_SOCKET` and `SO_ERROR`.
+priv const SOCKET_LEVEL: i32 = 0xFFF
+pub const PENDING_ERROR: i32 = 0x1007
+pub const NO_SOCKET: i32 = -1
+
+pub extern service Socket {
+    fn select_read(end: i32, mut read: Files, write: u32, mut error: Files, mut limit: Time) -> i32 = "select";
+    fn select_read_forever(end: i32, mut read: Files, write: u32, mut error: Files, limit: u32) -> i32 = "select";
+    fn select_write(end: i32, read: u32, mut write: Files, mut error: Files, mut limit: Time) -> i32 = "select";
+    fn select_write_forever(end: i32, read: u32, mut write: Files, mut error: Files, limit: u32) -> i32 = "select";
+    fn option(fd: i32, level: i32, name: i32, mut value: i32, mut bytes: u32) -> i32 = "lwip_getsockopt";
+    /// Without one of the sets, or a limit, for 0. The sets here are not on the caller's stack.
+    fn select(end: i32, read: u32, write: u32, error: u32, mut limit: Time) -> i32 = "select";
+    fn select_forever(end: i32, read: u32, write: u32, error: u32, limit: u32) -> i32 = "select";
+    fn select_connected(end: i32, read: u32, mut write: Files, error: u32, mut limit: Time) -> i32 = "select";
+    fn receive(fd: i32, buffer: u32, bytes: i32, flags: i32) -> i32 = "lwip_recv";
+    fn send(fd: i32, buffer: u32, bytes: i32, flags: i32) -> i32 = "lwip_send";
+    fn close(fd: i32) -> i32 = "close";
+    fn error_text(code: i32) -> u32 = "strerror";
+}
+
+/// Milliseconds, but not -1, which is for ever.
+@inline(always) @overflow(wrap)
+pub fn time(ms: i32) -> Time {
+    let seconds = ms / 1000
+    Time { seconds: seconds.to_u32(), seconds_high: (seconds >> 31).to_u32(), micros: (ms - seconds * 1000) * 1000, gap: 0 }
+}
+
+/// `select` on one socket, for something to read or for an error, for `ms` milliseconds or, with -1, for ever. The
+/// sets then say which it was.
+@inline(always) @overflow(wrap)
+pub fn wait_read(fd: i32, ms: i32, mut read: Files, mut error: Files) -> i32 needs { Socket } {
+    if ms == -1 { return Socket.select_read_forever(fd + 1, mut read, 0, mut error, 0) }
+    let limit = time(ms)
+    Socket.select_read(fd + 1, mut read, 0, mut error, mut limit)
+}
+/// The same for room to write.
+@inline(always) @overflow(wrap)
+pub fn wait_write(fd: i32, ms: i32, mut write: Files, mut error: Files) -> i32 needs { Socket } {
+    if ms == -1 { return Socket.select_write_forever(fd + 1, 0, mut write, mut error, 0) }
+    let limit = time(ms)
+    Socket.select_write(fd + 1, 0, mut write, mut error, mut limit)
+}
+/// A socket's pending error, which this clears.
+@inline(always)
+pub fn pending(fd: i32) -> i32 needs { Socket } {
+    let (code, bytes): (i32, u32) = (0, 4)
+    let _ = Socket.option(fd, SOCKET_LEVEL, PENDING_ERROR, mut code, mut bytes)
+    code
+}

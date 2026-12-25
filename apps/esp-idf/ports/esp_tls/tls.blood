@@ -1,0 +1,70 @@
+// SPDX-FileCopyrightText: 2019-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/private_include/esp_tls_private.h.
+
+/// `struct esp_tls`, a connection, for the ports of esp-tls's files. mbedTLS's own structures come first in it, and
+/// how big those are depends on two dozen of its options. So no number here says where a field is: C's compiler makes
+/// a symbol of each offset, whose address is the number, in `tls_layout.h`. The compiler loads it as it loads any address.
+namespace tls;
+
+pub extern service At {
+    @c_symbol("blood_tls_tail") fn tail() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_bytes") fn bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_tls_server_fd") fn server_fd() -> std.ffi.Ptr<u32>;
+}
+
+/// The fields after mbedTLS's, from the socket on: what reads and writes, how far the connection has come, two sets for
+/// `select`, whether it is TLS at all, which end this is, and where its errors go.
+pub const SOCKET: u32 = 0
+pub const READ: u32 = 4
+pub const WRITE: u32 = 8
+pub const STATE: u32 = 12
+pub const READ_SET: u32 = 16
+pub const WRITE_SET: u32 = 24
+pub const IS_TLS: u32 = 32
+pub const ROLE: u32 = 36
+pub const ERRORS: u32 = 40
+
+/// `esp_tls_conn_state_t`.
+pub const NEW: u32 = 0
+pub const CONNECTING: u32 = 1
+pub const HANDSHAKE: u32 = 2
+pub const FAILED: u32 = 3
+pub const DONE: u32 = 4
+
+/// `esp_tls_error_type_t`: which of a connection's errors.
+pub const SYSTEM: u32 = 1
+pub const MBEDTLS: u32 = 2
+pub const CERT_FLAGS: u32 = 3
+pub const ESP: u32 = 4
+
+pub extern service Errors {
+    fn capture(errors: u32, kind: u32, code: i32) = "esp_tls_internal_event_tracker_capture";
+    fn new() -> u32 = "esp_tls_internal_event_tracker_create";
+    fn free(errors: u32) = "esp_tls_internal_event_tracker_destroy";
+}
+
+@inline(always) @overflow(wrap)
+pub fn tail(tls: u32) -> u32 needs { At } { tls + At.tail().raw().to_u32() }
+/// `mbedtls_net_context`, which is the socket too, for mbedTLS to close.
+@inline(always) @overflow(wrap)
+pub fn server_fd(tls: u32) -> u32 needs { At } { tls + At.server_fd().raw().to_u32() }
+@inline(always)
+pub fn bytes() -> u32 needs { At } { At.bytes().raw().to_u32() }
+
+@inline(always) @overflow(wrap)
+pub fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+pub fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+pub fn get_signed(at: u32, field: u32) -> i32 needs { std.Unsafe } { idf.load_i32(at + field) }
+@inline(always) @overflow(wrap)
+pub fn set_signed(at: u32, field: u32, value: i32) needs { std.Unsafe } { idf.store_i32(at + field, value) }
+@inline(always) @overflow(wrap)
+pub fn flag(at: u32, field: u32) -> bool needs { std.Unsafe } { idf.load_u8(at + field) != 0 }
+@inline(always) @overflow(wrap)
+pub fn set_flag(at: u32, field: u32) needs { std.Unsafe } { idf.store_u8(at + field, 1) }
+
+@inline(always)
+pub fn capture(tls: u32, kind: u32, code: i32) needs { std.Unsafe, At, Errors } { Errors.capture(get(tail(tls), ERRORS), kind, code) }

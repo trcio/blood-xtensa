@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: 2017-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/esp_tls.h.
+
+/// `esp_tls_cfg_t`, a client's settings, by byte offset. Each file that reads them has a copy of this one, and
+/// `config_layout.h` beside it holds gcc to it.
+namespace config;
+
+pub const ALPN: u32 = 0
+/// Certificates and the key: PEM or DER, and their length, which for PEM counts the final 0.
+pub const CA: u32 = 4
+pub const CA_BYTES: u32 = 8
+pub const CERT: u32 = 12
+pub const CERT_BYTES: u32 = 16
+pub const KEY: u32 = 20
+pub const KEY_BYTES: u32 = 24
+pub const PASSWORD: u32 = 28
+pub const PASSWORD_BYTES: u32 = 32
+/// `bool`s are a byte each.
+pub const USE_ECDSA: u32 = 36
+pub const ECDSA_BLOCK: u32 = 37
+pub const NON_BLOCK: u32 = 38
+pub const USE_SECURE_ELEMENT: u32 = 39
+pub const TIMEOUT: u32 = 40
+pub const USE_GLOBAL_CA: u32 = 44
+pub const COMMON_NAME: u32 = 48
+pub const SKIP_COMMON_NAME: u32 = 52
+pub const KEEP_ALIVE: u32 = 56
+pub const PSK: u32 = 60
+pub const BUNDLE_ATTACH: u32 = 64
+pub const DS_DATA: u32 = 68
+pub const PLAIN_TCP: u32 = 72
+pub const INTERFACE: u32 = 76
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` puts a pointer in between.
+pub const SESSION: u32 = 80
+priv const TICKETS: u32 = 4 * sdkconfig.ESP_TLS_CLIENT_SESSION_TICKETS
+pub const FAMILY: u32 = 80 + TICKETS
+pub const CIPHERS: u32 = 84 + TICKETS
+pub const VERSION: u32 = 88 + TICKETS
+pub const BYTES: u32 = 92 + TICKETS
+
+/// `MBEDTLS_ERR_SSL_WANT_READ` and `MBEDTLS_ERR_SSL_TIMEOUT`, which `esp_tls_conn_read` answers with.
+pub const WANT_READ: i32 = -0x6900
+pub const TIMED_OUT: i32 = -0x6800

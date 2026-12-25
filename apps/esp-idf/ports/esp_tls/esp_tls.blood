@@ -1,0 +1,688 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/esp_tls.c.
+
+/// Connections, plain or TLS: every function `components/esp-tls/esp_tls.c` exports, in a build with mbedTLS. This part finds the host,
+/// opens the socket and counts the time. `esp_tls_mbedtls.c` checks the peer, and a TLS connection is one only once that answers 1.
+///
+/// Its state says how far a connection has come, so that one made without blocking goes on where it stopped.
+/// `tls.blood` has the connection's layout, `config.blood` the settings', `sockets.blood` lwIP's.
+namespace esp_tls;
+
+/// `esp_tls_addr_family_t`, and lwIP's families. Without IPv6 lwIP has its number stand for any.
+priv const ONLY_IP4: u32 = 1
+priv const ONLY_IP6: u32 = 2
+priv const HAS_IP4: bool = sdkconfig.LWIP_IPV4 != 0
+priv const HAS_IP6: bool = sdkconfig.LWIP_IPV6 != 0
+priv const IP4: u32 = 2
+priv const IP6: u32 = if HAS_IP6 { 10 } else { 0 }
+
+/// `struct addrinfo`, by byte offset and as a whole, and `struct sockaddr_storage`, whose second byte is the family and next two the port.
+priv const FAMILY: u32 = 4
+priv const KIND: u32 = 8
+priv const PROTOCOL: u32 = 12
+priv const ADDRESS: u32 = 20
+@repr(C) @derive(Copy)
+pub struct Hints { flags: u32, family: u32, kind: u32, protocol: u32, bytes: u32, address: u32, name: u32, next: u32 }
+@repr(C) @derive(Copy)
+pub struct Address { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32 }
+/// `sizeof(struct sockaddr)`, what `connect` is told for either family, and `sizeof(struct sockaddr_in6)`.
+priv const ADDRESS_BYTES: u32 = 16
+priv const ADDRESS6_BYTES: u32 = 28
+priv const STREAM: u32 = 1
+
+/// Socket options, `tls_keep_alive_cfg_t`, and `sizeof(struct ifreq)`, which is a name.
+priv const LEVEL_SOCKET: i32 = 0xFFF
+priv const LEVEL_TCP: i32 = 6
+priv const SEND_TIMEOUT: i32 = 0x1005
+priv const RECEIVE_TIMEOUT: i32 = 0x1006
+priv const KEEP_ALIVE: i32 = 8
+priv const KEEP_ALIVE_IDLE: i32 = 3
+priv const KEEP_ALIVE_INTERVAL: i32 = 4
+priv const KEEP_ALIVE_COUNT: i32 = 5
+priv const BIND_TO_DEVICE: i32 = 0x100B
+priv const K_IS_ON: u32 = 0
+priv const K_IDLE: u32 = 4
+priv const K_INTERVAL: u32 = 8
+priv const K_COUNT: u32 = 12
+priv const NAME_BYTES: u32 = 6
+
+/// `F_GETFL`, `F_SETFL`, `O_NONBLOCK` and `EINPROGRESS`.
+priv const GET_FLAGS: i32 = 3
+priv const SET_FLAGS: i32 = 4
+priv const NON_BLOCKING: i32 = 0x4000
+priv const IN_PROGRESS: i32 = 119
+
+/// `ESP_ERR_ESP_TLS_*`.
+priv const NO_SUCH_HOST: i32 = 0x8001
+priv const NO_SOCKET: i32 = 0x8002
+priv const NO_SUCH_FAMILY: i32 = 0x8003
+priv const NOT_CONNECTED: i32 = 0x8004
+priv const OPTION_FAILED: i32 = 0x8005
+priv const TIMED_OUT: i32 = 0x8006
+
+/// `ESP_TLS_DEFAULT_CONN_TIMEOUT`, in milliseconds.
+priv const DEFAULT_LIMIT: i32 = 10000
+
+/// `struct http_parser_url`: a set and a port, then seven parts of a URL, each its offset and its length, 16 bits each. The scheme is the
+/// first, then the host and the port.
+@repr(C) @derive(Copy)
+pub struct Url { set: u32, scheme: u32, host: u32, port: u32, d: u32, e: u32, f: u32, g: u32 }
+priv const NO_URL: Url = Url { set: 0, scheme: 0, host: 0, port: 0, d: 0, e: 0, f: 0, g: 0 }
+
+/// A number C takes by address.
+@repr(C) @derive(Copy)
+pub struct Number { value: i32 }
+
+priv extern service Os {
+    fn length(s: u32) -> u32 = "strlen";
+    fn duplicate(s: u32, bytes: u32) -> u32 = "strndup";
+    fn number(s: u32, end: u32, base: i32) -> i32 = "strtol";
+    fn compare_start(a: u32, b: std.ffi.CStr, bytes: u32) -> i32 = "strncasecmp";
+    fn file_control(fd: i32, command: i32, ...value: i32) -> i32 = "fcntl";
+    fn now() -> u64 = "esp_tls_get_platform_time";
+}
+priv extern service Net {
+    fn find(host: u32, service_: u32, hints: Hints, mut found: u32) -> i32 = "lwip_getaddrinfo";
+    fn free(found: u32) = "lwip_freeaddrinfo";
+    fn socket(family: u32, kind: u32, protocol: u32) -> i32 = "lwip_socket";
+    fn connect(fd: i32, address: Address, bytes: u32) -> i32 = "lwip_connect";
+    fn copy(mut to: Address, from: u32, bytes: u32) -> u32 = "memcpy";
+    fn set_time(fd: i32, level: i32, name: i32, value: sockets.Time, bytes: u32) -> i32 = "lwip_setsockopt";
+    fn set_number(fd: i32, level: i32, name: i32, value: Number, bytes: u32) -> i32 = "lwip_setsockopt";
+    fn set_at(fd: i32, level: i32, name: i32, value: u32, bytes: u32) -> i32 = "lwip_setsockopt";
+    fn show_ip4(ip: u32) -> u32 = "ip4addr_ntoa";
+    fn show_ip6(ip: u32) -> u32 = "ip6addr_ntoa";
+}
+priv extern service Parser {
+    fn init(mut url: Url) = "http_parser_url_init";
+    fn parse(text: u32, bytes: u32, is_connect: i32, mut url: Url) -> i32 = "http_parser_parse_url";
+}
+
+/// `esp_tls_mbedtls.c`.
+priv extern service Mbed {
+    fn net_init(at: u32) = "mbedtls_net_init";
+    fn new(host: u32, host_bytes: u32, settings: u32, tls: u32, server: u32) -> i32 = "esp_create_mbedtls_handle";
+    fn handshake(tls: u32, settings: u32) -> i32 = "esp_mbedtls_handshake";
+    fn delete(tls: u32) = "esp_mbedtls_conn_delete";
+    fn available(tls: u32) -> i32 = "esp_mbedtls_get_bytes_avail";
+    fn context(tls: u32) -> u32 = "esp_mbedtls_get_ssl_context";
+    fn serve(settings: u32, fd: i32, tls: u32) -> i32 = "esp_mbedtls_server_session_create";
+    fn stop_serving(tls: u32) = "esp_mbedtls_server_session_delete";
+    fn new_ca_store() -> i32 = "esp_mbedtls_init_global_ca_store";
+    fn set_ca_store(pem: u32, bytes: u32) -> i32 = "esp_mbedtls_set_global_ca_store";
+    fn ca_store() -> u32 = "esp_mbedtls_get_global_ca_store";
+    fn free_ca_store() = "esp_mbedtls_free_global_ca_store";
+    fn ciphers() -> u32 = "esp_mbedtls_get_ciphersuites_list";
+    @c_symbol("esp_mbedtls_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_mbedtls_write") fn write() -> std.ffi.CFn<u64>;
+}
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS` and `CONFIG_ESP_TLS_SERVER_SESSION_TICKETS`.
+priv extern service Session {
+    fn save(tls: u32) -> u32 = "esp_mbedtls_get_client_session";
+    fn free(session: u32) = "esp_mbedtls_free_client_session";
+}
+priv extern service Tickets {
+    fn init(context: u32) -> i32 = "esp_mbedtls_server_session_ticket_ctx_init";
+    fn free(context: u32) = "esp_mbedtls_server_session_ticket_ctx_free";
+    /// `sizeof(esp_tls_server_session_ticket_ctx_t)`, as `tls.blood` has its numbers.
+    @c_symbol("blood_tls_ticket_bytes") fn bytes() -> std.ffi.Ptr<u32>;
+}
+/// `esp_tls_cfg_server_t`'s `ticket_ctx`.
+priv const S_TICKETS: u32 = 40
+
+/// This file's own, by the names C's side has for them.
+priv extern service Own {
+    fn new() -> u32 = "esp_tls_init";
+    fn destroy(tls: u32) -> i32 = "esp_tls_conn_destroy";
+    fn connect(host: u32, bytes: i32, port: i32, settings: u32, tls: u32) -> i32 = "esp_tls_conn_new_sync";
+    fn connect_async(host: u32, bytes: i32, port: i32, settings: u32, tls: u32) -> i32 = "esp_tls_conn_new_async";
+    @c_symbol("blood_tls_plain_read") fn plain_read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_tls_plain_write") fn plain_write() -> std.ffi.CFn<u64>;
+}
+priv extern service Call { @indirect fn transfer(f: u64, tls: u32, data: u32, bytes: u32) -> i32; }
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+/// Lines with numbers, of which each takes as many as it names.
+priv extern service Out {
+    fn one(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32) = "esp_log_write";
+    fn on_socket(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, fd: i32, text: u32) = "esp_log_write";
+    fn on_host(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, fd: i32, host: u32, port: i32) = "esp_log_write";
+    fn found(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, host: u32, code: i32, at: u32) = "esp_log_write";
+    fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32) = "esp_log_write";
+}
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls", text) }
+}
+@inline(always)
+priv fn debug(text: std.ffi.CStr) needs { idf.Log } {
+    if DEBUG { idf.Log.text(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls", text) }
+}
+/// A line about a socket that ends in what an error number means.
+@inline(always)
+priv fn error_on(format: std.ffi.CStr, colored: std.ffi.CStr, fd: i32, code: i32) needs { idf.Log, sockets.Socket, Out } {
+    if ERROR { Out.on_socket(idf.ERROR, c"esp-tls", if COLORS { colored } else { format }, idf.Log.timestamp(), c"esp-tls", fd, sockets.Socket.error_text(code)) }
+}
+@inline(always)
+priv fn errno() -> i32 needs { std.Unsafe, idf.Errno } { idf.load_i32(idf.Errno.location()) }
+
+// Reading and writing.
+
+/// `tcp_read` and `tcp_write`.
+@export("blood_tls_plain_read")
+pub fn plain_read(t: u32, data: u32, bytes: i32) -> i32 { provide { std.Unsafe, tls.At, sockets.Socket } { sockets.Socket.receive(idf.load_i32(tls.tail(t)), data, bytes, 0) } }
+@export("blood_tls_plain_write")
+pub fn plain_write(t: u32, data: u32, bytes: i32) -> i32 { provide { std.Unsafe, tls.At, sockets.Socket } { sockets.Socket.send(idf.load_i32(tls.tail(t)), data, bytes, 0) } }
+
+/// A connection that isn't one yet can't transfer anything. C jumps to address 0 for it.
+@inline(always)
+priv fn transfer(t: u32, field: u32, data: u32, bytes: u32) -> i32 needs { std.Unsafe, Call, tls.At } {
+    let f = tls.get(tls.tail(t), field)
+    if f == 0 { -1 } else { Call.transfer(f.to_u64(), t, data, bytes) }
+}
+@export("esp_tls_conn_read")
+pub fn read(t: u32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, tls.At } { provide { Call } { if t == 0 { -1 } else { transfer(t, tls.READ, data, bytes) } } } }
+@export("esp_tls_conn_write")
+pub fn write(t: u32, data: u32, bytes: u32) -> i32 { provide { std.Unsafe, tls.At } { provide { Call } { if t == 0 || data == 0 { -1 } else { transfer(t, tls.WRITE, data, bytes) } } } }
+
+// A connection's start and end.
+
+@export("esp_tls_init")
+pub fn new() -> u32 {
+    provide { std.Unsafe, Mbed, idf.Libc, tls.At, tls.Errors } {
+        let t = idf.Libc.calloc_r(0, 1, tls.bytes())
+        if t == 0 { return 0 }
+        let errors = tls.Errors.new()
+        if errors == 0 {
+            idf.Libc.free(t)
+            return 0
+        }
+        tls.set(tls.tail(t), tls.ERRORS, errors)
+        Mbed.net_init(tls.server_fd(t))
+        tls.set_signed(tls.tail(t), tls.SOCKET, sockets.NO_SOCKET)
+        t
+    }
+}
+
+@export("esp_tls_conn_destroy")
+pub fn destroy(t: u32) -> i32 {
+    provide { std.Unsafe, Mbed, idf.Libc, sockets.Socket, tls.At, tls.Errors } {
+        if t == 0 { return -1 }
+        Mbed.delete(t)
+        let fd = tls.get_signed(tls.tail(t), tls.SOCKET)
+        let code = if fd >= 0 { sockets.Socket.close(fd) } else { 0 }
+        tls.Errors.free(tls.get(tls.tail(t), tls.ERRORS))
+        idf.Libc.free(t)
+        code
+    }
+}
+
+// Plain TCP.
+
+/// `esp_tls_hostname_to_fd`: a host's first address, and a socket for it. An error, or 0.
+@inline(never) @overflow(wrap)
+priv fn resolve(host: u32, bytes: i32, port: i32, only: u32, mut address: Address, mut fd: i32) -> i32 needs { std.Unsafe, Os, Net, Out, idf.Libc, idf.Log, sockets.Socket } {
+    let hints = Hints { flags: 0, family: if only == ONLY_IP4 { IP4 } else if only == ONLY_IP6 { IP6 } else { 0 }, kind: STREAM, protocol: 0, bytes: 0, address: 0, name: 0, next: 0 }
+    let name = Os.duplicate(host, bytes.to_u32())
+    if name == 0 { return idf.NO_MEM }
+    if DEBUG { Out.three(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: host:%s: strlen %lu\u{1b}[0m\n" } else { c"D (%lu) %s: host:%s: strlen %lu\n" }, idf.Log.timestamp(), c"esp-tls", name, bytes.to_u32(), 0) }
+    let found: u32 = 0
+    let code = Net.find(name, 0, hints, mut found)
+    if code != 0 || found == 0 {
+        if ERROR { Out.found(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: couldn't get hostname for :%s: getaddrinfo() returns %d, addrinfo=%p\u{1b}[0m\n" } else { c"E (%lu) %s: couldn't get hostname for :%s: getaddrinfo() returns %d, addrinfo=%p\n" }, idf.Log.timestamp(), c"esp-tls", name, code, found) }
+        idf.Libc.free(name)
+        return NO_SUCH_HOST
+    }
+    idf.Libc.free(name)
+    let (family, at) = (tls.get(found, FAMILY), tls.get(found, ADDRESS))
+    fd = Net.socket(family, tls.get(found, KIND), tls.get(found, PROTOCOL))
+    let answer = idf.OK
+    if fd < 0 {
+        if ERROR { Out.three(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Failed to create socket (family %d socktype %d protocol %d)\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to create socket (family %d socktype %d protocol %d)\n" }, idf.Log.timestamp(), c"esp-tls", family, tls.get(found, KIND), tls.get(found, PROTOCOL)) }
+        answer = NO_SOCKET
+    } else if HAS_IP4 && family == IP4 || HAS_IP6 && family == IP6 {
+        // The port goes high byte first.
+        idf.store_u8(at + 2, (port >> 8).to_u32())
+        idf.store_u8(at + 3, port.to_u32())
+        if DEBUG {
+            if family == IP4 { Out.on_socket(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: [sock=%d] Resolved IPv4 address: %s\u{1b}[0m\n" } else { c"D (%lu) %s: [sock=%d] Resolved IPv4 address: %s\n" }, idf.Log.timestamp(), c"esp-tls", fd, Net.show_ip4(at + 4)) }
+            else { Out.on_socket(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: [sock=%d] Resolved IPv6 address: %s\u{1b}[0m\n" } else { c"D (%lu) %s: [sock=%d] Resolved IPv6 address: %s\n" }, idf.Log.timestamp(), c"esp-tls", fd, Net.show_ip6(at + 8)) }
+        }
+        let _ = Net.copy(mut address, at, if HAS_IP4 && family == IP4 { ADDRESS_BYTES } else { ADDRESS6_BYTES })
+    } else {
+        if ERROR { Out.one(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Unsupported protocol family %d\u{1b}[0m\n" } else { c"E (%lu) %s: Unsupported protocol family %d\n" }, idf.Log.timestamp(), c"esp-tls", family) }
+        let _ = sockets.Socket.close(fd)
+        answer = NO_SUCH_FAMILY
+    }
+    Net.free(found)
+    answer
+}
+
+/// Sets one of the options a number goes with, or logs `text`.
+@inline(always)
+priv fn has_set(fd: i32, level: i32, name: i32, value: i32, text: std.ffi.CStr) -> bool needs { Net, idf.Log } {
+    if Net.set_number(fd, level, name, Number { value }, 4) == 0 { return true }
+    error(text)
+    false
+}
+@inline(always)
+priv fn has_set_limit(fd: i32, name: i32, limit: sockets.Time, text: std.ffi.CStr) -> bool needs { Net, idf.Log } {
+    if Net.set_time(fd, LEVEL_SOCKET, name, limit, 16) == 0 { return true }
+    error(text)
+    false
+}
+
+/// `esp_tls_set_socket_options`: time limits, keep-alive and the interface, as the settings say.
+@inline(never)
+priv fn set_options(fd: i32, settings: u32) -> i32 needs { std.Unsafe, Net, Out, idf.Log } {
+    if settings == 0 { return idf.OK }
+    let ms = tls.get_signed(settings, config.TIMEOUT)
+    let limit = sockets.time(if ms > 0 { ms } else { DEFAULT_LIMIT })
+    if !has_set_limit(fd, RECEIVE_TIMEOUT, limit, c"Fail to setsockopt SO_RCVTIMEO") { return OPTION_FAILED }
+    if !has_set_limit(fd, SEND_TIMEOUT, limit, c"Fail to setsockopt SO_SNDTIMEO") { return OPTION_FAILED }
+    let alive = tls.get(settings, config.KEEP_ALIVE)
+    if alive != 0 && tls.flag(alive, K_IS_ON) {
+        if DEBUG { Out.three(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: Enable TCP keep alive. idle: %d, interval: %d, count: %d\u{1b}[0m\n" } else { c"D (%lu) %s: Enable TCP keep alive. idle: %d, interval: %d, count: %d\n" }, idf.Log.timestamp(), c"esp-tls", tls.get(alive, K_IDLE), tls.get(alive, K_INTERVAL), tls.get(alive, K_COUNT)) }
+        if !has_set(fd, LEVEL_SOCKET, KEEP_ALIVE, 1, c"Fail to setsockopt SO_KEEPALIVE") { return OPTION_FAILED }
+        if !has_set(fd, LEVEL_TCP, KEEP_ALIVE_IDLE, tls.get_signed(alive, K_IDLE), c"Fail to setsockopt TCP_KEEPIDLE") { return OPTION_FAILED }
+        if !has_set(fd, LEVEL_TCP, KEEP_ALIVE_INTERVAL, tls.get_signed(alive, K_INTERVAL), c"Fail to setsockopt TCP_KEEPINTVL") { return OPTION_FAILED }
+        if !has_set(fd, LEVEL_TCP, KEEP_ALIVE_COUNT, tls.get_signed(alive, K_COUNT), c"Fail to setsockopt TCP_KEEPCNT") { return OPTION_FAILED }
+    }
+    let interface = tls.get(settings, config.INTERFACE)
+    if interface == 0 || !tls.flag(interface, 0) { return idf.OK }
+    if DEBUG { Out.on_socket(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: Bind [sock=%d] to interface %s\u{1b}[0m\n" } else { c"D (%lu) %s: Bind [sock=%d] to interface %s\n" }, idf.Log.timestamp(), c"esp-tls", fd, interface) }
+    if Net.set_at(fd, LEVEL_SOCKET, BIND_TO_DEVICE, interface, NAME_BYTES) == 0 { return idf.OK }
+    if ERROR { Out.on_socket(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Bind [sock=%d] to interface %s fail\u{1b}[0m\n" } else { c"E (%lu) %s: Bind [sock=%d] to interface %s fail\n" }, idf.Log.timestamp(), c"esp-tls", fd, interface) }
+    OPTION_FAILED
+}
+
+/// `esp_tls_set_socket_non_blocking`.
+@inline(never)
+priv fn set_blocking(fd: i32, is_blocking: bool) -> i32 needs { std.Unsafe, Os, Out, idf.Log, idf.Errno, sockets.Socket } {
+    let flags = Os.file_control(fd, GET_FLAGS, 0)
+    if flags < 0 {
+        error_on(c"E (%lu) %s: [sock=%d] get file flags error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] get file flags error: %s\u{1b}[0m\n", fd, errno())
+        return OPTION_FAILED
+    }
+    if Os.file_control(fd, SET_FLAGS, if is_blocking { flags & ~NON_BLOCKING } else { flags | NON_BLOCKING }) < 0 {
+        error_on(c"E (%lu) %s: [sock=%d] set blocking/nonblocking error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] set blocking/nonblocking error: %s\u{1b}[0m\n", fd, errno())
+        return OPTION_FAILED
+    }
+    idf.OK
+}
+
+/// Waits for a socket that is connecting: 0 once it has connected.
+@inline(never) @overflow(wrap)
+priv fn wait_connected(fd: i32, settings: u32, errors: u32) -> i32 needs { std.Unsafe, Out, idf.Log, idf.Errno, sockets.Socket, tls.Errors } {
+    let ms = if settings == 0 { 0 } else { tls.get_signed(settings, config.TIMEOUT) }
+    let (write, limit) = (sockets.only(fd), sockets.time(if ms > 0 { ms } else { DEFAULT_LIMIT }))
+    let ready = sockets.Socket.select_connected(fd + 1, 0, mut write, 0, mut limit)
+    if ready < 0 {
+        let code = errno()
+        error_on(c"E (%lu) %s: [sock=%d] select() error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] select() error: %s\u{1b}[0m\n", fd, code)
+        tls.Errors.capture(errors, tls.SYSTEM, code)
+        return NOT_CONNECTED
+    }
+    if ready == 0 {
+        if ERROR { Out.on_socket(idf.ERROR, c"esp-tls", if COLORS { c"\u{1b}[0;31mE (%lu) %s: [sock=%d] select() timeout\u{1b}[0m\n" } else { c"E (%lu) %s: [sock=%d] select() timeout\n" }, idf.Log.timestamp(), c"esp-tls", fd, 0) }
+        return TIMED_OUT
+    }
+    let (code, bytes): (i32, u32) = (0, 4)
+    if sockets.Socket.option(fd, LEVEL_SOCKET, sockets.PENDING_ERROR, mut code, mut bytes) < 0 {
+        error_on(c"E (%lu) %s: [sock=%d] getsockopt() error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] getsockopt() error: %s\u{1b}[0m\n", fd, errno())
+        return OPTION_FAILED
+    }
+    if code == 0 { return idf.OK }
+    tls.Errors.capture(errors, tls.SYSTEM, code)
+    error_on(c"E (%lu) %s: [sock=%d] delayed connect error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] delayed connect error: %s\u{1b}[0m\n", fd, code)
+    NOT_CONNECTED
+}
+
+/// `tcp_connect`: a connected socket in `out`, or one that is still connecting for settings that don't block. The connection itself is
+/// always made without blocking, so that the time limit holds.
+@inline(never)
+priv fn connect_plain(host: u32, bytes: i32, port: i32, settings: u32, errors: u32, out: u32) -> i32 needs { std.Unsafe, Os, Net, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.Errors } {
+    let (address, fd) = (Address { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0 }, 0i32)
+    let code = resolve(host, bytes, port, if settings == 0 { 0 } else { tls.get(settings, config.FAMILY) }, mut address, mut fd)
+    if code != idf.OK {
+        tls.Errors.capture(errors, tls.SYSTEM, errno())
+        return code
+    }
+    code = set_options(fd, settings)
+    if code == idf.OK { code = set_blocking(fd, false) }
+    if code == idf.OK {
+        if DEBUG { Out.on_host(idf.DEBUG, c"esp-tls", if COLORS { c"D (%lu) %s: [sock=%d] Connecting to server. HOST: %s, Port: %d\u{1b}[0m\n" } else { c"D (%lu) %s: [sock=%d] Connecting to server. HOST: %s, Port: %d\n" }, idf.Log.timestamp(), c"esp-tls", fd, host, port) }
+        if Net.connect(fd, address, ADDRESS_BYTES) < 0 {
+            if errno() == IN_PROGRESS {
+                if settings != 0 && tls.flag(settings, config.NON_BLOCK) {
+                    idf.store_i32(out, fd)
+                    return idf.OK
+                }
+                code = wait_connected(fd, settings, errors)
+            } else {
+                error_on(c"E (%lu) %s: [sock=%d] connect() error: %s\n", c"\u{1b}[0;31mE (%lu) %s: [sock=%d] connect() error: %s\u{1b}[0m\n", fd, errno())
+                code = NOT_CONNECTED
+            }
+        }
+        if code == idf.OK && settings != 0 && !tls.flag(settings, config.NON_BLOCK) { code = set_blocking(fd, true) }
+    }
+    if code == idf.OK { idf.store_i32(out, fd) } else { let _ = sockets.Socket.close(fd) }
+    code
+}
+
+@export("esp_tls_plain_tcp_connect")
+pub fn plain_connect(host: u32, bytes: i32, port: i32, settings: u32, errors: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Os, Net, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.Errors } {
+        if out == 0 || errors == 0 { return idf.INVALID_ARG }
+        connect_plain(host, bytes, port, settings, errors, out)
+    }
+}
+
+// Both kinds.
+
+/// Whether a socket that connects without blocking has something to say, after at most the time limit. 1 when it does, 0 when not, and -1 for
+/// a socket that has no answer.
+@inline(never) @overflow(wrap)
+priv fn check_connected(t: u32, settings: u32) -> i32 needs { std.Unsafe, idf.Errno, idf.Log, sockets.Socket, tls.At, tls.Errors } {
+    debug(c"connecting...")
+    let (end, ms) = (tls.tail(t), tls.get_signed(settings, config.TIMEOUT))
+    let fd = tls.get_signed(end, tls.SOCKET)
+    let ready = if ms > 0 {
+        let limit = sockets.time(ms)
+        sockets.Socket.select(fd + 1, end + tls.READ_SET, end + tls.WRITE_SET, 0, mut limit)
+    } else { sockets.Socket.select_forever(fd + 1, end + tls.READ_SET, end + tls.WRITE_SET, 0, 0) }
+    if ready == 0 {
+        debug(c"select() timed out")
+        return 0
+    }
+    let read = sockets.Files { low: tls.get(end, tls.READ_SET), high: tls.get(end, tls.READ_SET + 4) }
+    let write = sockets.Files { low: tls.get(end, tls.WRITE_SET), high: tls.get(end, tls.WRITE_SET + 4) }
+    if !sockets.has(read, fd) && !sockets.has(write, fd) { return 1 }
+    // As in C the error itself isn't looked at: the handshake on such a socket fails.
+    let (code, bytes): (i32, u32) = (0, 4)
+    if sockets.Socket.option(fd, LEVEL_SOCKET, sockets.PENDING_ERROR, mut code, mut bytes) >= 0 { return 1 }
+    debug(c"Non blocking connect failed")
+    tls.capture(t, tls.SYSTEM, errno())
+    tls.capture(t, tls.ESP, OPTION_FAILED)
+    tls.set(end, tls.STATE, tls.FAILED)
+    -1
+}
+
+/// Opens the socket: 1 when that is all there is to do, for plain TCP, 0 when TLS comes next, and -1 for an error.
+@inline(never) @overflow(wrap)
+priv fn open(host: u32, bytes: i32, port: i32, settings: u32, t: u32) -> i32 needs { std.Unsafe, Os, Net, Mbed, Own, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.At, tls.Errors } {
+    let end = tls.tail(t)
+    tls.set_signed(end, tls.SOCKET, sockets.NO_SOCKET)
+    if !tls.flag(settings, config.PLAIN_TCP) {
+        Mbed.net_init(tls.server_fd(t))
+        tls.set_flag(end, tls.IS_TLS)
+    }
+    let code = connect_plain(host, bytes, port, settings, tls.get(end, tls.ERRORS), end)
+    if code != idf.OK {
+        tls.capture(t, tls.ESP, code)
+        return -1
+    }
+    if !tls.flag(end, tls.IS_TLS) {
+        tls.set(end, tls.READ, Own.plain_read().raw().to_u32())
+        tls.set(end, tls.WRITE, Own.plain_write().raw().to_u32())
+        debug(c"non-tls connection established")
+        return 1
+    }
+    if tls.flag(settings, config.NON_BLOCK) {
+        let files = sockets.only(tls.get_signed(end, tls.SOCKET))
+        tls.set(end, tls.READ_SET, files.low)
+        tls.set(end, tls.READ_SET + 4, files.high)
+        tls.set(end, tls.WRITE_SET, files.low)
+        tls.set(end, tls.WRITE_SET + 4, files.high)
+    }
+    tls.set(end, tls.STATE, tls.CONNECTING)
+    0
+}
+
+/// `esp_tls_low_level_conn`: takes a connection as far as it goes now. 1 once it is there, 0 while it isn't, and -1 for one that failed, which
+/// stays so.
+///
+/// The steps before the handshake have frames of their own. The handshake goes deep into mbedTLS, and theirs are gone by then.
+@inline(never)
+priv fn advance(host: u32, bytes: i32, port: i32, settings: u32, t: u32) -> i32 needs { std.Unsafe, Os, Net, Mbed, Own, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.At, tls.Errors } {
+    if tls.get(tls.tail(t), tls.STATE) == tls.NEW {
+        let opened = open(host, bytes, port, settings, t)
+        if opened != 0 { return opened }
+    }
+    if tls.get(tls.tail(t), tls.STATE) == tls.CONNECTING {
+        if tls.flag(settings, config.NON_BLOCK) {
+            let connected = check_connected(t, settings)
+            if connected <= 0 { return connected }
+        }
+        let code = Mbed.new(host, host_bytes(bytes), settings, t, 0)
+        if code != idf.OK {
+            error(c"create_ssl_handle failed")
+            tls.capture(t, tls.ESP, code)
+            tls.set(tls.tail(t), tls.STATE, tls.FAILED)
+            return -1
+        }
+        tls.set(tls.tail(t), tls.READ, Mbed.read().raw().to_u32())
+        tls.set(tls.tail(t), tls.WRITE, Mbed.write().raw().to_u32())
+        tls.set(tls.tail(t), tls.STATE, tls.HANDSHAKE)
+    }
+    let state = tls.get(tls.tail(t), tls.STATE)
+    if state == tls.HANDSHAKE {
+        debug(c"handshake in progress...")
+        return Mbed.handshake(t, settings)
+    }
+    if state == tls.FAILED { error(c"failed to open a new connection") } else { error(c"invalid esp-tls state") }
+    -1
+}
+
+@inline(always) @overflow(wrap)
+priv fn host_bytes(bytes: i32) -> u32 { bytes.to_u32() }
+@inline(always)
+priv fn is_missing(host: u32, bytes: i32, settings: u32, t: u32) -> bool { settings == 0 || t == 0 || host == 0 || bytes < 0 }
+
+@export("esp_tls_conn_new_sync")
+@overflow(wrap)
+pub fn connect(host: u32, bytes: i32, port: i32, settings: u32, t: u32) -> i32 {
+    provide { std.Unsafe, Os, Net, Mbed, Own, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.At, tls.Errors } {
+        if is_missing(host, bytes, settings, t) { return -1 }
+        let start = Os.now()
+        while true {
+            let answer = advance(host, bytes, port, settings, t)
+            if answer == 1 { return 1 }
+            if answer == -1 {
+                error(c"Failed to open new connection")
+                return -1
+            }
+            let ms = tls.get_signed(settings, config.TIMEOUT)
+            if answer == 0 && ms >= 0 && Os.now() - start >= ms.to_u64() * 1000 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { idf.Log.text(idf.WARN, c"esp-tls", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-tls", c"Failed to open new connection in specified timeout") }
+                tls.capture(t, tls.ESP, TIMED_OUT)
+                return 0
+            }
+        }
+        0
+    }
+}
+
+@export("esp_tls_conn_new_async")
+pub fn connect_async(host: u32, bytes: i32, port: i32, settings: u32, t: u32) -> i32 {
+    provide { std.Unsafe, Os, Net, Mbed, Own, Out, idf.Libc, idf.Log, idf.Errno, sockets.Socket, tls.At, tls.Errors } {
+        if is_missing(host, bytes, settings, t) { -1 } else { advance(host, bytes, port, settings, t) }
+    }
+}
+
+// By URL.
+
+/// A part's place in the URL, and its length.
+@inline(always) @overflow(wrap)
+priv fn start(url: u32, part: u32) -> u32 { url + (part & 0xFFFF) }
+@inline(always)
+priv fn length(part: u32) -> u32 { part >> 16 }
+
+/// `get_port`: the URL's, or its scheme's. An empty scheme counts as HTTP, as in C.
+@inline(never)
+priv fn port_of(url: u32, parts: Url) -> i32 needs { Os } {
+    if length(parts.port) != 0 { return Os.number(start(url, parts.port), 0, 10) }
+    let scheme = start(url, parts.scheme)
+    if Os.compare_start(scheme, c"http", length(parts.scheme)) == 0 { 80 } else if Os.compare_start(scheme, c"https", length(parts.scheme)) == 0 { 443 } else { 0 }
+}
+@inline(always)
+priv fn parse(url: u32, mut parts: Url) needs { Os, Parser } {
+    Parser.init(mut parts)
+    let _ = Parser.parse(url, Os.length(url), 0, mut parts)
+}
+
+/// Only what is needed later stays on the stack during the connection: the parts are gone.
+@inline(never)
+priv fn place_of(url: u32) -> Place needs { Os, Parser } {
+    let parts = NO_URL
+    parse(url, mut parts)
+    Place { host: start(url, parts.host), bytes: length(parts.host), port: port_of(url, parts) }
+}
+@derive(Copy)
+priv struct Place { host: u32, bytes: u32, port: i32 }
+
+@export("esp_tls_conn_http_new")
+@overflow(wrap)
+pub fn connect_url_new(url: u32, settings: u32) -> u32 {
+    provide { Os, Own, Parser } {
+        if url == 0 || settings == 0 { return 0 }
+        let place = place_of(url)
+        let t = Own.new()
+        if t == 0 { return 0 }
+        if Own.connect(place.host, place.bytes.to_i32(), place.port, settings, t) == 1 { return t }
+        let _ = Own.destroy(t)
+        0
+    }
+}
+@export("esp_tls_conn_http_new_sync")
+@overflow(wrap)
+pub fn connect_url(url: u32, settings: u32, t: u32) -> i32 {
+    provide { Os, Own, Parser } {
+        if url == 0 || settings == 0 || t == 0 { return -1 }
+        let place = place_of(url)
+        Own.connect(place.host, place.bytes.to_i32(), place.port, settings, t)
+    }
+}
+@export("esp_tls_conn_http_new_async")
+@overflow(wrap)
+pub fn connect_url_async(url: u32, settings: u32, t: u32) -> i32 {
+    provide { Os, Own, Parser } {
+        let place = place_of(url)
+        Own.connect_async(place.host, place.bytes.to_i32(), place.port, settings, t)
+    }
+}
+
+// What is mbedTLS's, by esp-tls's names.
+
+@export("esp_tls_get_global_ca_store")
+pub fn ca_store() -> u32 { provide { Mbed } { Mbed.ca_store() } }
+@export("esp_tls_init_global_ca_store")
+pub fn new_ca_store() -> i32 { provide { Mbed } { Mbed.new_ca_store() } }
+@export("esp_tls_set_global_ca_store")
+pub fn set_ca_store(pem: u32, bytes: u32) -> i32 { provide { Mbed } { Mbed.set_ca_store(pem, bytes) } }
+@export("esp_tls_free_global_ca_store")
+pub fn free_ca_store() { provide { Mbed } { Mbed.free_ca_store() } }
+@export("esp_tls_get_ciphersuites_list")
+pub fn ciphers() -> u32 { provide { Mbed } { Mbed.ciphers() } }
+@export("esp_tls_server_session_create")
+pub fn serve(settings: u32, fd: i32, t: u32) -> i32 { provide { Mbed } { Mbed.serve(settings, fd, t) } }
+@export("esp_tls_server_session_delete")
+pub fn stop_serving(t: u32) { provide { Mbed } { Mbed.stop_serving(t) } }
+@export("esp_tls_get_bytes_avail")
+pub fn available(t: u32) -> i32 { provide { Mbed } { Mbed.available(t) } }
+@export("esp_tls_get_ssl_context")
+pub fn context(t: u32) -> u32 { provide { Mbed } { Mbed.context(t) } }
+/// `CONFIG_ESP_TLS_CLIENT_SESSION_TICKETS`.
+@export("esp_tls_get_client_session")
+pub fn session(t: u32) -> u32 { provide { Session } { Session.save(t) } }
+@export("esp_tls_free_client_session")
+pub fn free_session(session: u32) { provide { Session } { Session.free(session) } }
+
+/// `CONFIG_ESP_TLS_SERVER_SESSION_TICKETS`. When the start fails, C leaves the address of the memory it has freed in the settings, and this
+/// leaves 0.
+@export("esp_tls_cfg_server_session_tickets_init")
+pub fn new_tickets(settings: u32) -> i32 {
+    if sdkconfig.ESP_TLS_SERVER_SESSION_TICKETS == 0 { return idf.NOT_SUPPORTED }
+    provide { std.Unsafe, Tickets, idf.Libc } {
+        if settings == 0 || tls.get(settings, S_TICKETS) != 0 { return idf.INVALID_ARG }
+        let context = idf.Libc.calloc_r(0, 1, Tickets.bytes().raw().to_u32())
+        if context == 0 { return idf.NO_MEM }
+        let code = Tickets.init(context)
+        if code == idf.OK { tls.set(settings, S_TICKETS, context) } else { idf.Libc.free(context) }
+        code
+    }
+}
+@export("esp_tls_cfg_server_session_tickets_free")
+pub fn free_tickets(settings: u32) {
+    if sdkconfig.ESP_TLS_SERVER_SESSION_TICKETS != 0 { provide { std.Unsafe, Tickets } { if settings != 0 && tls.get(settings, S_TICKETS) != 0 { Tickets.free(tls.get(settings, S_TICKETS)) } } }
+}
+
+// A connection's fields.
+
+@inline(always)
+priv fn is_refused(is_wrong: bool) -> bool needs { idf.Log } {
+    if is_wrong { error(c"Invalid arguments passed") }
+    is_wrong
+}
+@export("esp_tls_get_conn_sockfd")
+pub fn socket(t: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log, tls.At } {
+        if is_refused(t == 0 || out == 0) { return idf.INVALID_ARG }
+        idf.store(out, tls.get(tls.tail(t), tls.SOCKET))
+        idf.OK
+    }
+}
+@export("esp_tls_set_conn_sockfd")
+pub fn set_socket(t: u32, fd: i32) -> i32 {
+    provide { std.Unsafe, idf.Log, tls.At } {
+        if is_refused(t == 0 || fd < 0) { return idf.INVALID_ARG }
+        tls.set_signed(tls.tail(t), tls.SOCKET, fd)
+        idf.OK
+    }
+}
+@export("esp_tls_get_conn_state")
+pub fn state(t: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Log, tls.At } {
+        if is_refused(t == 0 || out == 0) { return idf.INVALID_ARG }
+        idf.store(out, tls.get(tls.tail(t), tls.STATE))
+        idf.OK
+    }
+}
+@export("esp_tls_set_conn_state")
+pub fn set_state(t: u32, state: u32) -> i32 {
+    provide { std.Unsafe, idf.Log, tls.At } {
+        if is_refused(t == 0 || state > tls.DONE) { return idf.INVALID_ARG }
+        tls.set(tls.tail(t), tls.STATE, state)
+        idf.OK
+    }
+}
+@export("esp_tls_get_error_handle")
+pub fn errors(t: u32, out: u32) -> i32 {
+    provide { std.Unsafe, tls.At } {
+        if t == 0 || out == 0 { return idf.INVALID_ARG }
+        idf.store(out, tls.get(tls.tail(t), tls.ERRORS))
+        idf.OK
+    }
+}
+
+/// `esp_tls_last_error_t`'s three words, which this clears.
+@export("esp_tls_get_and_clear_last_error")
+pub fn take_error(errors: u32, code: u32, flags: u32) -> i32 {
+    provide { std.Unsafe } {
+        if errors == 0 { return idf.INVALID_STATE }
+        let last = idf.load_i32(errors)
+        if code != 0 { idf.store(code, tls.get(errors, 4)) }
+        if flags != 0 { idf.store(flags, tls.get(errors, 8)) }
+        idf.store(errors, 0)
+        tls.set(errors, 4, 0)
+        tls.set(errors, 8, 0)
+        last
+    }
+}
+
+pub fn root() {}
