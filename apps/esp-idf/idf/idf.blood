@@ -126,6 +126,19 @@ pub fn reg_clear(at: u32, bits: u32) needs { std.Unsafe } { reg_write(at, reg_re
 @inline
 pub fn reg_field(at: u32, mask: u32, value: u32) needs { std.Unsafe } { reg_write(at, reg_read(at) & ~mask | value & mask) }
 
+/// `DPORT_REG_READ` and what is made of it: `DPORT_SET_PERI_REG_MASK`, `DPORT_CLEAR_PERI_REG_MASK` and
+/// `DPORT_SET_PERI_REG_BITS`. On chips before v3.0 a read of a DPORT register can go wrong while the other core uses the
+/// bus, and IDF has a function that works around it, in IRAM. A build for one core reads the register.
+pub extern service Dport { fn read(at: u32) -> u32 = "esp_dport_access_reg_read"; }
+@inline
+pub fn dport_read(at: u32) -> u32 needs { std.Unsafe, Dport } { if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { reg_read(at) } else { Dport.read(at) } }
+@inline
+pub fn dport_set(at: u32, bits: u32) needs { std.Unsafe, Dport } { reg_write(at, dport_read(at) | bits) }
+@inline
+pub fn dport_clear(at: u32, bits: u32) needs { std.Unsafe, Dport } { reg_write(at, dport_read(at) & ~bits) }
+@inline
+pub fn dport_field(at: u32, mask: u32, value: u32) needs { std.Unsafe, Dport } { reg_write(at, dport_read(at) & ~mask | value & mask) }
+
 /// The word at a fixed offset from `at`, in memory that may be instruction RAM. That takes only whole-word
 /// accesses; gcc keeps C's plain `p->field` whole there, and LLVM narrows it to a byte when that is all
 /// the code around it needs. Volatile access would do too, but puts a `memw` before each.
@@ -259,29 +272,34 @@ pub extern service Early {
     @c_symbol("esp_log_default_level") fn level() -> std.ffi.Ptr<u32>;
 }
 
-@inline
-priv fn early_on_at(level: u32) -> bool needs { std.Unsafe, Early } {
+@inline(always)
+pub fn early_on_at(level: u32) -> bool needs { std.Unsafe, Early } {
     sdkconfig.LOG_MAXIMUM_LEVEL >= level && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= level
 }
 /// `_ESP_LOG_EARLY_ENABLED(ESP_LOG_ERROR)`.
 @inline
 pub fn early_on() -> bool needs { std.Unsafe, Early } { early_on_at(ERROR) }
 /// `ESP_EARLY_LOGW` and `ESP_EARLY_LOGV`.
-@inline
+@inline(always)
 pub fn early_warn(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
     if early_on_at(WARN) { Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
 }
-@inline
+@inline(always)
 pub fn early_verbose(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
     if early_on_at(VERBOSE) { Early.text(if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: %s\u{1b}[0m\n" } else { c"V (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
 }
+/// `ESP_EARLY_LOGI`.
+@inline(always)
+pub fn early_info(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
+    if early_on_at(INFO) { Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
+}
 /// In line, so that Blood sees each string is one and leaves out the check, and the panic, for a null.
-@inline
+@inline(always)
 pub fn early_error(tag: std.ffi.CStr, text: std.ffi.CStr) needs { std.Unsafe, Log, Early } {
     if early_on() { Early.text(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, Log.timestamp(), tag, text) }
 }
 /// [[early_error]] for a message that ends in a number, given whole, as [[refused_number]] takes it.
-@inline
+@inline(always)
 pub fn early_error_number(tag: std.ffi.CStr, format: std.ffi.CStr, colored: std.ffi.CStr, n: u32) needs { std.Unsafe, Log, Early } {
     if early_on() { Early.number(if sdkconfig.LOG_COLORS != 0 { colored } else { format }, Log.timestamp(), tag, n) }
 }
