@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: 2023-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/esp_clk_tree.c, with parts of
+// components/hal/esp32/include/hal/clk_tree_ll.h.
+
+/// The frequency of each clock a peripheral can run from: both functions
+/// `components/esp_hw_support/port/esp32/esp_clk_tree.c` exports.
+namespace esp_clk_tree;
+
+/// `soc_module_clk_t`.
+priv const CPU: u32 = 1
+priv const RTC_FAST: u32 = 2
+priv const RTC_SLOW: u32 = 3
+priv const APB: u32 = 4
+priv const PLL_D2: u32 = 5
+priv const PLL_160M: u32 = 6
+priv const XTAL32K: u32 = 7
+priv const RC_FAST: u32 = 8
+priv const RC_FAST_D256: u32 = 9
+priv const XTAL: u32 = 10
+priv const REF_TICK: u32 = 11
+priv const APLL: u32 = 12
+priv const NO_SOURCE: u32 = 13
+
+/// `ESP_CLK_TREE_SRC_FREQ_PRECISION_INVALID`.
+priv const NO_PRECISION: u32 = 3
+
+priv const MHZ: u32 = 1_000_000
+/// `DPORT_CPU_PER_CONF_REG`, whose low 2 bits give the PLL's frequency with the CPU's.
+priv const CPU_PERIOD: u32 = 0x3FF0_003C
+priv const FAIL: i32 = -1
+
+priv extern service Clocks {
+    fn cpu() -> u32 = "clk_hal_cpu_get_freq_hz";
+    fn apb() -> u32 = "clk_hal_apb_get_freq_hz";
+    fn crystal_mhz() -> u32 = "clk_hal_xtal_get_freq_mhz";
+    fn apll() -> u32 = "clk_hal_apll_get_freq_hz";
+    fn rtc_slow(precision: u32) -> u32 = "esp_clk_tree_lp_slow_get_freq_hz";
+    fn rtc_fast(precision: u32) -> u32 = "esp_clk_tree_lp_fast_get_freq_hz";
+    fn rc_fast(precision: u32) -> u32 = "esp_clk_tree_rc_fast_get_freq_hz";
+    fn rc_fast_d256(precision: u32) -> u32 = "esp_clk_tree_rc_fast_d256_get_freq_hz";
+    fn xtal32k(precision: u32) -> u32 = "esp_clk_tree_xtal32k_get_freq_hz";
+}
+
+@inline @overflow(wrap)
+priv fn frequency(source: u32, precision: u32) -> u32 needs { std.Unsafe, Clocks, idf.Dport } {
+    if source == CPU { return Clocks.cpu() }
+    if source == APB { return Clocks.apb() }
+    if source == XTAL { return Clocks.crystal_mhz() * MHZ }
+    if source == PLL_D2 {
+        let selected = idf.dport_read(CPU_PERIOD) & 3
+        return if selected < 2 { 160 * MHZ } else if selected == 2 { 240 * MHZ } else { 0 }
+    }
+    if source == PLL_160M { return 160 * MHZ }
+    if source == RTC_SLOW { return Clocks.rtc_slow(precision) }
+    if source == RTC_FAST { return Clocks.rtc_fast(precision) }
+    if source == RC_FAST { return Clocks.rc_fast(precision) }
+    if source == RC_FAST_D256 { return Clocks.rc_fast_d256(precision) }
+    if source == XTAL32K { return Clocks.xtal32k(precision) }
+    if source == REF_TICK { return MHZ }
+    if source == APLL { return Clocks.apll() }
+    0
+}
+
+/// In line at each place, as gcc has it: the texts are literals then, and no check for a null brings in Blood's panic.
+@inline(always)
+priv fn refuse(code: i32, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.check(idf.ERROR, c"esp_clk_tree", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"esp_clk_tree", c"esp_clk_tree_src_get_freq_hz", line, text)
+    }
+    code
+}
+
+@export("esp_clk_tree_src_get_freq_hz")
+pub fn get_frequency(source: u32, precision: u32, hertz: u32) -> i32 {
+    provide { std.Unsafe, Clocks, idf.Log, idf.Dport } {
+        if source == 0 || source >= NO_SOURCE { return refuse(idf.INVALID_ARG, 21, c"unknown clk src") }
+        if precision >= NO_PRECISION { return refuse(idf.INVALID_ARG, 22, c"unknown precision") }
+        if hertz == 0 { return refuse(idf.INVALID_ARG, 23, c"null pointer") }
+        let found = frequency(source, precision)
+        if found == 0 { return refuse(FAIL, 67, c"freq shouldn't be 0, calibration failed") }
+        idf.store(hertz, found)
+        idf.OK
+    }
+}
+
+/// Every source is always on here.
+@export("esp_clk_tree_enable_src")
+pub fn enable(source: u32, on: bool) -> i32 {
+    let _ = source
+    let _ = on
+    idf.OK
+}
+
+pub fn root() {}
