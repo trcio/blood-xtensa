@@ -1,0 +1,830 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/tcp_transport/transport_ws.c.
+
+/// WebSockets over another transport: every function `components/tcp_transport/transport_ws.c` exports. A connection
+/// starts with an HTTP request, whose answer has to hold the hash of a random key that was in it. Then each message is a
+/// header and its payload, which a client XORs with a random mask.
+///
+/// Pings are answered here, and a close is echoed, unless the app asked for control frames itself.
+/// `item.blood` has what the transports share.
+namespace transport_ws;
+
+/// `transport_ws_t`, by byte offset: five texts of the app's, each 0 or a copy; the buffer of the handshake, and how much
+/// is left in it that came after the handshake's answer; that answer's status; and the frame being read.
+priv const PATH: u32 = 0
+priv const PROTOCOL: u32 = 4
+priv const AGENT: u32 = 8
+priv const HEADERS: u32 = 12
+priv const AUTH: u32 = 16
+priv const BUFFER: u32 = 20
+priv const BUFFERED: u32 = 24
+priv const STATUS: u32 = 28
+priv const PROPAGATE: u32 = 32
+/// Three bytes: the kind of frame, whether it is a message's last, and whether its header has come in.
+priv const OPCODE: u32 = 36
+priv const IS_LAST: u32 = 37
+priv const HAS_HEADER: u32 = 38
+priv const MASK: u32 = 40
+priv const PAYLOAD: u32 = 44
+priv const REMAINING: u32 = 48
+priv const PARENT: u32 = 52
+priv const SOCKET_BYTES: u32 = 56
+
+/// `esp_transport_ws_config_t`: the first five in this order, then a `bool`.
+priv const C_PATH: u32 = 0
+priv const C_PROTOCOL: u32 = 4
+priv const C_AGENT: u32 = 8
+priv const C_HEADERS: u32 = 12
+priv const C_AUTH: u32 = 16
+priv const C_PROPAGATE: u32 = 20
+
+/// `CONFIG_WS_BUFFER_SIZE`, and `CONFIG_WS_DYNAMIC_BUFFER`: the buffer goes once it is empty.
+priv const SPACE: i32 = sdkconfig.WS_BUFFER_SIZE.to_i32()
+priv const IS_DYNAMIC: bool = sdkconfig.WS_DYNAMIC_BUFFER != 0
+
+/// A frame's first byte is its kind, with [[FIN]] for a message's last one. A second byte has the mask bit and the
+/// length, or one of two numbers that say the length follows, in 2 bytes or in 8.
+priv const FIN: u32 = 0x80
+priv const BINARY: u32 = 2
+priv const CONTROL: u32 = 8
+priv const CLOSE: u32 = 8
+priv const PING: u32 = 9
+priv const PONG: u32 = 10
+priv const MASKED: u32 = 0x80
+priv const IN_TWO: u32 = 126
+priv const IN_EIGHT: u32 = 127
+priv const CONTROL_MOST: i32 = 125
+/// `WS_TRANSPORT_OPCODES_NONE`.
+priv const NO_OPCODE: u32 = 0x100
+
+/// `MSG_PEEK`, and error numbers of a connection that is gone.
+priv const PEEK: i32 = 1
+priv const ECONNRESET: i32 = 104
+priv const ECONNABORTED: i32 = 113
+priv const ENOTCONN: i32 = 128
+
+/// 16 random bytes, and them in base64 with a 0 at the end, in 28.
+@repr(C) @derive(Copy)
+pub struct Seed { a: u32, b: u32, c: u32, d: u32 }
+@repr(C) @derive(Copy)
+pub struct Key { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32 }
+/// A SHA-1, and it in base64: 28 characters and a 0, in the 33 bytes C has for them.
+@repr(C) @derive(Copy)
+pub struct Hash { a: u32, b: u32, c: u32, d: u32, e: u32 }
+@repr(C) @derive(Copy)
+pub struct HashText { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32 }
+priv const HASH_TEXT_BYTES: u32 = 33
+/// The key's text and the protocol's magic one after it: 24 characters, 36, and a 0.
+@repr(C) @derive(Copy)
+pub struct Both { a: Hash, b: Hash, c: Hash, d: u32 }
+/// A frame's header, at most 14 bytes.
+@repr(C) @derive(Copy)
+pub struct Header { a: u32, b: u32, c: u32, d: u32 }
+/// What is read of one at a time.
+@repr(C) @derive(Copy)
+pub struct Part { a: u32, b: u32 }
+
+priv extern service Data {
+    /// "ESP32 Websocket Client".
+    @c_static("blood_ws_agent", init: [0x3350_5345, 0x6557_2032, 0x636F_7362, 0x2074_656B, 0x6569_6C43, 0x0000_746E], const: true) fn agent() -> std.ffi.Ptr<u32>;
+    /// "/".
+    @c_static("blood_ws_root", init: [0x2F], const: true) fn root() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Keys { fn print(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, theirs: u32, sent: Key, ours: HashText) = "esp_log_write"; }
+priv extern service Os {
+    fn random(mut out: Seed, bytes: u32, flags: u32) -> i32 = "getrandom";
+    fn random_mask(mut out: Header, bytes: u32, flags: u32) -> i32 = "getrandom";
+    fn encode_key(mut out: Key, space: u32, mut bytes: u32, seed: Seed, seed_bytes: u32) -> i32 = "esp_crypto_base64_encode";
+    fn encode_hash(mut out: HashText, space: u32, mut bytes: u32, hash: Hash, hash_bytes: u32) -> i32 = "esp_crypto_base64_encode";
+    fn sha1(text: Both, bytes: u32, mut out: Hash) -> i32 = "esp_crypto_sha1";
+    fn request(out: u32, space: i32, format: std.ffi.CStr, ...path: u32, host: u32, port: i32, agent: u32, key: Key) -> i32 = "snprintf";
+    fn header(out: u32, space: i32, format: std.ffi.CStr, ...text: u32) -> i32 = "snprintf";
+    fn duplicate(s: u32) -> u32 = "strdup";
+    fn length(s: u32) -> u32 = "strlen";
+    fn length_of(s: Both) -> u32 = "strlen";
+    fn find(s: u32, what: std.ffi.CStr) -> u32 = "strstr";
+    fn find_any_case(s: u32, what: std.ffi.CStr) -> u32 = "strcasestr";
+    fn find_byte(s: u32, byte: i32) -> u32 = "strchr";
+    fn copy_key(mut to: Both, key: Key) -> u32 = "strcpy";
+    fn append(mut to: Both, text: std.ffi.CStr) -> u32 = "strcat";
+    fn copy_start(mut to: u32, from: u32, bytes: u32) -> u32 = "strncpy";
+    fn number_in(text: Part) -> i32 = "atoi";
+    fn compare(a: HashText, b: u32) -> i32 = "strcmp";
+    fn move_down(to: u32, from: u32, bytes: u32) -> u32 = "memmove";
+}
+
+/// This file's own, by the names C's side has for them.
+priv extern service Own {
+    fn read_exactly(ws: u32, mut out: Part, bytes: i32, ms: i32) -> i32 = "blood_ws_read_exactly";
+    fn poll_closed(t: u32, ms: i32) -> i32 = "esp_transport_ws_poll_connection_closed";
+    @c_symbol("blood_ws_connect") fn connect() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_write") fn write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_poll_read") fn poll_read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_poll_write") fn poll_write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_payload_transport") fn payload_transport() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_ws_socket") fn socket() -> std.ffi.CFn<u64>;
+}
+priv extern service Call { @indirect fn socket(f: u64, t: u32) -> i32; }
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const WARN: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN
+priv const DEBUG: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+/// `ESP_LOGE` and `ESP_LOGW` of a text alone, and `ESP_LOGD`, whose lines are `DEBUG`'s alone and are never colored.
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"transport_ws", text) }
+}
+@inline(always)
+priv fn warn(text: std.ffi.CStr) needs { idf.Log } {
+    if WARN { idf.Log.text(idf.WARN, c"transport_ws", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"transport_ws", text) }
+}
+@inline(always)
+priv fn debug(plain: std.ffi.CStr, colored: std.ffi.CStr, a: i32, b: i32) needs { idf.Log, item.Out } {
+    if DEBUG { item.Out.two(idf.DEBUG, c"transport_ws", if COLORS { colored } else { plain }, idf.Log.timestamp(), c"transport_ws", a, b) }
+}
+
+/// `esp_transport_get_context_data`, of a transport that is there.
+@inline(always)
+priv fn socket_of(t: u32) -> u32 needs { std.Unsafe } { item.get(t, item.DATA) }
+@inline(always)
+priv fn parent(ws: u32) -> u32 needs { std.Unsafe } { item.get(ws, PARENT) }
+@inline(always) @overflow(wrap)
+priv fn signed(at: u32, field: u32) -> i32 needs { std.Unsafe } { idf.load_i32(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set_signed(at: u32, field: u32, value: i32) needs { std.Unsafe } { idf.store_i32(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn byte(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set_byte(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store_u8(at + field, value) }
+
+/// `ws_get_payload_transport_handle`. Whoever reads from the parent leaves no telling where a frame ends, so the next read
+/// here starts with a new one.
+@export("blood_ws_payload_transport")
+pub fn payload_transport(t: u32) -> u32 {
+    provide { std.Unsafe } {
+        let ws = socket_of(t)
+        item.set(ws, REMAINING, 0)
+        parent(ws)
+    }
+}
+
+/// `esp_transport_read_internal`: what came in with the handshake's answer first, then the parent.
+@inline(always) @overflow(wrap)
+priv fn read_some(ws: u32, out: u32, bytes: i32, ms: i32) -> i32 needs { std.Unsafe, Os, idf.Libc, item.Transport } {
+    let buffered = item.get(ws, BUFFERED)
+    if buffered == 0 { return item.Transport.read(parent(ws), out, bytes, ms) }
+    let buffer = item.get(ws, BUFFER)
+    let taken = if buffered >= bytes.to_u32() { bytes.to_u32() } else { buffered }
+    let _ = idf.Libc.copy(out, buffer, taken)
+    if taken < buffered { let _ = Os.move_down(buffer, buffer + taken, buffered - taken) } else { drop_buffer(ws) }
+    item.set(ws, BUFFERED, buffered - taken)
+    taken.to_i32()
+}
+/// `CONFIG_WS_DYNAMIC_BUFFER`'s part of an empty buffer.
+@inline(always)
+priv fn drop_buffer(ws: u32) needs { std.Unsafe, idf.Libc } {
+    if IS_DYNAMIC {
+        idf.Libc.free(item.get(ws, BUFFER))
+        item.set(ws, BUFFER, 0)
+    }
+}
+
+// The handshake.
+
+/// `isspace`.
+@inline(always)
+priv fn is_space(c: u32) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+/// `trimwhitespace`: the text without spaces around it, cut in place.
+@inline(never) @overflow(wrap)
+priv fn trim(text: u32) -> u32 needs { std.Unsafe, Os } {
+    let start = text
+    while is_space(idf.load_u8(start)) { start += 1 }
+    if idf.load_u8(start) == 0 { return start }
+    let end = start + Os.length(start) - 1
+    while end > start && is_space(idf.load_u8(end)) { end -= 1 }
+    idf.store_u8(end + 1, 0)
+    start
+}
+
+/// `get_http_status_code`: the first three characters after the version, as a number, or -1 without one.
+@inline(never) @overflow(wrap)
+priv fn status_in(answer: u32) -> i32 needs { std.Unsafe, Os, idf.Log, item.Out } {
+    let version = Os.find_any_case(answer, c"HTTP/")
+    if version == 0 { return -1 }
+    let space = Os.find_byte(version + 5, 32)
+    if space == 0 { return -1 }
+    let digits: u32 = 0
+    let _ = Os.copy_start(mut digits, space + 1, 3)
+    let code = Os.number_in(Part { a: digits & 0xFF_FFFF, b: 0 })
+    debug(c"D (%lu) %s: HTTP status code is %d\n", c"D (%lu) %s: HTTP status code is %d\u{1b}[0m\n", code, 0)
+    if code == 0 { -1 } else { code }
+}
+
+/// `get_http_header`, of the one header asked for: its value, which this ends with a 0 in the buffer, or 0.
+@inline(never) @overflow(wrap)
+priv fn accepted_key(answer: u32) -> u32 needs { std.Unsafe, Os } {
+    let found = Os.find_any_case(answer, c"Sec-WebSocket-Accept:")
+    if found == 0 { return 0 }
+    let value = found + 21
+    let end = Os.find(value, c"\r\n")
+    if end == 0 { return 0 }
+    idf.store_u8(end, 0)
+    trim(value)
+}
+
+/// Whether `n` characters, as `snprintf` counts them, went into the space there was, with its 0.
+@inline(always)
+priv fn fits(n: i32, total: i32) -> bool { n > 0 && total < SPACE }
+
+/// Adds a header to the request, `used` long so far: its new length, or -1 with a line in the log.
+@inline(always) @overflow(wrap)
+priv fn add(ws: u32, used: i32, format: std.ffi.CStr, text: u32, plain: std.ffi.CStr, colored: std.ffi.CStr) -> i32 needs { std.Unsafe, Os, idf.Log, item.Out } {
+    let n = Os.header(item.get(ws, BUFFER) + used.to_u32(), SPACE - used, format, text)
+    if fits(n, used + n) { return used + n }
+    if ERROR { item.Out.three(idf.ERROR, c"transport_ws", if COLORS { colored } else { plain }, idf.Log.timestamp(), c"transport_ws", n, used + n, SPACE) }
+    -1
+}
+
+/// Writes the request into the buffer: its length, or -1.
+@inline(always) @overflow(wrap)
+priv fn write_request(ws: u32, host: u32, port: i32, key: Key) -> i32 needs { std.Unsafe, Data, Os, idf.Log, item.Out } {
+    let agent = if item.get(ws, AGENT) != 0 { item.get(ws, AGENT) } else { Data.agent().raw().to_u32() }
+    let used = Os.request(
+        item.get(ws, BUFFER), SPACE,
+        c"GET %s HTTP/1.1\r\nConnection: Upgrade\r\nHost: %s:%d\r\nUser-Agent: %s\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n",
+        item.get(ws, PATH), host, port, agent, key,
+    )
+    if !fits(used, used) {
+        if ERROR { item.Out.two(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Error in request generation, desired request len: %d, buffer size: %d\u{1b}[0m\n" } else { c"E (%lu) %s: Error in request generation, desired request len: %d, buffer size: %d\n" }, idf.Log.timestamp(), c"transport_ws", used, SPACE) }
+        return -1
+    }
+    if item.get(ws, PROTOCOL) != 0 {
+        if DEBUG { item.Out.one(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: sub_protocol: %s\u{1b}[0m\n" } else { c"D (%lu) %s: sub_protocol: %s\n" }, idf.Log.timestamp(), c"transport_ws", item.get(ws, PROTOCOL)) }
+        used = add(ws, used, c"Sec-WebSocket-Protocol: %s\r\n", item.get(ws, PROTOCOL), c"E (%lu) %s: Error in request generation(snprintf of subprotocol returned %d, desired request len: %d, buffer size: %d\n", c"\u{1b}[0;31mE (%lu) %s: Error in request generation(snprintf of subprotocol returned %d, desired request len: %d, buffer size: %d\u{1b}[0m\n")
+        if used < 0 { return -1 }
+    }
+    if item.get(ws, AUTH) != 0 {
+        if DEBUG { item.Out.one(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: Authorization: %s\u{1b}[0m\n" } else { c"D (%lu) %s: Authorization: %s\n" }, idf.Log.timestamp(), c"transport_ws", item.get(ws, AUTH)) }
+        used = add(ws, used, c"Authorization: %s\r\n", item.get(ws, AUTH), c"E (%lu) %s: Error in request generation(snprintf of authorization returned %d, desired request len: %d, buffer size: %d\n", c"\u{1b}[0;31mE (%lu) %s: Error in request generation(snprintf of authorization returned %d, desired request len: %d, buffer size: %d\u{1b}[0m\n")
+        if used < 0 { return -1 }
+    }
+    if item.get(ws, HEADERS) != 0 {
+        if DEBUG { item.Out.one(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: headers: %s\u{1b}[0m\n" } else { c"D (%lu) %s: headers: %s\n" }, idf.Log.timestamp(), c"transport_ws", item.get(ws, HEADERS)) }
+        used = add(ws, used, c"%s", item.get(ws, HEADERS), c"E (%lu) %s: Error in request generation(strncpy of headers returned %d, desired request len: %d, buffer size: %d\n", c"\u{1b}[0;31mE (%lu) %s: Error in request generation(strncpy of headers returned %d, desired request len: %d, buffer size: %d\u{1b}[0m\n")
+        if used < 0 { return -1 }
+    }
+    add(ws, used, c"\r\n", 0, c"E (%lu) %s: Error in request generation(snprintf of header terminal returned %d, desired request len: %d, buffer size: %d\n", c"\u{1b}[0;31mE (%lu) %s: Error in request generation(snprintf of header terminal returned %d, desired request len: %d, buffer size: %d\u{1b}[0m\n")
+}
+
+/// Reads the answer into the buffer, up to the empty line that ends it at least: its length, or -1. A buffer full to the
+/// last byte is refused, even with that line in it.
+@inline(always) @overflow(wrap)
+priv fn read_answer(ws: u32, ms: i32) -> i32 needs { std.Unsafe, Os, idf.Log, item.Out, item.Transport } {
+    let (buffer, used): (u32, i32) = (item.get(ws, BUFFER), 0)
+    while true {
+        let n = item.Transport.read(parent(ws), buffer + used.to_u32(), SPACE - 1 - used, ms)
+        if n <= 0 {
+            if ERROR { item.Out.one(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Error read response for Upgrade header %s\u{1b}[0m\n" } else { c"E (%lu) %s: Error read response for Upgrade header %s\n" }, idf.Log.timestamp(), c"transport_ws", buffer) }
+            return -1
+        }
+        used += n
+        set_signed(ws, BUFFERED, used)
+        idf.store_u8(buffer + used.to_u32(), 0)
+        debug(c"D (%lu) %s: Read header chunk %d, current header size: %d\n", c"D (%lu) %s: Read header chunk %d, current header size: %d\u{1b}[0m\n", n, used)
+        if used >= SPACE - 1 {
+            error(c"Header size exceeded buffer size")
+            return -1
+        }
+        if Os.find(buffer, c"\r\n\r\n") != 0 { return used }
+    }
+    -1
+}
+
+/// Whether the server's key is the base64 of the SHA-1 of ours and the protocol's magic. In a frame of its own, which is
+/// gone while the transport below waits.
+@inline(never)
+priv fn is_answer_to(key: Key, theirs: u32) -> bool needs { std.Unsafe, Keys, Os, idf.Log, item.Out } {
+    let none = Hash { a: 0, b: 0, c: 0, d: 0, e: 0 }
+    let both = Both { a: none, b: none, c: none, d: 0 }
+    let _ = Os.copy_key(mut both, key)
+    let _ = Os.append(mut both, c"258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let hash = none
+    let _ = Os.sha1(both, Os.length_of(both), mut hash)
+    let (ours, bytes) = (HashText { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 0 }, 0u32)
+    let _ = Os.encode_hash(mut ours, HASH_TEXT_BYTES, mut bytes, hash, 20)
+    if DEBUG { Keys.print(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: server key=%s, send_key=%s, expected_server_key=%s\u{1b}[0m\n" } else { c"D (%lu) %s: server key=%s, send_key=%s, expected_server_key=%s\n" }, idf.Log.timestamp(), c"transport_ws", theirs, key, ours) }
+    Os.compare(ours, theirs) == 0
+}
+
+/// `ws_connect`: 0 once the server has proved it speaks WebSocket, or -1. The status is not looked at, as in C: the app asks
+/// for it.
+@export("blood_ws_connect")
+@overflow(wrap)
+pub fn connect(t: u32, host: u32, port: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Keys, Data, Os, idf.Libc, idf.Log, item.Out, item.Transport } {
+        let ws = socket_of(t)
+        if item.Transport.connect(parent(ws), host, port, ms) < 0 {
+            if ERROR { item.Out.named_one(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Error connecting to host %s:%d\u{1b}[0m\n" } else { c"E (%lu) %s: Error connecting to host %s:%d\n" }, idf.Log.timestamp(), c"transport_ws", host, port) }
+            return -1
+        }
+        let seed = Seed { a: 0, b: 0, c: 0, d: 0 }
+        let drawn = Os.random(mut seed, 16, 0)
+        if drawn < 0 {
+            debug(c"D (%lu) %s: getrandom() returned %zd\n", c"D (%lu) %s: getrandom() returned %zd\u{1b}[0m\n", drawn, 0)
+            return -1
+        }
+        if IS_DYNAMIC && item.get(ws, BUFFER) == 0 {
+            let buffer = idf.Libc.malloc(sdkconfig.WS_BUFFER_SIZE)
+            item.set(ws, BUFFER, buffer)
+            if buffer == 0 {
+                if ERROR { item.Out.number(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Cannot allocate buffer for connect, need-%d\u{1b}[0m\n" } else { c"E (%lu) %s: Cannot allocate buffer for connect, need-%d\n" }, idf.Log.timestamp(), c"transport_ws", SPACE) }
+                return -1
+            }
+        }
+        let (key, bytes) = (Key { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0 }, 0u32)
+        let _ = Os.encode_key(mut key, 28, mut bytes, seed, 16)
+        let used = write_request(ws, host, port, key)
+        if used < 0 { return -1 }
+        let buffer = item.get(ws, BUFFER)
+        if DEBUG { item.Out.one(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: Write upgrade request\r\n%s\u{1b}[0m\n" } else { c"D (%lu) %s: Write upgrade request\r\n%s\n" }, idf.Log.timestamp(), c"transport_ws", buffer) }
+        if item.Transport.write(parent(ws), buffer, used, ms) <= 0 {
+            if ERROR { item.Out.one(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Error write Upgrade header %s\u{1b}[0m\n" } else { c"E (%lu) %s: Error write Upgrade header %s\n" }, idf.Log.timestamp(), c"transport_ws", buffer) }
+            return -1
+        }
+        let answered = read_answer(ws, ms)
+        if answered < 0 { return -1 }
+        let end = Os.find(buffer, c"\r\n\r\n")
+
+        let status = status_in(buffer)
+        set_signed(ws, STATUS, status)
+        if status == -1 {
+            error(c"HTTP upgrade failed")
+            return -1
+        }
+        let theirs = accepted_key(buffer)
+        if theirs == 0 {
+            error(c"Sec-WebSocket-Accept not found")
+            return -1
+        }
+        if !is_answer_to(key, theirs) {
+            error(c"Invalid websocket key")
+            return -1
+        }
+
+        // What the server sent after the empty line is the first frames.
+        let rest = buffer + answered.to_u32() - end - 4
+        if rest > 0 { let _ = Os.move_down(buffer, end + 4, rest) } else { drop_buffer(ws) }
+        item.set(ws, BUFFERED, rest)
+        0
+    }
+}
+
+// Writing.
+
+/// XORs a buffer with a mask that starts over every four bytes, a word at a time where the buffer is on one.
+@inline(never) @overflow(wrap)
+priv fn apply_mask(buffer: u32, bytes: i32, mask: u32) needs { std.Unsafe } {
+    if mask == 0 || bytes <= 0 { return }
+    let end = buffer + bytes.to_u32()
+    let (at, turned) = (buffer, mask)
+    if buffer & 3 == 0 {
+        while end - at >= 4 {
+            idf.store(at, idf.load(at) ^ mask)
+            at += 4
+        }
+    }
+    while at != end {
+        idf.store_u8(at, idf.load_u8(at) ^ (turned & 255))
+        turned = turned >> 8 | turned << 24
+        at += 1
+    }
+}
+
+/// `_ws_write`: one frame, under a mask of its own: how much of the payload was written, or 0 or less. The payload is masked in the
+/// caller's buffer and then put back.
+///
+/// The header's place holds the random mask first, and the mask is read back from the header at the end. That keeps this function's frame, which is there
+/// while the transport below writes, as small as C's.
+@inline(never) @overflow(wrap)
+priv fn write_frame(t: u32, first: u32, buffer: u32, bytes: i32, ms: i32) -> i32 needs { std.Unsafe, Os, Sending, idf.Log, item.Out, item.Transport } {
+    let ready = item.Transport.poll_write(parent(socket_of(t)), ms)
+    if ready <= 0 {
+        error(c"Error transport_poll_write")
+        return ready
+    }
+    let header = Header { a: 0, b: 0, c: 0, d: 0 }
+    let drawn = Os.random_mask(mut header, 4, 0)
+    if drawn < 0 {
+        debug(c"D (%lu) %s: getrandom() returned %zd\n", c"D (%lu) %s: getrandom() returned %zd\u{1b}[0m\n", drawn, 0)
+        return -1
+    }
+    apply_mask(buffer, bytes, header.a)
+    set_header(mut header, first, bytes)
+    if Sending.write(parent(socket_of(t)), header, header_bytes(bytes), ms) != header_bytes(bytes) {
+        error(c"Error write header")
+        return -1
+    }
+    if bytes == 0 { return 0 }
+    let written = item.Transport.write(parent(socket_of(t)), buffer, bytes, ms)
+    apply_mask(buffer, bytes, mask_in(header, bytes))
+    written
+}
+@inline(always)
+priv fn header_bytes(bytes: i32) -> i32 { if bytes <= 125 { 6 } else if bytes < 65536 { 8 } else { 14 } }
+/// Puts the kind and the length, whose bytes run the other way round from a word's, before the mask that is there.
+@inline(never) @overflow(wrap)
+priv fn set_header(mut header: Header, first: u32, bytes: i32) {
+    let (mask, n) = (header.a, bytes.to_u32())
+    header = if bytes <= 125 { Header { a: first & 255 | (n & 255 | MASKED) << 8 | mask << 16, b: mask >> 16, c: 0, d: 0 } }
+        else if bytes < 65536 { Header { a: first & 255 | (IN_TWO | MASKED) << 8 | (n >> 8) << 16 | n << 24, b: mask, c: 0, d: 0 } }
+        else { Header { a: first & 255 | (IN_EIGHT | MASKED) << 8, b: (n >> 24) << 16 | (n >> 16) << 24, c: n >> 8 & 255 | (n & 255) << 8 | mask << 16, d: mask >> 16 } }
+}
+@inline(always)
+priv fn mask_in(header: Header, bytes: i32) -> u32 { if bytes <= 125 { header.a >> 16 | header.b << 16 } else if bytes < 65536 { header.b } else { header.c >> 16 | header.d << 16 } }
+/// `esp_transport_write`, of a header.
+priv extern service Sending { fn write(t: u32, header: Header, bytes: i32, ms: i32) -> i32 = "esp_transport_write"; }
+
+@export("esp_transport_ws_send_raw")
+pub fn send_raw(t: u32, opcode: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, Sending, idf.Log, item.Out, item.Transport } {
+        if t == 0 {
+            error(c"Transport must be a valid ws handle")
+            return idf.INVALID_ARG
+        }
+        if DEBUG { item.Out.one(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: Sending raw ws message with opcode %d\u{1b}[0m\n" } else { c"D (%lu) %s: Sending raw ws message with opcode %d\n" }, idf.Log.timestamp(), c"transport_ws", opcode & 255) }
+        write_frame(t, opcode, buffer, bytes, ms)
+    }
+}
+
+/// `ws_write`: a message in one binary frame, or a ping for one of no bytes.
+@export("blood_ws_write")
+pub fn write(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, Sending, idf.Log, item.Out, item.Transport } {
+        if bytes == 0 {
+            debug(c"D (%lu) %s: Write PING message\n", c"D (%lu) %s: Write PING message\u{1b}[0m\n", 0, 0)
+            return write_frame(t, PING | FIN, 0, 0, ms)
+        }
+        write_frame(t, BINARY | FIN, buffer, bytes, ms)
+    }
+}
+
+// Reading.
+
+/// `ws_read_payload`: as much of the payload as there is room for, or as came in.
+@inline(never) @overflow(wrap)
+priv fn read_payload(t: u32, out: u32, space: i32, ms: i32) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log, item.Out, item.Transport } {
+    let ws = socket_of(t)
+    let wanted = signed(ws, REMAINING)
+    if wanted > space {
+        debug(c"D (%lu) %s: Actual data to receive (%d) are longer than ws buffer (%d)\n", c"D (%lu) %s: Actual data to receive (%d) are longer than ws buffer (%d)\u{1b}[0m\n", wanted, space)
+        wanted = space
+    }
+    let n: i32 = 0
+    if wanted != 0 {
+        n = read_some(ws, out, wanted, ms)
+        if n <= 0 {
+            note_read_error()
+            return n
+        }
+    }
+    set_signed(ws, REMAINING, signed(ws, REMAINING) - n)
+    // C goes over all it asked for, and starts the mask over with every read.
+    apply_mask(out, wanted, item.get(ws, MASK))
+    n
+}
+
+/// `esp_transport_read_exact_size`: all `bytes`, or 0 or less. A pause in the middle is an error.
+@export("blood_ws_read_exactly")
+@overflow(wrap)
+pub fn read_exactly(ws: u32, out: u32, bytes: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log, item.Out, item.Transport } {
+        let got: i32 = 0
+        while got < bytes {
+            let n = read_some(ws, out + got.to_u32(), bytes - got, ms)
+            if n < 0 { return n }
+            if n == 0 {
+                if WARN { item.Out.two(idf.WARN, c"transport_ws", if COLORS { c"\u{1b}[0;33mW (%lu) %s: Requested to read %d, actually read %d bytes\u{1b}[0m\n" } else { c"W (%lu) %s: Requested to read %d, actually read %d bytes\n" }, idf.Log.timestamp(), c"transport_ws", bytes, got) }
+                return -1
+            }
+            got += n
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { item.Out.number(idf.VERBOSE, c"transport_ws", if COLORS { c"V (%lu) %s: Read fragment of %d bytes\u{1b}[0m\n" } else { c"V (%lu) %s: Read fragment of %d bytes\n" }, idf.Log.timestamp(), c"transport_ws", n) }
+        }
+        got
+    }
+}
+
+@inline(never)
+priv fn note_read_error() needs { idf.Log } { error(c"Error read data") }
+/// The next `bytes` of a header, or 0 or less with a line in the log.
+@inline(always)
+priv fn read_part(ws: u32, mut part: Part, bytes: i32, ms: i32) -> i32 needs { Own, idf.Log } {
+    let n = Own.read_exactly(ws, mut part, bytes, ms)
+    if n <= 0 { note_read_error() }
+    n
+}
+
+/// `ws_read_header`: the payload's length. 0 or less is also that nothing came in time, or an error.
+///
+/// C reads the server's mask into the caller's buffer, four bytes whatever room there is in it. This has a place of its own for it.
+@inline(never) @overflow(wrap)
+priv fn read_header(t: u32, ms: i32) -> i32 needs { std.Unsafe, Own, idf.Log, item.Out, item.Transport } {
+    let ws = socket_of(t)
+    set_byte(ws, HAS_HEADER, 0)
+    let ready = item.Transport.poll_read(parent(ws), ms)
+    if ready <= 0 { return ready }
+    let part = Part { a: 0, b: 0 }
+    let n = read_part(ws, mut part, 2, ms)
+    if n <= 0 { return n }
+    set_byte(ws, HAS_HEADER, 1)
+    set_byte(ws, IS_LAST, part.a >> 7 & 1)
+    set_byte(ws, OPCODE, part.a & 15)
+    let is_masked = part.a >> 15 & 1 != 0
+    let bytes = (part.a >> 8 & 127).to_i32()
+    if DEBUG { item.Out.three(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: Opcode: %d, mask: %d, len: %d\u{1b}[0m\n" } else { c"D (%lu) %s: Opcode: %d, mask: %d, len: %d\n" }, idf.Log.timestamp(), c"transport_ws", (part.a & 15).to_i32(), (part.a >> 15 & 1).to_i32(), bytes) }
+    if bytes == 126 {
+        let n = read_part(ws, mut part, 2, ms)
+        if n <= 0 { return n }
+        bytes = ((part.a & 255) << 8 | part.a >> 8 & 255).to_i32()
+    } else if bytes == 127 {
+        let n = read_part(ws, mut part, 8, ms)
+        if n <= 0 { return n }
+        // Four bytes of length are all there is room for here, and with the top one's top bit it is an error too.
+        bytes = if part.a != 0 { -1 } else { part.b.swap_bytes().to_i32() }
+    }
+    let mask: u32 = 0
+    if is_masked && bytes != 0 {
+        let n = read_part(ws, mut part, 4, ms)
+        if n <= 0 { return n }
+        mask = part.a
+    }
+    item.set(ws, MASK, mask)
+    set_signed(ws, PAYLOAD, bytes)
+    set_signed(ws, REMAINING, bytes)
+    bytes
+}
+
+@inline(always)
+priv fn is_control(ws: u32) -> bool needs { std.Unsafe } { byte(ws, HAS_HEADER) != 0 && byte(ws, OPCODE) & CONTROL != 0 }
+
+/// `ws_handle_control_frame_internal`: reads a control frame's payload into memory of its own, and does what it asks. 0, or -1.
+@inline(never) @overflow(wrap)
+priv fn take_control(t: u32, ms: i32) -> i32 needs { std.Unsafe, Os, Sending, Own, idf.Libc, idf.Log, item.Out, item.Transport } {
+    let ws = socket_of(t)
+    let bytes = signed(ws, PAYLOAD)
+    if bytes > CONTROL_MOST {
+        if ERROR { item.Out.two(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Not enough room for reading control frames (need=%d, max_allowed=%d)\u{1b}[0m\n" } else { c"E (%lu) %s: Not enough room for reading control frames (need=%d, max_allowed=%d)\n" }, idf.Log.timestamp(), c"transport_ws", bytes, CONTROL_MOST) }
+        return -1
+    }
+    let buffer: u32 = 0
+    if bytes > 0 {
+        buffer = idf.Libc.malloc(bytes.to_u32())
+        if buffer == 0 {
+            if ERROR { item.Out.number(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Cannot allocate buffer for control frames, need-%d\u{1b}[0m\n" } else { c"E (%lu) %s: Cannot allocate buffer for control frames, need-%d\n" }, idf.Log.timestamp(), c"transport_ws", bytes) }
+            return -1
+        }
+    }
+    let n = read_payload(t, buffer, bytes, ms)
+    let answer: i32 = -1
+    if n == bytes { answer = obey(t, buffer, ms) } else if ERROR {
+        item.Out.three(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Control frame (opcode=%d) payload read failed (payload_len=%d, read_len=%d)\u{1b}[0m\n" } else { c"E (%lu) %s: Control frame (opcode=%d) payload read failed (payload_len=%d, read_len=%d)\n" }, idf.Log.timestamp(), c"transport_ws", byte(ws, OPCODE).to_i32(), bytes, n)
+    }
+    idf.Libc.free(buffer)
+    answer
+}
+
+/// `esp_transport_ws_handle_control_frames`, with the whole payload in `buffer`: 0 for a ping or a pong, or for a close that ended with the
+/// connection closed, and -1 for anything that failed.
+@inline(always) @overflow(wrap)
+priv fn obey(t: u32, buffer: u32, ms: i32) -> i32 needs { std.Unsafe, Os, Sending, Own, idf.Log, item.Out, item.Transport } {
+    let ws = socket_of(t)
+    let (kind, bytes) = (byte(ws, OPCODE), signed(ws, PAYLOAD))
+    debug(c"D (%lu) %s: Handling control frame with %d bytes payload\n", c"D (%lu) %s: Handling control frame with %d bytes payload\u{1b}[0m\n", bytes, 0)
+    if kind == PING {
+        let written = write_frame(t, PONG | FIN, buffer, bytes, ms)
+        if written != bytes {
+            if ERROR { item.Out.two(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: PONG send failed (payload_len=%d, written_len=%d)\u{1b}[0m\n" } else { c"E (%lu) %s: PONG send failed (payload_len=%d, written_len=%d)\n" }, idf.Log.timestamp(), c"transport_ws", bytes, written) }
+            return -1
+        }
+        debug(c"D (%lu) %s: PONG sent correctly (payload_len=%d)\n", c"D (%lu) %s: PONG sent correctly (payload_len=%d)\u{1b}[0m\n", bytes, 0)
+    } else if kind == CLOSE {
+        if buffer != 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+            // The status is its first two bytes, the high one first.
+            let status = byte(buffer, 0) << 8 | byte(buffer, 1)
+            item.Out.one(idf.INFO, c"transport_ws", if COLORS { c"\u{1b}[0;32mI (%lu) %s: Got CLOSE frame with status code=%u\u{1b}[0m\n" } else { c"I (%lu) %s: Got CLOSE frame with status code=%u\n" }, idf.Log.timestamp(), c"transport_ws", status)
+        }
+        if write_frame(t, CLOSE | FIN, 0, 0, ms) < 0 {
+            error(c"Sending CLOSE frame with 0 payload failed")
+            return -1
+        }
+        debug(c"D (%lu) %s: CLOSE frame with no payload sent correctly\n", c"D (%lu) %s: CLOSE frame with no payload sent correctly\u{1b}[0m\n", 0, 0)
+        set_byte(ws, HAS_HEADER, 0)
+        let closed = Own.poll_closed(t, ms)
+        if closed == 0 {
+            if WARN { item.Out.number(idf.WARN, c"transport_ws", if COLORS { c"\u{1b}[0;33mW (%lu) %s: Connection cannot be terminated gracefully within timeout=%d\u{1b}[0m\n" } else { c"W (%lu) %s: Connection cannot be terminated gracefully within timeout=%d\n" }, idf.Log.timestamp(), c"transport_ws", ms) }
+            return -1
+        }
+        if closed < 0 {
+            warn(c"Connection terminated while waiting for clean TCP close")
+            return -1
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO { idf.Log.text(idf.INFO, c"transport_ws", if COLORS { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), c"transport_ws", c"Connection terminated gracefully") }
+    } else if kind == PONG { debug(c"D (%lu) %s: Received PONG frame with payload=%d\n", c"D (%lu) %s: Received PONG frame with payload=%d\u{1b}[0m\n", bytes, 0) } else { return 0 }
+    set_byte(ws, HAS_HEADER, 0)
+    0
+}
+
+/// `ws_read`: bytes of a message, whose frame may take many reads. 0 is also a control frame, an empty message, and nothing in time.
+@export("blood_ws_read")
+pub fn read(t: u32, out: u32, space: i32, ms: i32) -> i32 {
+    provide { std.Unsafe, Os, Sending, Own, idf.Libc, idf.Log, item.Out, item.Transport } {
+        let n: i32 = 0
+        if signed(socket_of(t), REMAINING) <= 0 {
+            n = read_header(t, ms)
+            if n >= 0 && is_control(socket_of(t)) && byte(socket_of(t), PROPAGATE) == 0 { return take_control(t, ms) }
+        }
+        // A frame that is still being read has a payload.
+        if signed(socket_of(t), REMAINING) > 0 && n >= 0 {
+            n = read_payload(t, out, space, ms)
+            if n > 0 { return n }
+            error(c"Error reading payload data")
+        }
+        item.set(socket_of(t), REMAINING, 0)
+        n
+    }
+}
+
+@export("blood_ws_poll_read")
+pub fn poll_read(t: u32, ms: i32) -> i32 { provide { std.Unsafe, item.Transport } { item.Transport.poll_read(parent(socket_of(t)), ms) } }
+@export("blood_ws_poll_write")
+pub fn poll_write(t: u32, ms: i32) -> i32 { provide { std.Unsafe, item.Transport } { item.Transport.poll_write(parent(socket_of(t)), ms) } }
+@export("blood_ws_close")
+pub fn close(t: u32) -> i32 { provide { std.Unsafe, item.Transport } { item.Transport.close(parent(socket_of(t))) } }
+
+/// Waits for the server to close the connection: 1 once it has, 0 if it hasn't in time, and -1 for anything else, more data too.
+@export("esp_transport_ws_poll_connection_closed")
+pub fn poll_closed(t: u32, ms: i32) -> i32 {
+    provide { std.Unsafe, Peek, idf.Log, item.Out, sockets.Socket, item.Transport } {
+        let fd = item.Transport.socket(t)
+        let (read, failed) = (sockets.only(fd), sockets.only(fd))
+        let ready = sockets.wait_read(fd, ms, mut read, mut failed)
+        if ready <= 0 { return ready }
+        if sockets.has(read, fd) {
+            let byte: u32 = 0
+            // Something to read that is 0 bytes long is the end.
+            let n = Peek.receive(fd, mut byte, 1, PEEK)
+            if n <= 0 { return 1 }
+            if WARN { item.Out.number(idf.WARN, c"transport_ws", if COLORS { c"\u{1b}[0;33mW (%lu) %s: esp_transport_ws_poll_connection_closed: unexpected data readable on socket=%d\u{1b}[0m\n" } else { c"W (%lu) %s: esp_transport_ws_poll_connection_closed: unexpected data readable on socket=%d\n" }, idf.Log.timestamp(), c"transport_ws", fd) }
+        } else if sockets.has(failed, fd) {
+            let code = sockets.pending(fd)
+            if DEBUG { item.Out.error(idf.DEBUG, c"transport_ws", if COLORS { c"D (%lu) %s: esp_transport_ws_poll_connection_closed select error %d, errno = %s, fd = %d\u{1b}[0m\n" } else { c"D (%lu) %s: esp_transport_ws_poll_connection_closed select error %d, errno = %s, fd = %d\n" }, idf.Log.timestamp(), c"transport_ws", code, sockets.Socket.error_text(code), fd) }
+            if code == ENOTCONN || code == ECONNRESET || code == ECONNABORTED { return 1 }
+            if ERROR { item.Out.two(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: esp_transport_ws_poll_connection_closed: unexpected errno=%d on socket=%d\u{1b}[0m\n" } else { c"E (%lu) %s: esp_transport_ws_poll_connection_closed: unexpected errno=%d on socket=%d\n" }, idf.Log.timestamp(), c"transport_ws", code, fd) }
+        }
+        -1
+    }
+}
+priv extern service Peek { fn receive(fd: i32, mut byte: u32, bytes: i32, flags: i32) -> i32 = "lwip_recv"; }
+
+/// `ws_get_socket`.
+@export("blood_ws_socket")
+pub fn socket(t: u32) -> i32 {
+    provide { std.Unsafe } {
+        let ws = if t == 0 { 0 } else { socket_of(t) }
+        let below = if ws == 0 { 0 } else { parent(ws) }
+        let f = if below == 0 { 0 } else { item.get(below, item.GET_SOCKET) }
+        if f == 0 { -1 } else { provide { Call } { Call.socket(f.to_u64(), below) } }
+    }
+}
+
+// Making one, and its settings.
+
+/// `ws_destroy`.
+@export("blood_ws_destroy")
+@overflow(wrap)
+pub fn destroy(t: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        let ws = socket_of(t)
+        idf.Libc.free(item.get(ws, BUFFER))
+        let field = PATH
+        while field <= AUTH {
+            idf.Libc.free(item.get(ws, field))
+            field += 4
+        }
+        idf.Libc.free(ws)
+        0
+    }
+}
+
+@export("esp_transport_ws_init")
+pub fn new(below: u32) -> u32 {
+    provide { std.Unsafe, Data, Os, Own, idf.Libc, idf.Log, item.Out, item.Transport } {
+        if below == 0 {
+            error(c"Invalid parent ptotocol")
+            return 0
+        }
+        let t = item.Transport.new()
+        if t == 0 { return 0 }
+        let ws = idf.Libc.calloc_r(0, 1, SOCKET_BYTES)
+        if ws == 0 {
+            item.exhausted(c"transport_ws", c"esp_transport_ws_init", 745)
+            let _ = item.Transport.destroy(t)
+            return 0
+        }
+        item.set(ws, PARENT, below)
+        item.set(t, item.FOUNDATION, item.get(below, item.FOUNDATION))
+        let path = Os.duplicate(Data.root().raw().to_u32())
+        item.set(ws, PATH, path)
+        if path == 0 { item.exhausted(c"transport_ws", c"esp_transport_ws_init", 754) } else {
+            let buffer = idf.Libc.malloc(sdkconfig.WS_BUFFER_SIZE)
+            item.set(ws, BUFFER, buffer)
+            if buffer != 0 {
+                let _ = item.Transport.set_functions(t, Own.connect().raw().to_u32(), Own.read().raw().to_u32(), Own.write().raw().to_u32(), Own.close().raw().to_u32(), Own.poll_read().raw().to_u32(), Own.poll_write().raw().to_u32(), Own.destroy().raw().to_u32())
+                let _ = item.Transport.set_parent(t, Own.payload_transport().raw().to_u32())
+                let _ = item.Transport.set_data(t, ws)
+                item.set(t, item.GET_SOCKET, Own.socket().raw().to_u32())
+                return t
+            }
+            item.exhausted(c"transport_ws", c"esp_transport_ws_init", 760)
+            idf.Libc.free(path)
+        }
+        idf.Libc.free(ws)
+        let _ = item.Transport.destroy(t)
+        0
+    }
+}
+
+/// Puts a copy of `text` in place of one of the transport's own, or nothing for 0.
+@inline(never)
+priv fn replace(t: u32, field: u32, text: u32) -> i32 needs { std.Unsafe, Os, idf.Libc } {
+    if t == 0 { return idf.INVALID_ARG }
+    let ws = socket_of(t)
+    idf.Libc.free(item.get(ws, field))
+    let copy = if text == 0 { 0 } else { Os.duplicate(text) }
+    item.set(ws, field, copy)
+    if copy == 0 && text != 0 { idf.NO_MEM } else { idf.OK }
+}
+
+@export("esp_transport_ws_set_path")
+pub fn set_path(t: u32, path: u32) {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log, item.Out } {
+        let code = replace(t, PATH, path)
+        if code != idf.OK && ERROR { item.Out.number(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: esp_transport_ws_set_path has internally failed with err=%d\u{1b}[0m\n" } else { c"E (%lu) %s: esp_transport_ws_set_path has internally failed with err=%d\n" }, idf.Log.timestamp(), c"transport_ws", code) }
+    }
+}
+@export("esp_transport_ws_set_subprotocol")
+pub fn set_protocol(t: u32, protocol: u32) -> i32 { provide { std.Unsafe, Os, idf.Libc } { replace(t, PROTOCOL, protocol) } }
+@export("esp_transport_ws_set_user_agent")
+pub fn set_agent(t: u32, agent: u32) -> i32 { provide { std.Unsafe, Os, idf.Libc } { replace(t, AGENT, agent) } }
+@export("esp_transport_ws_set_headers")
+pub fn set_headers(t: u32, headers: u32) -> i32 { provide { std.Unsafe, Os, idf.Libc } { replace(t, HEADERS, headers) } }
+@export("esp_transport_ws_set_auth")
+pub fn set_auth(t: u32, auth: u32) -> i32 { provide { std.Unsafe, Os, idf.Libc } { replace(t, AUTH, auth) } }
+
+/// The settings in one structure, whose texts are in the order of the transport's own. One that is 0 leaves what was set.
+@export("esp_transport_ws_set_config")
+@overflow(wrap)
+pub fn set_config(t: u32, settings: u32) -> i32 {
+    provide { std.Unsafe, Os, idf.Libc, idf.Log, item.Out } {
+        if t == 0 { return idf.INVALID_ARG }
+        let field = C_PATH
+        while field <= C_AUTH {
+            if item.get(settings, field) != 0 {
+                let code = replace(t, field, item.get(settings, field))
+                if code != idf.OK {
+                    if ERROR { item.Out.failed(idf.ERROR, c"transport_ws", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s(%d): Expected ESP_OK; reported: %d\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): Expected ESP_OK; reported: %d\n" }, idf.Log.timestamp(), c"transport_ws", c"esp_transport_ws_set_config", 865 + field.to_i32(), code) }
+                    return code
+                }
+            }
+            field += 4
+        }
+        set_byte(socket_of(t), PROPAGATE, byte(settings, C_PROPAGATE))
+        idf.OK
+    }
+}
+
+// What a frame was.
+
+@export("esp_transport_ws_get_fin_flag")
+pub fn is_last(t: u32) -> bool { provide { std.Unsafe } { byte(socket_of(t), IS_LAST) != 0 } }
+@export("esp_transport_ws_get_upgrade_request_status")
+pub fn status(t: u32) -> i32 { provide { std.Unsafe } { signed(socket_of(t), STATUS) } }
+@export("esp_transport_ws_get_read_opcode")
+pub fn opcode(t: u32) -> u32 {
+    provide { std.Unsafe } {
+        let ws = socket_of(t)
+        if byte(ws, HAS_HEADER) != 0 { byte(ws, OPCODE) } else { NO_OPCODE }
+    }
+}
+@export("esp_transport_ws_get_read_payload_len")
+pub fn payload_bytes(t: u32) -> i32 { provide { std.Unsafe } { signed(socket_of(t), PAYLOAD) } }
+
+pub fn root() {}

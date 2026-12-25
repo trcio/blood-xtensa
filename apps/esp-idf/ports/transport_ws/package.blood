@@ -1,0 +1,2 @@
+/// `components/tcp_transport/transport_ws.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "transport_ws", entry: "transport_ws.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }
