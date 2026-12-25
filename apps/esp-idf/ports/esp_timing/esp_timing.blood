@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2018-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/esp_timing.c.
+
+/// mbedTLS's timers, by the time of day: every function `esp_timing.c` exports.
+namespace esp_timing;
+
+/// `struct timeval`, 64 bits of seconds and microseconds.
+@repr(C) @derive(Copy)
+pub struct Time { seconds: u32, seconds_high: u32, micros: i32, gap: u32 }
+
+/// `mbedtls_timing_delay_context`: when it began, then the two delays in milliseconds. One of 0 for the last is none.
+priv const TIMER: u32 = 0
+priv const FIRST: u32 = 32
+priv const LAST: u32 = 36
+
+priv extern service Os {
+    fn now(mut out: Time, zone: u32) -> i32 = "gettimeofday";
+    fn note(out: u32, zone: u32) -> i32 = "gettimeofday";
+}
+priv extern service Own { fn elapsed(timer: u32, resets: i32) -> u32 = "mbedtls_timing_get_timer"; }
+
+/// Milliseconds since the timer began, or 0 and a new beginning.
+@export("mbedtls_timing_get_timer")
+@overflow(wrap)
+pub fn elapsed(timer: u32, resets: i32) -> u32 {
+    provide { std.Unsafe, Os } {
+        if resets != 0 {
+            let _ = Os.note(timer, 0)
+            return 0
+        }
+        let now = Time { seconds: 0, seconds_high: 0, micros: 0, gap: 0 }
+        let _ = Os.now(mut now, 0)
+        (now.seconds - idf.load(timer)) * 1000 + ((now.micros - idf.load_i32(timer + 8)) / 1000).to_u32()
+    }
+}
+
+@export("mbedtls_timing_set_delay")
+@overflow(wrap)
+pub fn set_delay(context: u32, first: u32, last: u32) {
+    provide { std.Unsafe, Own } {
+        idf.store(context + FIRST, first)
+        idf.store(context + LAST, last)
+        if last != 0 { let _ = Own.elapsed(context + TIMER, 1) }
+    }
+}
+/// How many of the two delays are over, or -1 for none set.
+@export("mbedtls_timing_get_delay")
+@overflow(wrap)
+pub fn delays_over(context: u32) -> i32 {
+    provide { std.Unsafe, Own } {
+        if idf.load(context + LAST) == 0 { return -1 }
+        let ms = Own.elapsed(context + TIMER, 0)
+        if ms >= idf.load(context + LAST) { 2 } else if ms >= idf.load(context + FIRST) { 1 } else { 0 }
+    }
+}
+@export("mbedtls_timing_get_final_delay")
+@overflow(wrap)
+pub fn last_delay(context: u32) -> u32 { provide { std.Unsafe } { idf.load(context + LAST) } }
+
+pub fn root() {}

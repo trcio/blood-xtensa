@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/esp_timing.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_timing", entry: "esp_timing.root", ffi: Ffi { symbols: ["*", "@asm"] } }
