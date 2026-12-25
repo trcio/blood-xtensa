@@ -56,7 +56,10 @@ priv fn kind_of(context: u32) -> u32 needs { std.Unsafe } { if engine.get(contex
 
 /// This file's own, by a C name. In [[update]] the answer is always 0, as in C.
 priv extern service Own {
-    fn renew(mut words: Words) = "blood_sha512_renew";
+    fn hash(context: u32, block: u32, mut work: Work) = "blood_sha512_hash";
+    fn eight(state: u32, words: u32, k: u32) = "blood_sha512_eight";
+    fn renew(words: u32) = "blood_sha512_renew";
+    fn read(block: u32, words: u32) = "blood_sha512_read";
     fn update(context: u32, input: u32, bytes: u32) -> i32 = "mbedtls_sha512_update";
     fn update_with(context: u32, input: engine.Length, bytes: u32) -> i32 = "mbedtls_sha512_update";
 }
@@ -104,71 +107,125 @@ pub fn start(context: u32, is_384: u32) -> i32 {
     }
 }
 
-/// The last 16 words of the message's schedule. C keeps all 80, in 640 bytes of stack.
-@repr(C)
-priv struct Words { w: [u64; 16] }
+/// The low word of `high` and `low` together, shifted right, in the two instructions gcc makes of it, where LLVM makes three or four; `ports/esp_sha1` says what
+/// such ops ask for. [[again]] shifts by as much as the last one did. And the sum of two high words, whose low ones came to `low` by adding `added`, with what
+/// they carry: LLVM makes a number of that first.
+priv extern service Turn {
+    @asm("ssai 1 ; src %0, %1, %2") fn right_1(high: u32, low: u32) -> u32;
+    @asm("ssai 2 ; src %0, %1, %2") fn right_2(high: u32, low: u32) -> u32;
+    @asm("ssai 6 ; src %0, %1, %2") fn right_6(high: u32, low: u32) -> u32;
+    @asm("ssai 7 ; src %0, %1, %2") fn right_7(high: u32, low: u32) -> u32;
+    @asm("ssai 8 ; src %0, %1, %2") fn right_8(high: u32, low: u32) -> u32;
+    @asm("ssai 9 ; src %0, %1, %2") fn right_9(high: u32, low: u32) -> u32;
+    @asm("ssai 14 ; src %0, %1, %2") fn right_14(high: u32, low: u32) -> u32;
+    @asm("ssai 18 ; src %0, %1, %2") fn right_18(high: u32, low: u32) -> u32;
+    @asm("ssai 19 ; src %0, %1, %2") fn right_19(high: u32, low: u32) -> u32;
+    @asm("ssai 28 ; src %0, %1, %2") fn right_28(high: u32, low: u32) -> u32;
+    @asm("ssai 29 ; src %0, %1, %2") fn right_29(high: u32, low: u32) -> u32;
+    @asm("src %0, %1, %2") fn again(high: u32, low: u32) -> u32;
+    @asm("add %0, %1, %2 ; bgeu %3, %4, 1f ; addi %0, %0, 1 ; 1:") fn carried(a: u32, b: u32, low: u32, added: u32) -> u32;
+}
 
+/// A 64-bit number by its halves.
+@repr(C) @derive(Copy)
+priv struct Wide { low: u32, high: u32 }
 @inline(always) @overflow(wrap)
-priv fn right(n: u64, by: u64) -> u64 { n >> by | n << (64 - by) }
-/// One round, on eight words that change places instead of being moved.
+priv fn wide(at: u32, i: u32) -> Wide needs { std.Unsafe } { Wide { low: idf.load(at + 8 * i), high: idf.load(at + 8 * i + 4) } }
 @inline(always) @overflow(wrap)
-priv fn round(a: u64, b: u64, c: u64, mut d: u64, e: u64, f: u64, g: u64, mut h: u64, x: u64) {
-    h += (right(e, 14) ^ right(e, 18) ^ right(e, 41)) + (g ^ e & (f ^ g)) + x
-    d += h
-    h += (right(a, 28) ^ right(a, 34) ^ right(a, 39)) + (a & b | c & (a | b))
+priv fn set_wide(at: u32, i: u32, n: Wide) needs { std.Unsafe } {
+    idf.store(at + 8 * i, n.low)
+    idf.store(at + 8 * i + 4, n.high)
 }
-/// Makes one word of the next 16 out of four before it.
 @inline(always) @overflow(wrap)
-priv fn renew_one(words: u32, i: u32) needs { std.Unsafe } {
-    let (x, y) = (idf.load_wide(words + 8 * (i + 1 & 15)), idf.load_wide(words + 8 * (i + 14 & 15)))
-    idf.store_wide(words + 8 * i, idf.load_wide(words + 8 * i) + idf.load_wide(words + 8 * (i + 9 & 15)) + (right(x, 1) ^ right(x, 8) ^ x >> 7) + (right(y, 19) ^ right(y, 61) ^ y >> 6))
+priv fn plus(a: Wide, b: Wide) -> Wide needs { Turn } {
+    let low = a.low + b.low
+    Wide { low: low, high: Turn.carried(a.high, b.high, low, b.low) }
 }
-/// Makes the next 16 words of the schedule in the place of the last. By address, and in a function of its own: LLVM takes an array it sees all of apart into 16
-/// numbers, and then moves them about on the stack.
+@inline(always)
+priv fn xor(a: Wide, b: Wide, c: Wide) -> Wide { Wide { low: a.low ^ b.low ^ c.low, high: a.high ^ b.high ^ c.high } }
+
+/// The eight numbers of the rounds, and the last 16 words of the message's schedule. C keeps all 80 of those, in 640 bytes of stack.
+@repr(C)
+priv struct Work { state: [u64; 8], words: [u64; 16] }
+
+/// Makes the next 16 words of the schedule in the place of the last, each out of four before it.
 @export("blood_sha512_renew")
 @overflow(wrap)
 pub fn renew(words: u32) {
-    provide { std.Unsafe } {
-        for i in 0..16u32 { renew_one(words, i) }
+    provide { std.Unsafe, Turn } {
+        for i in 0..16u32 {
+            let (x, y) = (wide(words, i + 1 & 15), wide(words, i + 14 & 15))
+            let first = xor(Wide { low: Turn.right_1(x.high, x.low), high: Turn.again(x.low, x.high) }, Wide { low: Turn.right_8(x.high, x.low), high: Turn.again(x.low, x.high) }, Wide { low: Turn.right_7(x.high, x.low), high: x.high >> 7 })
+            let (last, z) = (wide(words, i), wide(words, i + 9 & 15))
+            let second = xor(Wide { low: Turn.right_19(y.high, y.low), high: Turn.again(y.low, y.high) }, Wide { low: Turn.right_29(y.low, y.high), high: Turn.again(y.high, y.low) }, Wide { low: Turn.right_6(y.high, y.low), high: y.high >> 6 })
+            set_wide(words, i, plus(plus(plus(last, z), first), second))
+        }
     }
 }
 
+/// One round. There are sixteen halves and not as many registers, so the numbers stay in memory, at `state`, and each round has another place for each. What a
+/// step needs is read before the step in front of it is done: the chip waits two cycles for a word that is used at once.
 @inline(always) @overflow(wrap)
-priv fn state(context: u32, n: u32) -> u64 needs { std.Unsafe } { idf.load_wide(context + STATE + 8 * n) }
-@inline(always) @overflow(wrap)
-priv fn add(context: u32, n: u32, value: u64) needs { std.Unsafe } { idf.store_wide(context + STATE + 8 * n, state(context, n) + value) }
-
-/// `mbedtls_sha512_software_process`.
-@inline(never) @overflow(wrap)
-priv fn hash_in_software(context: u32, block: u32) needs { std.Unsafe, Own, Table } {
-    let words = Words { w: [0; 16] }
-    for i in 0..16u32 { words.w[(i & 15).to_u64()] = engine.get_big(block + 8 * i).to_u64() << 32 | engine.get_big(block + 8 * i + 4).to_u64() }
-    let rounds = Table.rounds().raw().to_u32()
-    let (a, b, c, d) = (state(context, 0), state(context, 1), state(context, 2), state(context, 3))
-    let (e, f, g, h) = (state(context, 4), state(context, 5), state(context, 6), state(context, 7))
-    let t: u32 = 0
-    while t < 80 {
-        let i = (t & 8).to_u64()
-        if i == 0 && t != 0 { Own.renew(mut words) }
-        let k = rounds + 8 * t
-        round(a, b, c, mut d, e, f, g, mut h, words.w[i] + idf.load_wide(k + 0))
-        round(h, a, b, mut c, d, e, f, mut g, words.w[i + 1] + idf.load_wide(k + 8))
-        round(g, h, a, mut b, c, d, e, mut f, words.w[i + 2] + idf.load_wide(k + 16))
-        round(f, g, h, mut a, b, c, d, mut e, words.w[i + 3] + idf.load_wide(k + 24))
-        round(e, f, g, mut h, a, b, c, mut d, words.w[i + 4] + idf.load_wide(k + 32))
-        round(d, e, f, mut g, h, a, b, mut c, words.w[i + 5] + idf.load_wide(k + 40))
-        round(c, d, e, mut f, g, h, a, mut b, words.w[i + 6] + idf.load_wide(k + 48))
-        round(b, c, d, mut e, f, g, h, mut a, words.w[i + 7] + idf.load_wide(k + 56))
-        t += 8
+priv fn round(state: u32, word: u32, k: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32) needs { std.Unsafe, Turn } {
+    let (own, x, chosen_by) = (wide(state + h, 0), wide(word, 0), wide(state + e, 0))
+    let sum = plus(own, x)
+    let number = wide(k, 0)
+    let turned = xor(Wide { low: Turn.right_14(chosen_by.high, chosen_by.low), high: Turn.again(chosen_by.low, chosen_by.high) }, Wide { low: Turn.right_18(chosen_by.high, chosen_by.low), high: Turn.again(chosen_by.low, chosen_by.high) },
+        Wide { low: Turn.right_9(chosen_by.low, chosen_by.high), high: Turn.again(chosen_by.high, chosen_by.low) })
+    sum = plus(sum, number)
+    let (one, two) = (wide(state + f, 0), wide(state + g, 0))
+    sum = plus(sum, turned)
+    sum = plus(sum, Wide { low: two.low ^ chosen_by.low & (one.low ^ two.low), high: two.high ^ chosen_by.high & (one.high ^ two.high) })
+    let (first, fourth) = (wide(state + a, 0), wide(state + d, 0))
+    set_wide(state + d, 0, plus(fourth, sum))
+    let other = xor(Wide { low: Turn.right_28(first.high, first.low), high: Turn.again(first.low, first.high) }, Wide { low: Turn.right_2(first.low, first.high), high: Turn.again(first.high, first.low) },
+        Wide { low: Turn.right_7(first.low, first.high), high: Turn.again(first.high, first.low) })
+    let (second, third) = (wide(state + b, 0), wide(state + c, 0))
+    sum = plus(sum, other)
+    set_wide(state + h, 0, plus(sum, Wide { low: first.low & second.low | third.low & (first.low | second.low), high: first.high & second.high | third.high & (first.high | second.high) }))
+}
+/// Eight rounds, after which each number is back in its place.
+@export("blood_sha512_eight")
+@overflow(wrap)
+pub fn eight(state: u32, words: u32, k: u32) {
+    provide { std.Unsafe, Turn } {
+        round(state, words + 0, k + 0, 0, 8, 16, 24, 32, 40, 48, 56)
+        round(state, words + 8, k + 8, 56, 0, 8, 16, 24, 32, 40, 48)
+        round(state, words + 16, k + 16, 48, 56, 0, 8, 16, 24, 32, 40)
+        round(state, words + 24, k + 24, 40, 48, 56, 0, 8, 16, 24, 32)
+        round(state, words + 32, k + 32, 32, 40, 48, 56, 0, 8, 16, 24)
+        round(state, words + 40, k + 40, 24, 32, 40, 48, 56, 0, 8, 16)
+        round(state, words + 48, k + 48, 16, 24, 32, 40, 48, 56, 0, 8)
+        round(state, words + 56, k + 56, 8, 16, 24, 32, 40, 48, 56, 0)
     }
-    add(context, 0, a)
-    add(context, 1, b)
-    add(context, 2, c)
-    add(context, 3, d)
-    add(context, 4, e)
-    add(context, 5, f)
-    add(context, 6, g)
-    add(context, 7, h)
+}
+
+@export("blood_sha512_read")
+pub fn read(block: u32, words: u32) { provide { std.Unsafe, engine.Swap } { engine.read_words(block, words, 32, true) } }
+
+/// The 80 rounds, with room for [[Work]] at `state`.
+@export("blood_sha512_hash")
+@overflow(wrap)
+pub fn hash_with(context: u32, block: u32, state: u32) {
+    provide { std.Unsafe, Own, Table, Turn, idf.Libc } {
+        let words = state + 64
+        Own.read(block, words)
+        let _ = idf.Libc.copy(state, context + STATE, 64)
+        let k = Table.rounds().raw().to_u32()
+        for i in 0..5u32 {
+            if i != 0 { Own.renew(words) }
+            Own.eight(state, words, k)
+            Own.eight(state, words + 64, k + 64)
+            k += 128
+        }
+        for i in 0..8u32 { set_wide(context + STATE, i, plus(wide(context + STATE, i), wide(state, i))) }
+    }
+}
+/// `mbedtls_sha512_software_process`.
+@inline(never)
+priv fn hash_in_software(context: u32, block: u32) needs { Own } {
+    let work = Work { state: [0; 8], words: [0; 16] }
+    Own.hash(context, block, mut work)
 }
 
 @inline(always) @overflow(wrap)

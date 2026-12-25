@@ -39,7 +39,8 @@ priv extern service Table {
 
 /// This file's own, by a C name. In [[update]] the answer is always 0, as in C.
 priv extern service Own {
-    fn renew(mut words: Words) = "blood_sha256_renew";
+    fn read(block: u32, mut words: Words) = "blood_sha256_read";
+    fn rounds(context: u32, mut words: Words) = "blood_sha256_hash";
     fn update(context: u32, input: u32, bytes: u32) -> i32 = "mbedtls_sha256_update";
     fn update_with(context: u32, input: engine.Length, bytes: u32) -> i32 = "mbedtls_sha256_update";
 }
@@ -87,82 +88,100 @@ pub fn start(context: u32, is_224: u32) -> i32 {
     }
 }
 
+/// Rotations in the two instructions gcc makes of one, where LLVM makes three; `ports/esp_sha1` says what they ask for.
+priv extern service Turn {
+    @asm("ssai 2 ; src %0, %1, %1") fn right_2(n: u32) -> u32;
+    @asm("ssai 6 ; src %0, %1, %1") fn right_6(n: u32) -> u32;
+    @asm("ssai 7 ; src %0, %1, %1") fn right_7(n: u32) -> u32;
+    @asm("ssai 11 ; src %0, %1, %1") fn right_11(n: u32) -> u32;
+    @asm("ssai 13 ; src %0, %1, %1") fn right_13(n: u32) -> u32;
+    @asm("ssai 17 ; src %0, %1, %1") fn right_17(n: u32) -> u32;
+    @asm("ssai 18 ; src %0, %1, %1") fn right_18(n: u32) -> u32;
+    @asm("ssai 19 ; src %0, %1, %1") fn right_19(n: u32) -> u32;
+    @asm("ssai 22 ; src %0, %1, %1") fn right_22(n: u32) -> u32;
+    @asm("ssai 25 ; src %0, %1, %1") fn right_25(n: u32) -> u32;
+}
+
 /// The last 16 words of the message's schedule.
 @repr(C) @derive(Copy)
 priv struct Words { w: [u32; 16] }
 
+/// Makes word `i` of the next 16 out of four before it. `i` is known as this compiles.
+@inline(always) @overflow(wrap)
+priv fn renew(words: u32, i: u32) needs { std.Unsafe, Turn } {
+    let last = idf.load(words + 4 * i)
+    let (x, y, z) = (idf.load(words + 4 * (i + 1 & 15)), idf.load(words + 4 * (i + 14 & 15)), idf.load(words + 4 * (i + 9 & 15)))
+    let new = last + z + (Turn.right_7(x) ^ Turn.right_18(x) ^ x >> 3) + (Turn.right_17(y) ^ Turn.right_19(y) ^ y >> 10)
+    idf.store(words + 4 * i, new)
+}
 /// One round, on eight words that change places instead of being moved.
 @inline(always) @overflow(wrap)
-priv fn round(a: u32, b: u32, c: u32, mut d: u32, e: u32, f: u32, g: u32, mut h: u32, x: u32) {
-    h += (engine.right(e, 6) ^ engine.right(e, 11) ^ engine.right(e, 25)) + (g ^ e & (f ^ g)) + x
+priv fn round(a: u32, b: u32, c: u32, mut d: u32, e: u32, f: u32, g: u32, mut h: u32, x: u32) needs { Turn } {
+    h += x + (g ^ e & (f ^ g)) + (Turn.right_6(e) ^ Turn.right_11(e) ^ Turn.right_25(e))
     d += h
-    h += (engine.right(a, 2) ^ engine.right(a, 13) ^ engine.right(a, 22)) + (a & b | c & (a | b))
+    h += (a & b | c & (a | b)) + (Turn.right_2(a) ^ Turn.right_13(a) ^ Turn.right_22(a))
 }
-/// Makes one word of the next 16 out of four before it.
-@inline(always) @overflow(wrap)
-priv fn renew_one(words: u32, i: u32) needs { std.Unsafe } {
-    let (x, y) = (idf.load(words + 4 * (i + 1 & 15)), idf.load(words + 4 * (i + 14 & 15)))
-    idf.store(words + 4 * i, idf.load(words + 4 * i) + idf.load(words + 4 * (i + 9 & 15)) + (engine.right(x, 7) ^ engine.right(x, 18) ^ x >> 3) + (engine.right(y, 17) ^ engine.right(y, 19) ^ y >> 10))
-}
-/// Makes the next 16 words of the schedule in the place of the last. By address, and in a function of its own: LLVM takes an array it sees all of apart into 16
-/// numbers, and then moves them about on the stack.
-@export("blood_sha256_renew")
+@export("blood_sha256_read")
+pub fn read(block: u32, words: u32) { provide { std.Unsafe, engine.Swap } { engine.read_words(block, words, 16, false) } }
+/// The 64 rounds, on a schedule that begins as the message's 16 words.
+@export("blood_sha256_hash")
 @overflow(wrap)
-pub fn renew(words: u32) {
-    provide { std.Unsafe } {
-        renew_one(words, 0)
-        renew_one(words, 1)
-        renew_one(words, 2)
-        renew_one(words, 3)
-        renew_one(words, 4)
-        renew_one(words, 5)
-        renew_one(words, 6)
-        renew_one(words, 7)
-        renew_one(words, 8)
-        renew_one(words, 9)
-        renew_one(words, 10)
-        renew_one(words, 11)
-        renew_one(words, 12)
-        renew_one(words, 13)
-        renew_one(words, 14)
-        renew_one(words, 15)
+pub fn rounds(context: u32, words: u32) {
+    provide { std.Unsafe, Table, Turn } {
+        let (a, b, c, d) = (engine.get(context, STATE), engine.get(context, STATE + 4), engine.get(context, STATE + 8), engine.get(context, STATE + 12))
+        let (e, f, g, h) = (engine.get(context, STATE + 16), engine.get(context, STATE + 20), engine.get(context, STATE + 24), engine.get(context, STATE + 28))
+        let k = Table.rounds().raw().to_u32()
+        let (at_word, last) = (words, k + 256)
+        while k != last {
+            if at_word == words + 64 {
+                renew(words, 0)
+                renew(words, 1)
+                renew(words, 2)
+                renew(words, 3)
+                renew(words, 4)
+                renew(words, 5)
+                renew(words, 6)
+                renew(words, 7)
+                renew(words, 8)
+                renew(words, 9)
+                renew(words, 10)
+                renew(words, 11)
+                renew(words, 12)
+                renew(words, 13)
+                renew(words, 14)
+                renew(words, 15)
+                at_word = words
+            }
+            round(a, b, c, mut d, e, f, g, mut h, idf.load(at_word + 4 * (0)) + engine.get(k, 4 * (0)))
+            round(h, a, b, mut c, d, e, f, mut g, idf.load(at_word + 4 * (1)) + engine.get(k, 4 * (1)))
+            round(g, h, a, mut b, c, d, e, mut f, idf.load(at_word + 4 * (2)) + engine.get(k, 4 * (2)))
+            round(f, g, h, mut a, b, c, d, mut e, idf.load(at_word + 4 * (3)) + engine.get(k, 4 * (3)))
+            round(e, f, g, mut h, a, b, c, mut d, idf.load(at_word + 4 * (4)) + engine.get(k, 4 * (4)))
+            round(d, e, f, mut g, h, a, b, mut c, idf.load(at_word + 4 * (5)) + engine.get(k, 4 * (5)))
+            round(c, d, e, mut f, g, h, a, mut b, idf.load(at_word + 4 * (6)) + engine.get(k, 4 * (6)))
+            round(b, c, d, mut e, f, g, h, mut a, idf.load(at_word + 4 * (7)) + engine.get(k, 4 * (7)))
+            at_word += 32
+            k += 32
+        }
+        add(context, 0, a)
+        add(context, 4, b)
+        add(context, 8, c)
+        add(context, 12, d)
+        add(context, 16, e)
+        add(context, 20, f)
+        add(context, 24, g)
+        add(context, 28, h)
     }
-}
-
-/// `mbedtls_sha256_software_process`.
-@inline(never) @overflow(wrap)
-priv fn hash_in_software(context: u32, block: u32) needs { std.Unsafe, Own, Table } {
-    let words = Words { w: [0; 16] }
-    for i in 0..16u32 { words.w[(i & 15).to_u64()] = engine.get_big(block + 4 * i) }
-    let rounds = Table.rounds().raw().to_u32()
-    let (a, b, c, d) = (engine.get(context, STATE), engine.get(context, STATE + 4), engine.get(context, STATE + 8), engine.get(context, STATE + 12))
-    let (e, f, g, h) = (engine.get(context, STATE + 16), engine.get(context, STATE + 20), engine.get(context, STATE + 24), engine.get(context, STATE + 28))
-    let t: u32 = 0
-    while t < 64 {
-        let i = (t & 8).to_u64()
-        if i == 0 && t != 0 { Own.renew(mut words) }
-        let k = rounds + 4 * t
-        round(a, b, c, mut d, e, f, g, mut h, words.w[i] + engine.get(k, 0))
-        round(h, a, b, mut c, d, e, f, mut g, words.w[i + 1] + engine.get(k, 4))
-        round(g, h, a, mut b, c, d, e, mut f, words.w[i + 2] + engine.get(k, 8))
-        round(f, g, h, mut a, b, c, d, mut e, words.w[i + 3] + engine.get(k, 12))
-        round(e, f, g, mut h, a, b, c, mut d, words.w[i + 4] + engine.get(k, 16))
-        round(d, e, f, mut g, h, a, b, mut c, words.w[i + 5] + engine.get(k, 20))
-        round(c, d, e, mut f, g, h, a, mut b, words.w[i + 6] + engine.get(k, 24))
-        round(b, c, d, mut e, f, g, h, mut a, words.w[i + 7] + engine.get(k, 28))
-        t += 8
-    }
-    add(context, 0, a)
-    add(context, 4, b)
-    add(context, 8, c)
-    add(context, 12, d)
-    add(context, 16, e)
-    add(context, 20, f)
-    add(context, 24, g)
-    add(context, 28, h)
 }
 @inline(always) @overflow(wrap)
 priv fn add(context: u32, field: u32, n: u32) needs { std.Unsafe } { engine.set(context, STATE + field, engine.get(context, STATE + field) + n) }
+/// `mbedtls_sha256_software_process`.
+@inline(never)
+priv fn hash_in_software(context: u32, block: u32) needs { Own } {
+    let words = Words { w: [0; 16] }
+    Own.read(block, mut words)
+    Own.rounds(context, mut words)
+}
 
 @inline(always) @overflow(wrap)
 priv fn add_to_length(context: u32, bytes: u32) needs { std.Unsafe } {

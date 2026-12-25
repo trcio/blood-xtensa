@@ -42,6 +42,33 @@ pub fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at 
 /// Four bytes of a message, which may start anywhere, high one first.
 @inline(always) @overflow(wrap)
 pub fn get_big(at: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at) << 24 | idf.load_u8(at + 1) << 16 | idf.load_u8(at + 2) << 8 | idf.load_u8(at + 3) }
+/// A word's bytes in the other order. It uses the shift register, which LLVM isn't told, so no function with it in may shift a
+/// wide number, or any by an amount it only knows as it runs.
+pub extern service Swap { @asm("ssai 8 ; srli %0, %1, 16 ; src %0, %0, %1 ; src %0, %0, %0 ; src %0, %1, %0") fn swapped(n: u32) -> u32; }
+/// Reads `count` words of a message, an even number of them, with [[get_big]], or faster when it is on a word. With `are_wide` each pair is a 64-bit number,
+/// whose low half goes first.
+@inline(always) @overflow(wrap)
+pub fn read_words(from: u32, to: u32, count: u32, are_wide: bool) needs { std.Unsafe, Swap } {
+    let (first, second) = if are_wide { (4u32, 0u32) } else { (0u32, 4u32) }
+    let (next, end) = (from, from + 4 * count)
+    let at = to
+    if from & 3 == 0 {
+        while next != end {
+            let (p, q) = (idf.load(next), idf.load(next + 4))
+            idf.store(at + first, Swap.swapped(p))
+            idf.store(at + second, Swap.swapped(q))
+            next += 8
+            at += 8
+        }
+    } else {
+        while next != end {
+            idf.store(at + first, get_big(next))
+            idf.store(at + second, get_big(next + 4))
+            next += 8
+            at += 8
+        }
+    }
+}
 @inline(always) @overflow(wrap)
 pub fn set_big(at: u32, value: u32) needs { std.Unsafe } {
     idf.store_u8(at, value >> 24)

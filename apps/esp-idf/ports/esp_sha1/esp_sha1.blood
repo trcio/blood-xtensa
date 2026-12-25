@@ -17,7 +17,7 @@ priv const BLOCK: u32 = 64
 
 /// This file's own, by a C name. In [[update]] the answer is always 0, as in C.
 priv extern service Own {
-    fn renew(mut words: Words) = "blood_sha1_renew";
+    fn rounds(context: u32, block: u32, mut words: Words) = "blood_sha1_hash";
     fn update(context: u32, input: u32, bytes: u32) -> i32 = "mbedtls_sha1_update";
     fn update_with(context: u32, input: engine.Length, bytes: u32) -> i32 = "mbedtls_sha1_update";
 }
@@ -67,97 +67,85 @@ pub fn start(context: u32) -> i32 {
     }
 }
 
+/// Rotations in the two instructions gcc makes of one, where LLVM makes three. They use the shift register, which LLVM isn't told, so no function with one of
+/// these may shift a wide number, or any by an amount it only knows as it runs. And what an `@asm` op stands between, LLVM reads from memory again: that keeps the schedule in its
+/// array. Without it LLVM keeps the words it has seen, runs out of registers and moves them about on the stack.
+priv extern service Turn {
+    @asm("ssai 31 ; src %0, %1, %1") fn left_1(n: u32) -> u32;
+    @asm("ssai 27 ; src %0, %1, %1") fn left_5(n: u32) -> u32;
+    @asm("ssai 2 ; src %0, %1, %1") fn left_30(n: u32) -> u32;
+}
+
 /// The last 16 words of the message's schedule.
 @repr(C) @derive(Copy)
 priv struct Words { w: [u32; 16] }
 
-/// Makes one word of the next 16 out of four before it.
+/// What a round adds of b, c and d, and its number. `t` is known as this compiles.
 @inline(always) @overflow(wrap)
-priv fn renew_one(words: u32, i: u32) needs { std.Unsafe } {
-    idf.store(words + 4 * i, engine.left(idf.load(words + 4 * (i + 13 & 15)) ^ idf.load(words + 4 * (i + 8 & 15)) ^ idf.load(words + 4 * (i + 2 & 15)) ^ idf.load(words + 4 * i), 1))
+priv fn mixed(b: u32, c: u32, d: u32, t: u32) -> u32 {
+    if t < 20 { (d ^ b & (c ^ d)) + 0x5A82_7999 } else if t < 40 { (b ^ c ^ d) + 0x6ED9_EBA1 } else if t < 60 { (b & c | d & (b | c)) + 0x8F1B_BCDC } else { (b ^ c ^ d) + 0xCA62_C1D6 }
 }
-/// Makes the next 16 words of the schedule in the place of the last. By address, and in a function of its own: LLVM takes an array it sees all of apart into 16
-/// numbers, and then moves them about on the stack.
-@export("blood_sha1_renew")
+/// One round, on five words that change places instead of being moved. It adds a word of the message, or one made of four before it. What makes the word is
+/// read first, all four, and `a` turned before any of it is used: the chip waits two cycles for a word that is used at once.
+@inline(always) @overflow(wrap)
+priv fn round(a: u32, mut b: u32, c: u32, d: u32, mut e: u32, block: u32, words: u32, t: u32) needs { std.Unsafe, Turn } {
+    let x: u32 = 0
+    if t < 16 {
+        let (p, q, r, s) = (idf.load_u8(block + 4 * t), idf.load_u8(block + 4 * t + 1), idf.load_u8(block + 4 * t + 2), idf.load_u8(block + 4 * t + 3))
+        e += Turn.left_5(a)
+        x = p << 24 | q << 16 | r << 8 | s
+    } else {
+        let (p, q, r, s) = (idf.load(words + 4 * (t + 13 & 15)), idf.load(words + 4 * (t + 8 & 15)), idf.load(words + 4 * (t + 2 & 15)), idf.load(words + 4 * (t & 15)))
+        e += Turn.left_5(a)
+        x = Turn.left_1(p ^ q ^ r ^ s)
+    }
+    idf.store(words + 4 * (t & 15), x)
+    e += mixed(b, c, d, t) + x
+    b = Turn.left_30(b)
+}
+@inline(always) @overflow(wrap)
+priv fn five(mut a: u32, mut b: u32, mut c: u32, mut d: u32, mut e: u32, block: u32, words: u32, t: u32) needs { std.Unsafe, Turn } {
+    round(a, mut b, c, d, mut e, block, words, t)
+    round(e, mut a, b, c, mut d, block, words, t + 1)
+    round(d, mut e, a, b, mut c, block, words, t + 2)
+    round(c, mut d, e, a, mut b, block, words, t + 3)
+    round(b, mut c, d, e, mut a, block, words, t + 4)
+}
+
+/// The 80 rounds, one after the other as in C.
+@export("blood_sha1_hash")
 @overflow(wrap)
-pub fn renew(words: u32) {
-    provide { std.Unsafe } {
-        renew_one(words, 0)
-        renew_one(words, 1)
-        renew_one(words, 2)
-        renew_one(words, 3)
-        renew_one(words, 4)
-        renew_one(words, 5)
-        renew_one(words, 6)
-        renew_one(words, 7)
-        renew_one(words, 8)
-        renew_one(words, 9)
-        renew_one(words, 10)
-        renew_one(words, 11)
-        renew_one(words, 12)
-        renew_one(words, 13)
-        renew_one(words, 14)
-        renew_one(words, 15)
+pub fn rounds(context: u32, block: u32, words: u32) {
+    provide { std.Unsafe, Turn } {
+        let (a, b, c, d, e) = (engine.get(context, STATE), engine.get(context, STATE + 4), engine.get(context, STATE + 8), engine.get(context, STATE + 12), engine.get(context, STATE + 16))
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 0)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 5)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 10)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 15)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 20)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 25)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 30)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 35)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 40)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 45)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 50)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 55)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 60)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 65)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 70)
+        five(mut a, mut b, mut c, mut d, mut e, block, words, 75)
+        engine.set(context, STATE, engine.get(context, STATE) + a)
+        engine.set(context, STATE + 4, engine.get(context, STATE + 4) + b)
+        engine.set(context, STATE + 8, engine.get(context, STATE + 8) + c)
+        engine.set(context, STATE + 12, engine.get(context, STATE + 12) + d)
+        engine.set(context, STATE + 16, engine.get(context, STATE + 16) + e)
     }
 }
-
-/// One round, on five words that change places instead of being moved.
-@inline(always) @overflow(wrap)
-priv fn round(a: u32, mut b: u32, c: u32, d: u32, mut e: u32, mix: u32, x: u32) {
-    e += engine.left(a, 5) + mix + x
-    b = engine.left(b, 30)
-}
-/// What a round mixes in: in the first 20, in those from 40 to 59, and in the others.
-@inline(always)
-priv fn chosen(b: u32, c: u32, d: u32) -> u32 { d ^ b & (c ^ d) }
-@inline(always)
-priv fn most(b: u32, c: u32, d: u32) -> u32 { b & c | d & (b | c) }
-@inline(always)
-priv fn odd(b: u32, c: u32, d: u32) -> u32 { b ^ c ^ d }
-
-/// `mbedtls_sha1_software_process`. Four rounds at a time mix alike, and the schedule is renewed after every 16, so neither is asked about in each.
-@inline(never) @overflow(wrap)
-priv fn hash_in_software(context: u32, block: u32) needs { std.Unsafe, Own } {
+/// `mbedtls_sha1_software_process`.
+@inline(never)
+priv fn hash_in_software(context: u32, block: u32) needs { Own } {
     let words = Words { w: [0; 16] }
-    for i in 0..16u32 { words.w[(i & 15).to_u64()] = engine.get_big(block + 4 * i) }
-    let (a, b, c, d, e) = (engine.get(context, STATE), engine.get(context, STATE + 4), engine.get(context, STATE + 8), engine.get(context, STATE + 12), engine.get(context, STATE + 16))
-    let t: u32 = 0
-    while t < 80 {
-        let i = (t & 12).to_u64()
-        if i == 0 && t != 0 { Own.renew(mut words) }
-        let (w0, w1, w2, w3) = (words.w[i], words.w[i + 1], words.w[i + 2], words.w[i + 3])
-        if t < 20 {
-            let k: u32 = 0x5A82_7999
-            round(a, mut b, c, d, mut e, chosen(b, c, d) + k, w0)
-            round(e, mut a, b, c, mut d, chosen(a, b, c) + k, w1)
-            round(d, mut e, a, b, mut c, chosen(e, a, b) + k, w2)
-            round(c, mut d, e, a, mut b, chosen(d, e, a) + k, w3)
-        } else if t >= 40 && t < 60 {
-            let k: u32 = 0x8F1B_BCDC
-            round(a, mut b, c, d, mut e, most(b, c, d) + k, w0)
-            round(e, mut a, b, c, mut d, most(a, b, c) + k, w1)
-            round(d, mut e, a, b, mut c, most(e, a, b) + k, w2)
-            round(c, mut d, e, a, mut b, most(d, e, a) + k, w3)
-        } else {
-            let k: u32 = if t < 40 { 0x6ED9_EBA1 } else { 0xCA62_C1D6 }
-            round(a, mut b, c, d, mut e, odd(b, c, d) + k, w0)
-            round(e, mut a, b, c, mut d, odd(a, b, c) + k, w1)
-            round(d, mut e, a, b, mut c, odd(e, a, b) + k, w2)
-            round(c, mut d, e, a, mut b, odd(d, e, a) + k, w3)
-        }
-        let last = a
-        a = b
-        b = c
-        c = d
-        d = e
-        e = last
-        t += 4
-    }
-    engine.set(context, STATE, engine.get(context, STATE) + a)
-    engine.set(context, STATE + 4, engine.get(context, STATE + 4) + b)
-    engine.set(context, STATE + 8, engine.get(context, STATE + 8) + c)
-    engine.set(context, STATE + 12, engine.get(context, STATE + 12) + d)
-    engine.set(context, STATE + 16, engine.get(context, STATE + 16) + e)
+    Own.rounds(context, block, mut words)
 }
 
 @inline(always) @overflow(wrap)
