@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/flash_mmap.c.
+
+/// Flash seen through the cache: every function `components/spi_flash/flash_mmap.c` exports on the ESP32, on
+/// top of `esp_mm`, which keeps track of the pages.
+///
+/// A handle is the address of a record on the heap: how many blocks of `esp_mm` it stands for, then
+/// where each starts. C keeps the addresses in an allocation of their own.
+namespace flash_mmap;
+
+priv const COUNT: u32 = 0
+priv const ADDRESSES: u32 = 4
+
+/// `SPI_FLASH_MMAP_DATA` and `SPI_FLASH_MMAP_INST`.
+priv const DATA: u32 = 0
+priv const INSTRUCTIONS: u32 = 1
+/// `MMU_MEM_CAP_EXEC | MMU_MEM_CAP_32BIT`, `MMU_MEM_CAP_READ | MMU_MEM_CAP_8BIT` and `MMU_TARGET_FLASH0`.
+priv const CAPS_INSTRUCTIONS: u32 = 1 << 0 | 1 << 3
+priv const CAPS_DATA: u32 = 1 << 1 | 1 << 4
+priv const FLASH: u32 = 1
+/// `ESP_MMU_MMAP_FLAG_PADDR_SHARED`, and `MMU_VADDR_DATA` and `MMU_VADDR_INSTRUCTION`.
+priv const SHARED: i32 = 1
+priv const VADDR_DATA: u32 = 1
+priv const VADDR_INSTRUCTIONS: u32 = 2
+/// `MALLOC_CAP_INTERNAL`.
+priv const CAP_INTERNAL: u32 = 1 << 11
+/// `esp_rom_spiflash_chip_t.chip_size`, and `struct _reent._stdout`.
+priv const CHIP_SIZE: u32 = 4
+priv const REENT_STDOUT: u32 = 8
+/// `SPI_FLASH_CACHE2PHYS_FAIL`.
+priv const NO_ADDRESS: u32 = 0xFFFF_FFFF
+priv const PAGE: u32 = sdkconfig.MMU_PAGE_SIZE
+
+priv extern service Mmu {
+    fn map(at: u32, bytes: u32, target: u32, caps: u32, flags: i32, mut out: u32) -> i32 = "esp_mmu_map";
+    fn unmap(at: u32) -> i32 = "esp_mmu_unmap";
+    fn largest_free(caps: u32, target: u32, mut bytes: u32) -> i32 = "esp_mmu_map_get_max_consecutive_free_block_size";
+    fn dump(file: u32) -> i32 = "esp_mmu_map_dump_mapped_blocks";
+    fn to_physical(at: u32, mut out: u32, mut target: u32) -> i32 = "esp_mmu_vaddr_to_paddr";
+    fn to_virtual(at: u32, target: u32, kind: u32, mut out: u32) -> i32 = "esp_mmu_paddr_to_vaddr";
+    fn caps_of(at: u32, mut caps: u32) -> i32 = "esp_mmu_paddr_find_caps";
+    /// Writes external RAM back and empties the cache. The ESP32's cache does that whole or not at all.
+    fn flush() = "cache_sync";
+    fn reent() -> u32 = "__getreent";
+    @c_symbol("g_rom_flashchip") fn chip() -> std.ffi.Ptr<u32>;
+}
+
+@inline
+priv fn caps_for(memory: u32) -> u32 { if memory == INSTRUCTIONS { CAPS_INSTRUCTIONS } else { CAPS_DATA } }
+
+@export("spi_flash_mmap")
+@overflow(wrap)
+pub fn map(at: u32, bytes: u32, memory: u32, out: u32, handle: u32) -> i32 {
+    provide { std.Unsafe, Mmu, idf.Libc } {
+        let mapped = idf.Libc.calloc(1, ADDRESSES + 4, CAP_INTERNAL)
+        if mapped == 0 { return idf.NO_MEM }
+        let start: u32 = 0
+        let e = Mmu.map(at, bytes, FLASH, caps_for(memory), SHARED, mut start)
+        if e == idf.OK {
+            idf.store(mapped + COUNT, 1)
+            idf.store(mapped + ADDRESSES, start)
+        } else if e != idf.INVALID_STATE {
+            idf.Libc.free(mapped)
+            return e
+        }
+        // `ESP_ERR_INVALID_STATE` means someone has mapped it already. That mapping is used, and isn't this handle's to undo.
+        idf.store(out, start)
+        idf.store(handle, mapped)
+        idf.OK
+    }
+}
+
+/// Undoes the mappings of a handle, and answers false if one was gone already.
+@inline @overflow(wrap)
+priv fn unmap_all(mapped: u32) -> bool needs { std.Unsafe, Mmu } {
+    let whole = true
+    for i in 0..idf.load(mapped + COUNT) {
+        if Mmu.unmap(idf.load(mapped + ADDRESSES + 4 * i)) == idf.NOT_FOUND { whole = false }
+    }
+    whole
+}
+
+/// How many pages in a row follow the one at `i`, itself included.
+@inline @overflow(wrap)
+priv fn run_from(pages: u32, i: u32, count: u32) -> u32 needs { std.Unsafe } {
+    let n: u32 = 1
+    while i + n < count && idf.load(pages + 4 * (i + n)) == idf.load(pages + 4 * i) + n { n += 1 }
+    n
+}
+
+/// Maps single pages in the order given. Each run of neighbours is a mapping of its own, so the whole is in one piece only
+/// if `esp_mm` puts them side by side; C doesn't check that either.
+@export("spi_flash_mmap_pages")
+@overflow(wrap)
+pub fn map_pages(pages: u32, count: u32, memory: u32, out: u32, handle: u32) -> i32 {
+    provide { std.Unsafe, Mmu, idf.Libc } {
+        let (runs, i): (u32, u32) = (1, run_from(pages, 0, count))
+        while i < count {
+            i += run_from(pages, i, count)
+            runs += 1
+        }
+        let mapped = idf.Libc.calloc(1, ADDRESSES + 4 * runs, CAP_INTERNAL)
+        if mapped == 0 { return idf.NO_MEM }
+        i = 0
+        for run in 0..runs {
+            let n = run_from(pages, i, count)
+            let start: u32 = 0
+            let e = Mmu.map(idf.load(pages + 4 * i) * PAGE, n * PAGE, FLASH, caps_for(memory), SHARED, mut start)
+            if e != idf.OK {
+                let _ = unmap_all(mapped)
+                idf.Libc.free(mapped)
+                return e
+            }
+            idf.store(mapped + ADDRESSES + 4 * run, start)
+            idf.store(mapped + COUNT, run + 1)
+            i += n
+        }
+        idf.store(out, idf.load(mapped + ADDRESSES))
+        idf.store(handle, mapped)
+        idf.OK
+    }
+}
+
+@export("spi_flash_munmap")
+pub fn unmap(handle: u32) {
+    provide { std.Unsafe, Mmu, idf.Libc } {
+        let whole = unmap_all(handle)
+        idf.check(whole, c"flash_mmap.c", 244, c"spi_flash_munmap", c"0 && \"invalid handle, or handle already unmapped\"")
+        idf.Libc.free(handle)
+    }
+}
+
+@export("spi_flash_mmap_dump")
+@overflow(wrap)
+pub fn dump() { provide { std.Unsafe, Mmu } { let _ = Mmu.dump(idf.load(Mmu.reent() + REENT_STDOUT)) } }
+
+@export("spi_flash_mmap_get_free_pages")
+pub fn free_pages(memory: u32) -> u32 {
+    provide { Mmu } {
+        let bytes: u32 = 0
+        let _ = Mmu.largest_free(caps_for(memory), FLASH, mut bytes)
+        bytes / PAGE
+    }
+}
+
+/// Empties the cache if any page of the range is in it, and answers whether it did. For after a write or an erase.
+@export("spi_flash_check_and_flush_cache")
+@overflow(wrap)
+pub fn check_and_flush(at: u32, bytes: u32) -> bool {
+    provide { std.Unsafe, Mmu } {
+        let page = at & ~(PAGE - 1)
+        let end = page + ((bytes + (at - page) + PAGE - 1) & ~(PAGE - 1))
+        while page < end {
+            if page >= idf.load(Mmu.chip().raw().to_u32() + CHIP_SIZE) { return false }
+            let caps: u32 = 0
+            if Mmu.caps_of(page, mut caps) == idf.OK {
+                Mmu.flush()
+                return true
+            }
+            page += PAGE
+        }
+        false
+    }
+}
+
+@export("spi_flash_cache2phys")
+pub fn to_physical(at: u32) -> u32 {
+    provide { Mmu } {
+        if at == 0 { return NO_ADDRESS }
+        let (physical, target): (u32, u32) = (0, 0)
+        if Mmu.to_physical(at, mut physical, mut target) == idf.OK { physical } else { NO_ADDRESS }
+    }
+}
+
+@export("spi_flash_phys2cache")
+pub fn to_virtual(at: u32, memory: u32) -> u32 {
+    provide { Mmu, idf.Libc } {
+        let mapped: u32 = 0
+        let e = Mmu.to_virtual(at, FLASH, if memory == DATA { VADDR_DATA } else { VADDR_INSTRUCTIONS }, mut mapped)
+        if e == idf.NOT_FOUND { return 0 }
+        idf.check(e == idf.OK, c"flash_mmap.c", 398, c"spi_flash_phys2cache", c"ret == ESP_OK")
+        mapped
+    }
+}
+
+pub fn root() {}

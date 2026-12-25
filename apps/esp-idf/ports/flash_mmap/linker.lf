@@ -1,0 +1,5 @@
+# What flash_mmap.c marks IRAM_ATTR.
+[mapping:blood_flash_mmap]
+archive: libspi_flash.a
+entries:
+    flash_mmap: spi_flash_check_and_flush_cache (noflash)

@@ -1,0 +1,1 @@
+blood_replace(COMPONENT spi_flash OBJECT flash_mmap SOURCES flash_mmap.c PACKAGE ${CMAKE_CURRENT_LIST_DIR} CONFIG MMU_PAGE_SIZE)

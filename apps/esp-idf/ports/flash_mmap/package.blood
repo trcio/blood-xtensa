@@ -1,0 +1,2 @@
+/// `components/spi_flash/flash_mmap.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "flash_mmap", entry: "flash_mmap.root", ffi: Ffi { symbols: ["*", "@asm"] } }
