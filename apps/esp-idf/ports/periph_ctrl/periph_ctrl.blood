@@ -1,0 +1,197 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/periph_ctrl.c and
+// components/hal/esp32/include/hal/clk_gate_ll.h.
+
+/// The peripherals' clocks and resets, and how many drivers use each: every function
+/// `components/esp_hw_support/periph_ctrl.c` exports. C picks a module's registers and bits with a `switch` for each,
+/// in every function; here they are one table. `layout.c` holds the table to C's.
+namespace periph_ctrl;
+
+/// `PERIPH_MODULE_MAX`, and the modules named here.
+priv const MODULES: u32 = 34
+priv const SDMMC: u32 = 20
+priv const TWAI: u32 = 22
+priv const RADIO: u32 = 27
+priv const AES: u32 = 30
+priv const RSA: u32 = 32
+
+/// The clock register of the most modules, of the radio, SDIO and Ethernet, and of the cryptography. Each one's reset
+/// register comes right after.
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RADIO_CLOCKS: u32 = 0x3FF0_00CC
+priv const CRYPTO_CLOCKS: u32 = 0x3FF0_001C
+
+/// `DPORT_WIFI_CLK_WIFI_EN_M` and `DPORT_WIFI_CLK_WIFI_BT_COMMON_M`.
+priv const WIFI_BITS: u32 = 0x406
+priv const RADIO_BITS: u32 = 0x3C9
+
+priv extern service Data {
+    /// The spinlock of every clock and reset, then a byte for each module: how many hold it.
+    @c_static("blood_periph", init: [
+        0xB33FFFFF, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]) fn state() -> std.ffi.MutPtr<u32>;
+    /// For each module its bits in the clock register, then in the reset register.
+    @c_static("blood_periph_bits", init: [
+        0x800, 0x800, 0x4, 0x4, 0x20, 0x20, 0x800000, 0x800000,
+        0x80, 0x80, 0x40000, 0x40000, 0x10, 0x10, 0x200000, 0x200000,
+        0x2000, 0x2000, 0x8000, 0x8000, 0x20000, 0x20000, 0x100000, 0x100000,
+        0x100, 0x100, 0x1000, 0x1000, 0x200, 0x200, 0x400, 0x400,
+        0x2, 0x2, 0x40, 0x40, 0x10000, 0x10000, 0x400000, 0x400000,
+        0x2000, 0x40, 0x10, 0x20, 0x80000, 0x80000, 0x4000, 0x80,
+        0x8000, 0, 0x406, 0x4, 0x30800, 0x618, 0x3C9, 0,
+        0x800, 0, 0x30000, 0, 0x1, 0x1, 0x2, 0x2,
+        0x4, 0x4, 0, 0,
+    ], const: true) fn bits() -> std.ffi.Ptr<u32>;
+}
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn users_at(module: u32) -> u32 needs { Data } { mux() + 8 + module }
+@inline @overflow(wrap)
+priv fn clock_bits(module: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.bits().raw().to_u32() + 8 * module) }
+@inline @overflow(wrap)
+priv fn reset_bits(module: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.bits().raw().to_u32() + 8 * module + 4) }
+
+/// What takes a module out of reset. The cryptography also needs out of reset what holds it in: secure boot for AES
+/// and SHA, the digital signature unit for AES and RSA. The way in leaves those alone, since they are shared.
+@inline @overflow(wrap)
+priv fn release_bits(module: u32) -> u32 needs { std.Unsafe, Data } {
+    let more = if module < AES || module > RSA { 0 } else if module == AES { 0x18 } else if module == RSA { 0x10 } else { 0x8 }
+    reset_bits(module) | more
+}
+
+@inline @overflow(wrap)
+priv fn registers(module: u32) -> u32 {
+    if module < SDMMC || module == TWAI || module > RSA { CLOCKS } else if module >= AES { CRYPTO_CLOCKS } else { RADIO_CLOCKS }
+}
+
+@inline(always)
+priv fn check(module: u32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(module < MODULES, c"periph_ctrl.c", line, func, c"periph < PERIPH_MODULE_MAX") }
+
+@export("periph_rcc_enter")
+pub fn enter() { provide { Data, idf.Rtos } { idf.enter(mux()) } }
+@export("periph_rcc_exit")
+pub fn exit() { provide { Data, idf.Rtos } { idf.exit(mux()) } }
+
+@export("periph_rcc_acquire_enter")
+@overflow(wrap)
+pub fn acquire_enter(module: u32) -> u8 {
+    enter()
+    provide { std.Unsafe, Data } { idf.load_u8(users_at(module)).to_u8() }
+}
+@export("periph_rcc_acquire_exit")
+@overflow(wrap)
+pub fn acquire_exit(module: u32, users: u8) {
+    provide { std.Unsafe, Data } { idf.store_u8(users_at(module), users.to_u32() + 1) }
+    exit()
+}
+@export("periph_rcc_release_enter")
+@overflow(wrap)
+pub fn release_enter(module: u32) -> u8 {
+    enter()
+    provide { std.Unsafe, Data } { (idf.load_u8(users_at(module)) - 1).to_u8() }
+}
+@export("periph_rcc_release_exit")
+@overflow(wrap)
+pub fn release_exit(module: u32, users: u8) {
+    provide { std.Unsafe, Data } { idf.store_u8(users_at(module), users.to_u32()) }
+    exit()
+}
+
+@export("periph_module_enable")
+@overflow(wrap)
+pub fn enable(module: u32) {
+    provide { std.Unsafe, Data, idf.Libc, idf.Rtos, idf.Dport } {
+        check(module, 61, c"periph_module_enable")
+        idf.enter(mux())
+        let users = idf.load_u8(users_at(module))
+        if users == 0 {
+            idf.dport_set(registers(module), clock_bits(module))
+            idf.dport_clear(registers(module) + 4, release_bits(module))
+        }
+        idf.store_u8(users_at(module), users + 1)
+        idf.exit(mux())
+    }
+}
+
+@export("periph_module_disable")
+@overflow(wrap)
+pub fn disable(module: u32) {
+    provide { std.Unsafe, Data, idf.Libc, idf.Rtos, idf.Dport } {
+        check(module, 74, c"periph_module_disable")
+        idf.enter(mux())
+        let users = idf.load_u8(users_at(module)) - 1
+        idf.store_u8(users_at(module), users)
+        if users == 0 {
+            idf.dport_clear(registers(module), clock_bits(module))
+            idf.dport_set(registers(module) + 4, reset_bits(module))
+        }
+        idf.exit(mux())
+    }
+}
+
+/// In IRAM with `CONFIG_PERIPH_CTRL_FUNC_IN_IRAM`, by IDF's own `linker.lf`, and then the table is in RAM too.
+@export("periph_module_reset")
+@overflow(wrap)
+pub fn reset(module: u32) {
+    provide { std.Unsafe, Data, idf.Libc, idf.Rtos, idf.Dport } {
+        check(module, 87, c"periph_module_reset")
+        idf.enter(mux())
+        idf.dport_set(registers(module) + 4, reset_bits(module))
+        idf.dport_clear(registers(module) + 4, reset_bits(module))
+        idf.exit(mux())
+    }
+}
+
+/// The clocks Wi-Fi and Bluetooth share.
+@export("wifi_bt_common_module_enable")
+@overflow(wrap)
+pub fn radio_enable() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Dport } {
+        idf.enter(mux())
+        let users = idf.load_u8(users_at(RADIO))
+        if users == 0 { idf.dport_set(RADIO_CLOCKS, RADIO_BITS) }
+        idf.store_u8(users_at(RADIO), users + 1)
+        idf.exit(mux())
+    }
+}
+@export("wifi_bt_common_module_disable")
+@overflow(wrap)
+pub fn radio_disable() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Dport } {
+        idf.enter(mux())
+        let users = idf.load_u8(users_at(RADIO)) - 1
+        idf.store_u8(users_at(RADIO), users)
+        if users == 0 { idf.dport_clear(RADIO_CLOCKS, RADIO_BITS) }
+        idf.exit(mux())
+    }
+}
+
+/// Wi-Fi's own clocks. C writes the reset register back as it was, and so does this.
+@export("wifi_module_enable")
+@overflow(wrap)
+pub fn wifi_enable() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Dport } {
+        idf.enter(mux())
+        idf.dport_set(RADIO_CLOCKS, WIFI_BITS)
+        idf.dport_set(RADIO_CLOCKS + 4, 0)
+        idf.exit(mux())
+    }
+}
+@export("wifi_module_disable")
+@overflow(wrap)
+pub fn wifi_disable() {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Dport } {
+        idf.enter(mux())
+        idf.dport_clear(RADIO_CLOCKS, WIFI_BITS)
+        idf.dport_set(RADIO_CLOCKS + 4, 0)
+        idf.exit(mux())
+    }
+}
+
+pub fn root() {}

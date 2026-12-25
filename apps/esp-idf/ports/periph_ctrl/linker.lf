@@ -1,0 +1,10 @@
+# periph_ctrl.c marks these IRAM_ATTR. The table is C's switch in periph_module_reset, which goes to RAM with it.
+[mapping:blood_periph_ctrl]
+archive: libesp_hw_support.a
+entries:
+    periph_ctrl: periph_rcc_enter (noflash)
+    periph_ctrl: periph_rcc_exit (noflash)
+    periph_ctrl: wifi_bt_common_module_enable (noflash)
+    periph_ctrl: wifi_bt_common_module_disable (noflash)
+    if PERIPH_CTRL_FUNC_IN_IRAM = y:
+        periph_ctrl: blood_periph_bits (noflash)

@@ -1,0 +1,5 @@
+if(NOT CONFIG_ESP_WIFI_ENABLED)
+    set(without WITHOUT wifi_module_enable wifi_module_disable)
+endif()
+blood_replace(COMPONENT esp_hw_support OBJECT periph_ctrl SOURCES periph_ctrl.c PACKAGE ${CMAKE_CURRENT_LIST_DIR} ${without})
+unset(without)
