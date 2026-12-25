@@ -1,0 +1,2 @@
+/// `components/esp_system/esp_system.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "esp_system", entry: "esp_system.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

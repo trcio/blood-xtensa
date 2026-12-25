@@ -1,0 +1,79 @@
+// SPDX-FileCopyrightText: 2015-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/esp_system.c.
+
+/// Restarting the chip, and what runs before that: the three functions `components/esp_system/esp_system.c` exports.
+namespace esp_system;
+
+/// `SHUTDOWN_HANDLERS_NO`.
+priv const PLACES: u32 = 5
+
+priv extern service Data {
+    /// The handlers. Each new one takes the first free place, and the last place is called first.
+    @c_static("blood_shutdown_handlers", init: [0; 5]) fn handlers() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Os {
+    fn suspend_all() = "vTaskSuspendAll";
+    /// FreeRTOS's own kernel for more cores, whose [[suspend_all]] waits for the other core.
+    fn keep_running(task: u32) = "vTaskPreemptionDisable";
+    fn restart() = "esp_restart_noos";
+}
+
+priv extern service Handler { @indirect fn call(handler: u64); }
+
+@inline @overflow(wrap)
+priv fn place(i: u32) -> u32 needs { Data } { Data.handlers().raw().to_u32() + 4 * i }
+
+@export("esp_register_shutdown_handler")
+@overflow(wrap)
+pub fn register(handler: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        let i: u32 = 0
+        while i != PLACES {
+            let there = idf.load(place(i))
+            if there == handler { return idf.INVALID_STATE }
+            if there == 0 {
+                idf.store(place(i), handler)
+                return idf.OK
+            }
+            i += 1
+        }
+        idf.NO_MEM
+    }
+}
+
+@export("esp_unregister_shutdown_handler")
+@overflow(wrap)
+pub fn unregister(handler: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        let i: u32 = 0
+        while i != PLACES {
+            if idf.load(place(i)) == handler {
+                idf.store(place(i), 0)
+                return idf.OK
+            }
+            i += 1
+        }
+        idf.INVALID_STATE
+    }
+}
+
+@export("esp_restart")
+@overflow(wrap)
+pub fn restart() {
+    provide { std.Unsafe, Data, Os } {
+        let i = PLACES
+        while i != 0 {
+            i -= 1
+            let handler = idf.load(place(i))
+            provide { Handler } { if handler != 0 { Handler.call(handler.to_u64()) } }
+        }
+        if sdkconfig.FREERTOS_SMP != 0 && sdkconfig.FREERTOS_UNICORE == 0 { Os.keep_running(0) } else { Os.suspend_all() }
+        Os.restart()
+    }
+}
+
+pub fn root() {}
