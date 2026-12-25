@@ -1,0 +1,2 @@
+/// `components/esp_mm/port/esp32/ext_mem_layout.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "ext_mem_layout", entry: "ext_mem_layout.root", ffi: Ffi { symbols: ["*", "@asm"] } }

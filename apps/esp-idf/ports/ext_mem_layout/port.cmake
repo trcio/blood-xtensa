@@ -1,0 +1,5 @@
+if(CONFIG_APP_BUILD_TYPE_PURE_RAM_APP)
+    message(STATUS "Blood: an app in RAM maps no flash, so ext_mem_layout stays out")
+else()
+    blood_replace(COMPONENT esp_mm OBJECT ext_mem_layout SOURCES ext_mem_layout.c PACKAGE ${CMAKE_CURRENT_LIST_DIR})
+endif()

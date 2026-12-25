@@ -1,0 +1,19 @@
+// SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_mm/port/esp32/ext_mem_layout.c.
+
+/// Where the MMU can put flash and external RAM on the ESP32: the table
+/// `components/esp_mm/port/esp32/ext_mem_layout.c` exports. Only `esp_mmu_map.c` reads it, once.
+namespace ext_mem_layout;
+
+priv extern service Table {
+    /// Each region's first and last linear address and its size, then its bus (`CACHE_BUS_IBUS0`, `_DBUS0`, `_DBUS1`), the
+    /// memory it can show (flash, or external RAM) and what can be done there: run, read, write, by words, by bytes.
+    @c_static("g_mmu_mem_regions", init: [
+        0x000D0000, 0x00400000, 0x00330000, 1, 1, 0x09,
+        0x01400000, 0x01800000, 0x00400000, 8, 1, 0x1A,
+        0x01800000, 0x01C00000, 0x00400000, 16, 2, 0x1E,
+    ], const: true) fn regions() -> std.ffi.Ptr<u32>;
+}
