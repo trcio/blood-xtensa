@@ -1,0 +1,8 @@
+# brownout.c marks its handler IRAM_ATTR, and prints from it with ESP_DRAM_LOGI.
+[mapping:blood_brownout]
+archive: libesp_system.a
+entries:
+    if ESP_SYSTEM_BROWNOUT_INTR = y:
+        brownout: blood_brownout_isr (noflash)
+        brownout: blood_brownout_tag (noflash)
+        brownout: blood_brownout_line (noflash)

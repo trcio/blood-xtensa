@@ -1,0 +1,103 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/brownout.c, with parts of
+// components/hal/esp32/include/hal/brownout_ll.h and uart_ll.h.
+
+/// The brownout detector: both functions `components/esp_system/port/brownout.c` exports, and the interrupt that
+/// restarts the chip when the supply sags.
+///
+/// The interrupt may come with the flash cache off, so `linker.lf` keeps it in IRAM and its message in RAM.
+namespace brownout;
+
+priv const INTERRUPT: bool = sdkconfig.ESP_SYSTEM_BROWNOUT_INTR != 0
+
+/// `RTC_CNTL_INT_ENA_REG` and `_CLR_REG`, and the detector's bit in them.
+priv const ENABLED: u32 = 0x3FF4_803C
+priv const CLEAR: u32 = 0x3FF4_8048
+priv const DETECTED: u32 = 1 << 7
+/// `RTC_INTR_FLAG_IRAM` and `ESP_RST_BROWNOUT`.
+priv const WITHOUT_CACHE: u32 = 1
+priv const REASON: u32 = 9
+
+/// `DPORT_PERIP_CLK_EN_REG` and `DPORT_PERIP_RST_EN_REG`.
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RESETS: u32 = 0x3FF0_00C4
+
+/// `brownout_hal_config_t`, five bytes: the level, whether the detector is on and whether it resets the chip itself,
+/// and whether the flash and the radio lose their power.
+@repr(C) @derive(Copy)
+pub struct Config { level: u8, on: u8, resets: u8, flash_off: u8, radio_off: u8 }
+
+priv extern service Data {
+    /// "BOD", and "I %s: Brownout detector was triggered\r\n\r\n\n".
+    @c_static("blood_brownout_tag", init: [0x00444F42], const: true) fn tag() -> std.ffi.Ptr<u32>;
+    @c_static("blood_brownout_line", init: [0x73252049, 0x7242203A, 0x6F6E776F, 0x64207475, 0x63657465, 0x20726F74, 0x20736177, 0x67697274, 0x65726567, 0x0D0A0D64, 0x00000A0A], const: true) fn line() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_brownout_isr") fn isr() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Chip {
+    fn configure(mut config: Config) = "brownout_hal_config";
+    fn register(handler: u32, arg: u32, mask: u32, flags: u32) -> i32 = "rtc_isr_register";
+    fn deregister(handler: u32, arg: u32) -> i32 = "rtc_isr_deregister";
+    fn stall(core: i32) = "esp_cpu_stall";
+    fn set_hint(reason: u32) = "esp_reset_reason_set_hint";
+    fn flash_needs_reset() -> bool = "spi_flash_brownout_need_reset";
+    fn reset_flash() -> i32 = "bootloader_flash_reset_chip";
+    fn uart_flush(uart: u8) = "esp_rom_output_tx_wait_idle";
+    fn reset() = "esp_rom_software_reset_system";
+}
+
+@inline(always)
+priv fn flush(n: u8, bit: u32) needs { std.Unsafe, Chip, idf.Dport } {
+    if idf.dport_read(RESETS) & bit == 0 && idf.dport_read(CLOCKS) & bit != 0 { Chip.uart_flush(n) }
+}
+
+/// The interrupt, which doesn't return.
+@export("blood_brownout_isr")
+pub fn isr(arg: u32) {
+    let _ = arg
+    provide { std.Unsafe, Data, Chip, idf.Cpu, idf.Early, idf.Dport } {
+        idf.reg_set(CLEAR, DETECTED)
+        if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0 { Chip.stall(if idf.core_id() == 0 { 1 } else { 0 }) }
+        Chip.set_hint(REASON)
+        if sdkconfig.SPI_FLASH_BROWNOUT_RESET != 0 && Chip.flash_needs_reset() {
+            let _ = Chip.reset_flash()
+        } else if idf.early_on_at(idf.INFO) {
+            idf.Early.in_ram(Data.line().raw().to_u32(), Data.tag().raw().to_u32())
+        }
+        flush(0, 1 << 2)
+        flush(1, 1 << 5)
+        flush(2, 1 << 23)
+        Chip.reset()
+        while true {}
+    }
+}
+
+@export("esp_brownout_init")
+pub fn init() {
+    provide { std.Unsafe, Data, Chip } {
+        let config = Config { level: sdkconfig.ESP_BROWNOUT_DET_LVL.to_u8(), on: 1, resets: if INTERRUPT { 0 } else { 1 }, flash_off: 1, radio_off: 1 }
+        Chip.configure(mut config)
+        if INTERRUPT {
+            idf.reg_set(CLEAR, DETECTED)
+            let _ = Chip.register(std.ffi.CFn.raw(Data.isr()).to_u32(), 0, DETECTED, WITHOUT_CACHE)
+            idf.reg_set(ENABLED, DETECTED)
+        }
+    }
+}
+
+@export("esp_brownout_disable")
+pub fn disable() {
+    provide { std.Unsafe, Data, Chip } {
+        let config = Config { level: 0, on: 0, resets: 0, flash_off: 0, radio_off: 0 }
+        Chip.configure(mut config)
+        if INTERRUPT {
+            idf.reg_clear(ENABLED, DETECTED)
+            let _ = Chip.deregister(std.ffi.CFn.raw(Data.isr()).to_u32(), 0)
+        }
+    }
+}
+
+pub fn root() {}
