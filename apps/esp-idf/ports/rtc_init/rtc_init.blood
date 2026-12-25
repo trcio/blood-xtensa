@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: 2015-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/rtc_init.c, with parts of
+// components/hal/esp32/include/hal/efuse_ll.h.
+
+/// The RTC controller's first settings, and the regulator of the flash's supply: the three functions
+/// `components/esp_hw_support/port/esp32/rtc_init.c` exports. [[init]] runs on core 0 before C's constructors. The two for
+/// the regulator are in IRAM, by IDF's own `linker.lf`: light sleep calls them without the flash cache.
+namespace rtc_init;
+
+/// `RTC_CNTL_OPTIONS0_REG`, `_TIMER1_`, `_ANA_CONF_`, `_INT_ENA_`, `_INT_CLR_`, `_CLK_CONF_`, `_SDIO_CONF_`, `_BIAS_CONF_`,
+/// `RTC_CNTL_REG`, `_PWC_`, `_DIG_PWC_` and `_DIG_ISO_`.
+priv const OPTIONS: u32 = 0x3FF4_8000
+priv const WAITS: u32 = 0x3FF4_801C
+priv const ANALOG: u32 = 0x3FF4_8030
+priv const INT_ENABLE: u32 = 0x3FF4_803C
+priv const INT_CLEAR: u32 = 0x3FF4_8048
+priv const CLOCKS: u32 = 0x3FF4_8070
+priv const SDIO: u32 = 0x3FF4_8074
+priv const BIAS: u32 = 0x3FF4_8078
+priv const VOLTAGES: u32 = 0x3FF4_807C
+priv const POWER: u32 = 0x3FF4_8080
+priv const DIGITAL_POWER: u32 = 0x3FF4_8084
+priv const DIGITAL_ISOLATION: u32 = 0x3FF4_8088
+
+/// The modem's power down and its isolation, forced.
+priv const MODEM_DOWN: u32 = 1 << 17
+priv const MODEM_ISOLATED: u32 = 1 << 28
+
+/// `DPORT_PRO_CACHE_CTRL1_REG` and `_APP_`, `DPORT_ROM_FO_CTRL_REG`, `DPORT_SRAM_FO_CTRL_0_REG` and `_1_`, and
+/// `DPORT_TAG_FO_CTRL_REG`, whose bits keep a memory's clock on.
+priv const CACHE_0: u32 = 0x3FF0_0044
+priv const CACHE_1: u32 = 0x3FF0_005C
+priv const ROM_CLOCKS: u32 = 0x3FF0_0094
+priv const SRAM_CLOCKS_0: u32 = 0x3FF0_00A0
+priv const SRAM_CLOCKS_1: u32 = 0x3FF0_00A4
+priv const TAG_CLOCKS: u32 = 0x3FF0_00AC
+
+/// `EFUSE_BLK0_RDATA3_REG` and `_RDATA4_REG`, and `GPIO_STRAP_REG`.
+priv const FUSES_3: u32 = 0x3FF5_A00C
+priv const FUSES_4: u32 = 0x3FF5_A010
+priv const STRAPS: u32 = 0x3FF4_4038
+
+/// `rtc_config_t`, by its bits: three waits of 8 bits, and what to set up.
+priv const CLOCKS_TOO: u32 = 1 << 24
+priv const POWER_TOO: u32 = 1 << 25
+priv const DBOOST_DOWN: u32 = 1 << 26
+
+priv extern service Sar { fn init() = "sar_periph_ctrl_init"; }
+
+/// Not in line: there are fifty of these, and each has to be a write of its own, in C's order.
+@inline(never)
+priv fn lower(at: u32, bits: u32) needs { std.Unsafe } { idf.reg_clear(at, bits) }
+@inline(never)
+priv fn raise(at: u32, bits: u32) needs { std.Unsafe } { idf.reg_set(at, bits) }
+
+/// `config` is an `rtc_config_t`, which is one word. After deep sleep the modem may still be forced off, and reading its
+/// registers then would hang the core, so that ends first; at the end it is off again.
+@export("rtc_init")
+@overflow(wrap)
+pub fn init(config: u32) {
+    provide { std.Unsafe, Sar, idf.Dport } {
+        lower(DIGITAL_POWER, MODEM_DOWN)
+        lower(DIGITAL_ISOLATION, MODEM_ISOLATED)
+        lower(ANALOG, 0xDC00_0000)
+        // How long the PLL, the crystal and the RC oscillator take to be ready.
+        idf.reg_field(WAITS, 0xFF << 24, (config >> 16 & 0xFF) << 24)
+        idf.reg_field(WAITS, 0x3FF << 14, (config >> 8 & 0xFF) << 14)
+        idf.reg_field(WAITS, 0xFF << 6, (config & 0xFF) << 6)
+        idf.reg_field(BIAS, 3 << 24, 3 << 24)
+        raise(BIAS, 0x6000_0000)
+        // 1.1 V for the RTC, awake and asleep.
+        idf.reg_field(VOLTAGES, 7 << 25, 4 << 25)
+        idf.reg_field(VOLTAGES, 7 << 22, 4 << 22)
+        if config & CLOCKS_TOO != 0 {
+            // Clocks that needn't be forced on: the MMUs', the ROMs', the SRAMs' and the cache tags'.
+            idf.dport_clear(CACHE_0, 1 << 11)
+            idf.dport_clear(CACHE_1, 1 << 11)
+            idf.dport_field(ROM_CLOCKS, 0x3F << 2, 0)
+            idf.dport_clear(ROM_CLOCKS, 1 << 1)
+            idf.dport_clear(ROM_CLOCKS, 1)
+            idf.dport_clear(SRAM_CLOCKS_0, 0xFFFF_FFFF)
+            idf.dport_clear(SRAM_CLOCKS_1, 1)
+            idf.dport_clear(TAG_CLOCKS, 1 << 8)
+            idf.dport_clear(TAG_CLOCKS, 1)
+        }
+        if config & POWER_TOO != 0 {
+            // Power that needn't be forced on: the RC oscillator, the crystal, the bias, which then follows the oscillator.
+            lower(CLOCKS, 1 << 26)
+            lower(OPTIONS, 1 << 13)
+            lower(OPTIONS, 1 << 22)
+            lower(OPTIONS, 1 << 19)
+            lower(OPTIONS, 1 << 16)
+            raise(OPTIONS, 1 << 20)
+            raise(OPTIONS, 1 << 17)
+            raise(OPTIONS, 1 << 14)
+            // The audio PLL stays off; the main one and its bus.
+            lower(ANALOG, 1 << 24)
+            raise(ANALOG, 1 << 23)
+            lower(OPTIONS, 1 << 11)
+            lower(OPTIONS, 1 << 9)
+            // The RTC's regulator and its boost.
+            lower(VOLTAGES, 1 << 31)
+            lower(VOLTAGES, 1 << 29)
+            if config & DBOOST_DOWN != 0 { raise(VOLTAGES, 1 << 28) } else { lower(VOLTAGES, 1 << 28) }
+            // The digital part's memories, its core, the modem, the ROMs and RAMs, then the RTC's own.
+            lower(DIGITAL_POWER, 1 << 4)
+            lower(DIGITAL_POWER, 1 << 20)
+            lower(DIGITAL_POWER, 1 << 18)
+            lower(DIGITAL_POWER, 0x1_5540)
+            lower(POWER, 0x1_2000)
+            lower(POWER, 1 << 19)
+            // And that none of them is isolated, the pads included.
+            lower(DIGITAL_ISOLATION, 1 << 31)
+            lower(DIGITAL_ISOLATION, 1 << 29)
+            lower(DIGITAL_ISOLATION, 0xAAA_0000)
+            lower(POWER, 5)
+            lower(POWER, 1 << 5)
+            lower(DIGITAL_ISOLATION, 1 << 14)
+            lower(DIGITAL_ISOLATION, 1 << 12)
+        }
+        raise(DIGITAL_ISOLATION, MODEM_ISOLATED)
+        raise(DIGITAL_POWER, MODEM_DOWN)
+        idf.reg_write(INT_ENABLE, 0)
+        idf.reg_write(INT_CLEAR, 0xFFFF_FFFF)
+        Sar.init()
+    }
+}
+
+/// An `rtc_vddsdio_config_t`, by its bits: whether the RTC's registers decide, whether the regulator is on, 3.3 V rather than
+/// 1.8, and three trims of 2 bits.
+@export("rtc_vddsdio_get_config")
+@overflow(wrap)
+pub fn get_regulator() -> u32 {
+    provide { std.Unsafe } {
+        let now = idf.reg_read(SDIO)
+        let trims = (now >> 29 & 3) << 3 | (now >> 27 & 3) << 5 | (now >> 25 & 3) << 7
+        if now & 1 << 22 != 0 { return 1 | (now >> 31) << 1 | (now >> 23 & 1) << 2 | trims }
+        let fuses = idf.reg_read(FUSES_4)
+        if fuses & 1 << 16 != 0 {
+            // Older chips have trims in the eFuses too; later ones the ADC's reference in their place.
+            if idf.reg_read(FUSES_3) & 1 << 14 == 0 { trims = (fuses >> 8 & 3) << 3 | (fuses >> 10 & 3) << 5 | (fuses >> 12 & 3) << 7 }
+            return (fuses >> 14 & 1) << 1 | (fuses >> 15 & 1) << 2 | trims
+        }
+        // Pad 12, as it was at reset.
+        let high = idf.reg_read(STRAPS) & 1 << 5 != 0
+        1 << 1 | (if high { 0 } else { 1 << 2 }) | trims
+    }
+}
+
+@export("rtc_vddsdio_set_config")
+@overflow(wrap)
+pub fn set_regulator(config: u32) {
+    provide { std.Unsafe } {
+        idf.reg_write(SDIO, (config & 1) << 22 | (config >> 1 & 1) << 31 | (config >> 3 & 3) << 29 | (config >> 5 & 3) << 27 | (config >> 7 & 3) << 25 | (config >> 2 & 1) << 23 | 1 << 21)
+    }
+}
+
+pub fn root() {}

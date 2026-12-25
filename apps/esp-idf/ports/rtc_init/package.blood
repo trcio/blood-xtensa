@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/port/esp32/rtc_init.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "rtc_init", entry: "rtc_init.root", ffi: Ffi { symbols: ["*", "@asm"] } }
