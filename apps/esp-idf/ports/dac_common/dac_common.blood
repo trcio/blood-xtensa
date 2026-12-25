@@ -1,0 +1,133 @@
+// SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_dac/dac_common.c, with parts of
+// components/hal/esp32/include/hal/dac_ll.h.
+
+/// Who has each of the two DAC channels, and their power: every function
+/// `components/esp_driver_dac/dac_common.c` exports, for the driver's three modes.
+namespace dac_common;
+
+priv const CHANNELS: u32 = 2
+/// For each channel, the name of the mode that has it, 0 when none does, and whether it is enabled.
+priv const MODE: u32 = 0
+priv const ENABLED: u32 = 4
+
+/// Channel 0's RTC pad register, channel 1's 4 bytes on, and the bits that turn its DAC on.
+priv const PAD_DAC: u32 = 0x3FF4_8484
+priv const PAD_FORCE: u32 = 1 << 10
+priv const PAD_POWER: u32 = 1 << 18
+/// `sar1_dac_xpd_fsm`: lets the ADC's readings switch the DACs.
+priv const SAR_MEASURE2: u32 = 0x3FF4_88A0
+priv const DAC_BY_ADC: u32 = 15
+priv const RTC_PAD_DISABLED: u32 = 3
+
+priv extern service Data {
+    @c_static("blood_dac_channels", init: [0; 4]) fn channels() -> std.ffi.MutPtr<u32>;
+    /// The C file's own global, which nothing in the driver takes.
+    @c_static("dac_spinlock", init: [0xB33FFFFF, 0]) fn mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("rtc_spinlock") fn rtc_mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("dac_periph_signal") fn pads() -> std.ffi.Ptr<u8>;
+}
+
+priv extern service Pads {
+    fn init(pad: u32) -> i32 = "rtc_gpio_init";
+    fn deinit(pad: u32) -> i32 = "rtc_gpio_deinit";
+    fn set_direction(pad: u32, mode: u32) -> i32 = "rtc_gpio_set_direction";
+    fn pullup_dis(pad: u32) -> i32 = "rtc_gpio_pullup_dis";
+    fn pulldown_dis(pad: u32) -> i32 = "rtc_gpio_pulldown_dis";
+}
+
+priv extern service Out {
+    fn taken(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, channel: u32, mode: u32) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"dac_common"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always) @overflow(wrap)
+priv fn channel_at(channel: u32) -> u32 needs { Data } { Data.channels().raw().to_u32() + 8 * channel }
+@inline(always)
+priv fn rtc_mux() -> u32 needs { Data } { Data.rtc_mux().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn pad_of(channel: u32) -> u32 needs { std.Unsafe, Data } { idf.load_u8(Data.pads().raw().to_u32() + channel) }
+
+@export("dac_priv_register_channel")
+pub fn register_channel(channel: u32, mode: u32) -> i32 {
+    provide { std.Unsafe, Data, Out, idf.Log } {
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_priv_register_channel", 38, c"channel id is invalid") }
+        if mode == 0 { return refuse(idf.INVALID_ARG, c"dac_priv_register_channel", 39, c"input parameter 'mode_name' is NULL") }
+        let at = channel_at(channel)
+        if get(at, MODE) != 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+                let format = if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: dac channel %d has been registered by %s\u{1b}[0m\n" } else { c"E (%lu) %s: dac channel %d has been registered by %s\n" }
+                Out.taken(idf.ERROR, TAG, format, idf.Log.timestamp(), TAG, channel, get(at, MODE))
+            }
+            return idf.INVALID_STATE
+        }
+        set(at, MODE, mode)
+        idf.OK
+    }
+}
+
+@export("dac_priv_deregister_channel")
+pub fn deregister_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_priv_deregister_channel", 55, c"channel id is invalid") }
+        let at = channel_at(channel)
+        if get(at, ENABLED) != 0 { return refuse(idf.INVALID_STATE, c"dac_priv_deregister_channel", 56, c"the channel is still enabled") }
+        if get(at, MODE) == 0 { return idf.INVALID_STATE }
+        set(at, MODE, 0)
+        idf.OK
+    }
+}
+
+@export("dac_priv_enable_channel")
+@overflow(wrap)
+pub fn enable_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, idf.Rtos, idf.Log } {
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_priv_enable_channel", 69, c"channel id is invalid") }
+        if get(channel_at(channel), MODE) == 0 { return refuse(idf.INVALID_STATE, c"dac_priv_enable_channel", 70, c"the channel is not registered") }
+        let pad = pad_of(channel)
+        let _ = Pads.init(pad)
+        let _ = Pads.set_direction(pad, RTC_PAD_DISABLED)
+        let _ = Pads.pullup_dis(pad)
+        let _ = Pads.pulldown_dis(pad)
+        idf.enter_from_task(rtc_mux())
+        idf.reg_set(PAD_DAC + 4 * channel, PAD_FORCE)
+        idf.reg_set(PAD_DAC + 4 * channel, PAD_POWER)
+        idf.reg_clear(SAR_MEASURE2, DAC_BY_ADC)
+        idf.exit_from_task(rtc_mux())
+        set(channel_at(channel), ENABLED, 1)
+        idf.OK
+    }
+}
+
+@export("dac_priv_disable_channel")
+@overflow(wrap)
+pub fn disable_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, idf.Rtos, idf.Log } {
+        if channel >= CHANNELS { return refuse(idf.INVALID_ARG, c"dac_priv_disable_channel", 87, c"channel id is invalid") }
+        if get(channel_at(channel), MODE) == 0 { return refuse(idf.INVALID_STATE, c"dac_priv_disable_channel", 88, c"the channel is not registered") }
+        let _ = Pads.deinit(pad_of(channel))
+        idf.enter_from_task(rtc_mux())
+        idf.reg_clear(PAD_DAC + 4 * channel, PAD_FORCE)
+        idf.reg_clear(PAD_DAC + 4 * channel, PAD_POWER)
+        idf.exit_from_task(rtc_mux())
+        set(channel_at(channel), ENABLED, 0)
+        idf.OK
+    }
+}
+
+pub fn root() {}
