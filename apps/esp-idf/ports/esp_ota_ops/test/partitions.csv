@@ -1,0 +1,10 @@
+# Name,       Type, SubType, Offset,   Size,    Flags
+otadata,      data, ota,     0xd000,   0x2000
+factory,      app,  factory, 0x10000,  0x70000
+ota_0,        app,  ota_0,   0x80000,  0x70000
+ota_1,        app,  ota_1,   0xf0000,  0x70000
+small,        data, 0x40,    0x16d000, 0x6000
+sixteen_letters_,data, 0x41, 0x180000, 0x6000
+frozen,       data, 0x42,    0x1a0000, 0x10000, readonly
+keys,         data, nvs_keys,0x1b0000, 0x1000,  encrypted
+marked,       data, 0x43,    0x1b1000, 0x1000,  encrypted

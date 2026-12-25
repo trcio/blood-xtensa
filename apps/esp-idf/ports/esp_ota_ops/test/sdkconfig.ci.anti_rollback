@@ -1,0 +1,8 @@
+# For QEMU only. The eFuses are emulated, and the two calls that would read and burn them are wrapped as well.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK=y
+CONFIG_EFUSE_VIRTUAL=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_two_slots.csv"
+CONFIG_PARTITION_TABLE_MD5=y
+# Or the bootloader doesn't fit in front of the partition table.
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
