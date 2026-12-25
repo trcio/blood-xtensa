@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: 2015-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/esp_clk.c, with parts of
+// components/hal/esp32/include/hal/clk_tree_ll.h.
+
+/// The clocks' frequencies, and the time the RTC's slow clock has counted: every function
+/// `components/esp_hw_support/esp_clk.c` exports.
+///
+/// The first three run with the flash cache off, so `linker.lf` puts them in IRAM. With `CONFIG_PM_SLP_IRAM_OPT`
+/// `esp_pm`'s own fragment moves the rest, `calc_checksum` among them.
+namespace esp_clk;
+
+priv const MHZ: u32 = 1_000_000
+/// `APB_CLK_FREQ`: the bus keeps to 80 MHz when the CPU runs faster.
+priv const APB_MHZ: u32 = 80
+
+/// `RTC_SLOW_CLK_CAL_REG`: the slow clock's period in microseconds, with 19 bits of fraction. It survives a reset.
+priv const PERIOD: u32 = 0x3FF4_8050
+priv const FRACTION: u32 = 19
+
+/// `retain_mem_t`: the time in microseconds and the clock's ticks when it was worked out, a spare word and a checksum.
+priv const TIME: u32 = 0
+priv const TICKS: u32 = 8
+priv const CHECKSUM: u32 = 20
+priv const WORDS: u32 = 5
+
+priv extern service Data {
+    /// `s_rtc_timer_retain_mem`, in RTC memory, which a reset and deep sleep leave as it is.
+    @c_static("blood_rtc_time", init: [0; 6], section: ".rtc_timer_data_in_rtc_mem") fn retained() -> std.ffi.MutPtr<u32>;
+    /// The spinlock, and whether the time has been asked for since the reset.
+    @c_static("blood_rtc_time_state", init: [0xB33FFFFF, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+    /// The ROM's, one for each core; core 0's is the one kept right.
+    @c_symbol("g_ticks_per_us_pro") fn cpu_mhz() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Rtc {
+    fn crystal_mhz() -> u32 = "rtc_clk_xtal_freq_get";
+    fn ticks() -> u64 = "rtc_time_get";
+}
+
+@inline
+priv fn cpu_mhz() -> u32 needs { std.Unsafe, Data } { idf.load(Data.cpu_mhz().raw().to_u32()) }
+
+@export("esp_clk_cpu_freq")
+@overflow(wrap)
+pub fn cpu_freq() -> i32 { provide { std.Unsafe, Data } { (cpu_mhz() * MHZ).to_i32() } }
+
+@export("esp_clk_apb_freq")
+@overflow(wrap)
+pub fn apb_freq() -> i32 {
+    provide { std.Unsafe, Data } {
+        let hertz = (cpu_mhz() * MHZ).to_i32()
+        if hertz < (APB_MHZ * MHZ).to_i32() { hertz } else { (APB_MHZ * MHZ).to_i32() }
+    }
+}
+
+@export("esp_clk_xtal_freq")
+@overflow(wrap)
+pub fn xtal_freq() -> i32 { provide { Rtc } { (Rtc.crystal_mhz() * MHZ).to_i32() } }
+
+@inline
+priv fn retained() -> u32 needs { Data } { Data.retained().raw().to_u32() }
+@inline
+priv fn state() -> u32 needs { Data } { Data.state().raw().to_u32() }
+
+@inline(never) @overflow(wrap)
+priv fn calc_checksum() -> u32 needs { std.Unsafe, Data } {
+    let sum: u32 = 0
+    let i: u32 = 0
+    while i != WORDS {
+        sum = (sum << 5) - sum ^ idf.load(retained() + 4 * i)
+        i += 1
+    }
+    sum
+}
+
+/// The time since power-on in microseconds, over resets and deep sleep: what passed since the last call is added to
+/// the time kept in RTC memory, by the clock's period as it is now. Without a period this is the first power-up, and
+/// a wrong checksum means an update moved the words; then the count starts again.
+@export("esp_rtc_get_time_us")
+@overflow(wrap)
+pub fn time_us() -> u64 {
+    provide { std.Unsafe, Data, Rtc, idf.Rtos } {
+        idf.enter(state())
+        let period = idf.reg_read(PERIOD)
+        if period == 0 || idf.load(state() + 8) == 0 && idf.load(retained() + CHECKSUM) != calc_checksum() {
+            let i: u32 = 0
+            while i != WORDS + 1 {
+                idf.store(retained() + 4 * i, 0)
+                i += 1
+            }
+        }
+        idf.store(state() + 8, 1)
+        let now = Rtc.ticks()
+        let passed = now - idf.load_wide(retained() + TICKS)
+        // `passed` has up to 48 bits and the period 24, so each half of `passed` is multiplied by itself.
+        let low = (passed & 0xFFFF_FFFF) * period.to_u64() >> FRACTION
+        let high = (passed >> 32) * period.to_u64() << 32 - FRACTION
+        let time = idf.load_wide(retained() + TIME) + low + high
+        idf.store_wide(retained() + TIME, time)
+        idf.store_wide(retained() + TICKS, now)
+        idf.store(retained() + CHECKSUM, calc_checksum())
+        idf.exit(state())
+        time
+    }
+}
+
+/// Sets the slow clock's period. The time so far is worked out with the old one first, so it never goes back.
+@export("esp_clk_slowclk_cal_set")
+pub fn set_period(period: u32) {
+    provide { std.Unsafe } {
+        if sdkconfig.ESP_TIME_FUNCS_USE_RTC_TIMER != 0 { let _ = time_us() }
+        idf.reg_write(PERIOD, period)
+    }
+}
+
+@export("esp_clk_slowclk_cal_get")
+pub fn period() -> u32 { provide { std.Unsafe } { idf.reg_read(PERIOD) } }
+
+@export("esp_clk_rtc_time")
+pub fn rtc_time() -> u64 { if sdkconfig.ESP_TIME_FUNCS_USE_RTC_TIMER != 0 { time_us() } else { 0 } }
+
+@export("esp_clk_private_lock")
+pub fn lock() { provide { Data, idf.Rtos } { idf.enter_from_task(state()) } }
+
+@export("esp_clk_private_unlock")
+pub fn unlock() { provide { Data, idf.Rtos } { idf.exit_from_task(state()) } }
+
+pub fn root() {}

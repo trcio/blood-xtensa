@@ -1,0 +1,7 @@
+# esp_clk.c marks these IRAM_ATTR.
+[mapping:blood_esp_clk]
+archive: libesp_hw_support.a
+entries:
+    esp_clk: esp_clk_cpu_freq (noflash)
+    esp_clk: esp_clk_apb_freq (noflash)
+    esp_clk: esp_clk_xtal_freq (noflash)
