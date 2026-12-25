@@ -1,0 +1,37 @@
+// SPDX-FileCopyrightText: 2018-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/esp_mem.c.
+
+/// Where mbedTLS's memory comes from: both functions `esp_mem.c` exports. The configuration says which kind.
+namespace esp_mem;
+
+/// `MALLOC_CAP_*`.
+priv const BYTES: u32 = 1 << 2
+priv const EXTERNAL: u32 = 1 << 10
+priv const INTERNAL: u32 = 1 << 11
+priv const SLOW_BYTES: u32 = 1 << 13
+
+priv extern service Heap {
+    fn new_of(n: u32, bytes: u32, kinds: u32, ...first: u32, second: u32) -> u32 = "heap_caps_calloc_prefer";
+    fn free(p: u32) = "heap_caps_free";
+}
+
+/// The size from which a buffer is one for records, which then go into instruction RAM, for `CONFIG_MBEDTLS_IRAM_8BIT_MEM_ALLOC`.
+priv const RECORD: u32 = if sdkconfig.MBEDTLS_ASYMMETRIC_CONTENT_LEN == 0 { sdkconfig.MBEDTLS_SSL_MAX_CONTENT_LEN }
+    else if sdkconfig.MBEDTLS_SSL_IN_CONTENT_LEN < sdkconfig.MBEDTLS_SSL_OUT_CONTENT_LEN { sdkconfig.MBEDTLS_SSL_IN_CONTENT_LEN } else { sdkconfig.MBEDTLS_SSL_OUT_CONTENT_LEN }
+
+@export("esp_mbedtls_mem_calloc")
+@overflow(wrap)
+pub fn calloc(n: u32, bytes: u32) -> u32 {
+    provide { Heap, idf.Libc } {
+        if sdkconfig.MBEDTLS_EXTERNAL_MEM_ALLOC != 0 { return idf.Libc.calloc(n, bytes, EXTERNAL | BYTES) }
+        if sdkconfig.MBEDTLS_IRAM_8BIT_MEM_ALLOC != 0 && n * bytes >= RECORD { return Heap.new_of(n, bytes, 2, INTERNAL | SLOW_BYTES, INTERNAL | BYTES) }
+        if sdkconfig.MBEDTLS_INTERNAL_MEM_ALLOC != 0 || sdkconfig.MBEDTLS_IRAM_8BIT_MEM_ALLOC != 0 { return idf.Libc.calloc(n, bytes, INTERNAL | BYTES) }
+        idf.Libc.calloc_r(0, n, bytes)
+    }
+}
+@export("esp_mbedtls_mem_free")
+pub fn free(p: u32) { provide { Heap } { Heap.free(p) } }
+
+pub fn root() {}
