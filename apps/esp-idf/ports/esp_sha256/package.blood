@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/sha/parallel_engine/esp_sha256.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_sha256", entry: "esp_sha256.root", ffi: Ffi { symbols: ["*", "@asm"] } }
