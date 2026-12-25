@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2019-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_adc/adc_oneshot.c.
+
+/// Single ADC readings: every function `components/esp_adc/adc_oneshot.c` exports on the ESP32. The registers
+/// are the HAL's, which stays C. Reads and the ULP's setup share the RTC domain's spinlock with the rest of
+/// IDF.
+///
+/// With `CONFIG_ADC_ONESHOT_CTRL_FUNC_IN_IRAM` IDF's `linker.lf` puts [[read_isr]], and the HAL it calls, in IRAM.
+namespace adc_oneshot;
+
+/// A unit, this file's own but for the HAL's context at its start.
+priv const HAL: u32 = 0
+priv const UNIT: u32 = 100
+priv const ULP: u32 = 104
+priv const BYTES: u32 = 108
+
+priv const UNITS: u32 = 2
+/// `adc_ulp_mode_t`: not the coprocessor's, or its FSM's.
+priv const ULP_DISABLED: u32 = 0
+priv const ULP_FSM: u32 = 1
+/// `adc_hal_work_mode_t`.
+priv const SINGLE_READ: u32 = 0
+priv const LOW_POWER: u32 = 3
+
+/// `ADC_DIGI_CLK_SRC_DEFAULT`. The RTC controller, which does these readings, has a clock of its own whatever
+/// this says.
+priv const CLOCK_DEFAULT: u32 = 6
+priv const RTC_PAD_DISABLED: u32 = 3
+/// `ESP_SLEEP_USE_ADC_TSEN_MONITOR_MODE`.
+priv const SLEEP_WITH_ADC: u32 = 2
+priv const TIMEOUT: i32 = 0x107
+
+priv const CAPS: u32 = if sdkconfig.ADC_ONESHOT_CTRL_FUNC_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+
+/// `adc_oneshot_unit_init_cfg_t`, `adc_oneshot_chan_cfg_t` and `adc_oneshot_hal_cfg_t`.
+@repr(C) @derive(Copy)
+pub struct UnitConfig { unit: u32, clock: u32, ulp: u32 }
+@repr(C) @derive(Copy)
+pub struct ChannelConfig { attenuation: u32, bits: u32 }
+@repr(C) @derive(Copy)
+pub struct HalConfig { unit: u32, mode: u32, clock: u32, hertz: u32 }
+
+priv extern service Data {
+    /// 1 for each unit taken.
+    @c_static("blood_adc_claimed", init: [0; 2]) fn claimed() -> std.ffi.MutPtr<u32>;
+    @c_symbol("rtc_spinlock") fn rtc_mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("adc_channel_io_map") fn pads() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Hal {
+    fn init(hal: u32, mut config: HalConfig) = "adc_oneshot_hal_init";
+    fn channel_config(hal: u32, mut config: ChannelConfig, channel: u32) = "adc_oneshot_hal_channel_config";
+    fn setup(hal: u32, channel: u32) = "adc_oneshot_hal_setup";
+    fn convert(hal: u32, out: u32) -> bool = "adc_oneshot_hal_convert";
+}
+
+priv extern service Driver {
+    fn clock_hertz(source: u32, precision: u32, mut hertz: u32) -> i32 = "esp_clk_tree_src_get_freq_hz";
+    fn power_acquire() = "sar_periph_ctrl_adc_oneshot_power_acquire";
+    fn power_release() = "sar_periph_ctrl_adc_oneshot_power_release";
+    fn sleep_config(mode: u32, on: bool) -> i32 = "esp_sleep_sub_mode_config";
+    fn try_lock(unit: u32) -> i32 = "adc_lock_try_acquire";
+    fn unlock(unit: u32) -> i32 = "adc_lock_release";
+    fn io_to_channel(pad: u32, unit: u32, channel: u32) -> i32 = "adc_io_to_channel";
+    fn channel_to_io(unit: u32, channel: u32, pad: u32) -> i32 = "adc_channel_to_io";
+    fn read(unit: u32, channel: u32, mut raw: i32) -> i32 = "adc_oneshot_read";
+    fn to_voltage(scheme: u32, raw: i32, voltage: u32) -> i32 = "adc_cali_raw_to_voltage";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv extern service Pads {
+    fn init(pad: u32) -> i32 = "rtc_gpio_init";
+    fn set_direction(pad: u32, mode: u32) -> i32 = "rtc_gpio_set_direction";
+    fn pulldown_dis(pad: u32) -> i32 = "rtc_gpio_pulldown_dis";
+    fn pullup_dis(pad: u32) -> i32 = "rtc_gpio_pullup_dis";
+}
+
+priv const TAG: std.ffi.CStr = c"adc_oneshot"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn debug(format: std.ffi.CStr, n: u32) needs { idf.Log } {
+    if sdkconfig.ADC_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { idf.Log.number(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, n) }
+}
+
+@inline(always)
+priv fn rtc_mux() -> u32 needs { Data } { Data.rtc_mux().raw().to_u32() }
+@inline(always) @overflow(wrap)
+priv fn claim_of(unit: u32) -> u32 needs { Data } { Data.claimed().raw().to_u32() + 4 * unit }
+/// `SOC_ADC_CHANNEL_NUM`.
+@inline(always)
+priv fn channels(unit: u32) -> u32 { if unit == 0 { 8 } else { 10 } }
+
+@export("adc_oneshot_io_to_channel")
+pub fn io_to_channel(pad: u32, unit: u32, channel: u32) -> i32 { provide { Driver } { Driver.io_to_channel(pad, unit, channel) } }
+
+@export("adc_oneshot_channel_to_io")
+pub fn channel_to_io(unit: u32, channel: u32, pad: u32) -> i32 { provide { Driver } { Driver.channel_to_io(unit, channel, pad) } }
+
+/// As in C, a clock source the chip refuses leaves the unit claimed. C also keeps a list of the units there
+/// are, which nothing reads.
+@export("adc_oneshot_new_unit")
+@overflow(wrap)
+pub fn new_unit(config: Option<std.ffi.Ptr<UnitConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, idf.Cpu, idf.Libc, idf.Log } {
+        if sdkconfig.ADC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"adc_oneshot_new_unit", 84, c"invalid argument: null pointer") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"adc_oneshot_new_unit", 84, c"invalid argument: null pointer") }
+        let c = given.read()
+        if c.unit >= UNITS { return refuse(idf.INVALID_ARG, c"adc_oneshot_new_unit", 85, c"invalid unit") }
+        let unit = idf.Libc.calloc(1, BYTES, CAPS)
+        if unit == 0 { return refuse(idf.NO_MEM, c"adc_oneshot_new_unit", 95, c"no mem for unit") }
+        if !idf.exchange(claim_of(c.unit), 0, 1) {
+            idf.refused_number(TAG, c"adc_oneshot_new_unit", 98, c"E (%lu) %s: %s(%d): adc%d is already in use\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): adc%d is already in use\u{1b}[0m\n", c.unit + 1)
+            idf.Libc.free(unit)
+            return idf.NOT_FOUND
+        }
+        set(unit, UNIT, c.unit)
+        set(unit, ULP, c.ulp)
+        let clock = if c.clock != 0 { c.clock } else { CLOCK_DEFAULT }
+        let hertz: u32 = 0
+        let e = Driver.clock_hertz(clock, 0, mut hertz)
+        if e != idf.OK {
+            let _ = refuse(e, c"adc_oneshot_new_unit", 118, c"clock source not supported")
+            idf.Libc.free(unit)
+            return e
+        }
+        let hal = HalConfig { unit: c.unit, mode: if c.ulp == ULP_FSM { LOW_POWER } else { SINGLE_READ }, clock: clock, hertz: hertz }
+        Hal.init(unit + HAL, mut hal)
+        if c.ulp == ULP_DISABLED { Driver.power_acquire() } else { let _ = Driver.sleep_config(SLEEP_WITH_ADC, true) }
+        debug(c"D (%lu) %s: new adc unit%ld is created\n", c.unit)
+        idf.store(out, unit)
+        idf.OK
+    }
+}
+
+/// Leaves a channel's pad to the ADC: neither input nor output, and without pulls.
+@overflow(wrap)
+priv fn free_pad(unit: u32, channel: u32) needs { std.Unsafe, Data, Pads, idf.Log } {
+    let pad = idf.load(Data.pads().raw().to_u32() + 4 * (10 * unit + channel))
+    let line: i32 = 323
+    let e = Pads.init(pad)
+    if e == idf.OK {
+        line = 324
+        e = Pads.set_direction(pad, RTC_PAD_DISABLED)
+    }
+    if e == idf.OK {
+        line = 325
+        e = Pads.pulldown_dis(pad)
+    }
+    if e == idf.OK {
+        line = 326
+        e = Pads.pullup_dis(pad)
+    }
+    if e != idf.OK { let _ = refuse(e, c"s_adc_io_init", line, c"IO config fail") }
+}
+
+/// As in C, a pad that cannot be set up is only logged.
+@export("adc_oneshot_config_channel")
+@overflow(wrap)
+pub fn config_channel(unit: u32, channel: u32, config: Option<std.ffi.Ptr<ChannelConfig>>) -> i32 {
+    provide { std.Unsafe, Data, Hal, Pads, idf.Rtos, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"adc_oneshot_config_channel", 177, c"invalid argument: null pointer") }
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"adc_oneshot_config_channel", 177, c"invalid argument: null pointer") }
+        let c = given.read()
+        if c.attenuation >= 4 { return refuse(idf.INVALID_ARG, c"adc_oneshot_config_channel", 178, c"invalid attenuation") }
+        if c.bits != 0 && (c.bits < 9 || c.bits > 12) { return refuse(idf.INVALID_ARG, c"adc_oneshot_config_channel", 179, c"invalid bitwidth") }
+        if channel >= channels(get(unit, UNIT)) { return refuse(idf.INVALID_ARG, c"adc_oneshot_config_channel", 180, c"invalid channel") }
+        free_pad(get(unit, UNIT), channel)
+        if c.bits == 0 { c.bits = 12 }
+        idf.enter_from_task(rtc_mux())
+        Hal.channel_config(unit + HAL, mut c, channel)
+        // The coprocessor starts its own readings.
+        if get(unit, ULP) != ULP_DISABLED { Hal.setup(unit + HAL, channel) }
+        idf.exit_from_task(rtc_mux())
+        idf.OK
+    }
+}
+
+@export("adc_oneshot_read")
+@overflow(wrap)
+pub fn read(unit: u32, channel: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, Driver, idf.Rtos, idf.Log } {
+        if unit == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"adc_oneshot_read", 204, c"invalid argument: null pointer") }
+        let id = get(unit, UNIT)
+        if channel >= channels(id) { return refuse(idf.INVALID_ARG, c"adc_oneshot_read", 205, c"invalid channel") }
+        // Wi-Fi takes ADC2 for itself.
+        if Driver.try_lock(id) != idf.OK { return TIMEOUT }
+        idf.enter_from_task(rtc_mux())
+        Hal.setup(unit + HAL, channel)
+        let valid = Hal.convert(unit + HAL, out)
+        idf.exit_from_task(rtc_mux())
+        let _ = Driver.unlock(id)
+        if valid { idf.OK } else { TIMEOUT }
+    }
+}
+
+/// [[read]] for an interrupt, which cannot wait for the unit's lock and so does without it.
+@export("adc_oneshot_read_isr")
+@overflow(wrap)
+pub fn read_isr(unit: u32, channel: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Hal, idf.Rtos, idf.Log, idf.Early } {
+        if unit == 0 || out == 0 {
+            idf.refused_isr(TAG, c"adc_oneshot_read_isr", 232, c"invalid argument: null pointer")
+            return idf.INVALID_ARG
+        }
+        if channel >= channels(get(unit, UNIT)) {
+            idf.refused_isr(TAG, c"adc_oneshot_read_isr", 234, c"invalid channel")
+            return idf.INVALID_ARG
+        }
+        idf.enter(rtc_mux())
+        Hal.setup(unit + HAL, channel)
+        let _ = Hal.convert(unit + HAL, out)
+        idf.exit(rtc_mux())
+        idf.OK
+    }
+}
+
+@export("adc_oneshot_del_unit")
+@overflow(wrap)
+pub fn del_unit(unit: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Cpu, idf.Libc, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"adc_oneshot_del_unit", 256, c"invalid argument: null pointer") }
+        let (id, ulp) = (get(unit, UNIT), get(unit, ULP))
+        if !idf.exchange(claim_of(id), 1, 0) {
+            idf.refused_number(TAG, c"adc_oneshot_del_unit", 259, c"E (%lu) %s: %s(%d): adc%ld isn't in use\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): adc%ld isn't in use\u{1b}[0m\n", id + 1)
+            return idf.NOT_FOUND
+        }
+        debug(c"D (%lu) %s: adc unit%ld is deleted\n", id)
+        idf.Libc.free(unit)
+        if ulp == ULP_DISABLED { Driver.power_release() } else { let _ = Driver.sleep_config(SLEEP_WITH_ADC, false) }
+        idf.OK
+    }
+}
+
+@export("adc_oneshot_get_calibrated_result")
+pub fn get_calibrated_result(unit: u32, scheme: u32, channel: u32, out: u32) -> i32 {
+    provide { Driver, idf.Log } {
+        let raw: i32 = 0
+        let e = Driver.read(unit, channel, mut raw)
+        if e != idf.OK { return refuse(e, c"adc_oneshot_get_calibrated_result", 297, c"adc oneshot read fail") }
+        debug(c"D (%lu) %s: raw: 0d%d\n", raw.to_u32())
+        let e = Driver.to_voltage(scheme, raw, out)
+        if e != idf.OK { refuse(e, c"adc_oneshot_get_calibrated_result", 299, c"adc calibration fail") } else { idf.OK }
+    }
+}
+
+pub fn root() {}

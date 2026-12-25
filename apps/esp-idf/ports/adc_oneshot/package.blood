@@ -1,0 +1,2 @@
+/// `components/esp_adc/adc_oneshot.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "adc_oneshot", entry: "adc_oneshot.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,2 @@
+blood_replace(COMPONENT esp_adc OBJECT adc_oneshot SOURCES adc_oneshot.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG ADC_ONESHOT_CTRL_FUNC_IN_IRAM ADC_ENABLE_DEBUG_LOG)
