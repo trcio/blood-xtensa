@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/rtc_module.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "rtc_module", entry: "rtc_module.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

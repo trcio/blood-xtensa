@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: 2016-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/rtc_module.c.
+
+/// The RTC controller's one interrupt, shared by the brownout detector, the RTC watchdog, touch pads and the others in
+/// it: every function `components/esp_hw_support/rtc_module.c` exports, and the lock their drivers share.
+///
+/// The interrupt and the two functions around a cache-off stretch run without flash, so `linker.lf` puts them in IRAM.
+namespace rtc_module;
+
+/// `RTC_CNTL_INT_ENA_REG`, `_ST_REG` and `_CLR_REG`.
+priv const ENABLED: u32 = 0x3FF4_803C
+priv const PENDING: u32 = 0x3FF4_8044
+priv const CLEAR: u32 = 0x3FF4_8048
+
+/// `ETS_RTC_CORE_INTR_SOURCE`, `ESP_INTR_FLAG_IRAM`, `MALLOC_CAP_INTERNAL` and `RTC_INTR_FLAG_IRAM`.
+priv const SOURCE: u32 = 46
+priv const FLAG_IRAM: u32 = 1 << 10
+priv const CAP_INTERNAL: u32 = 1 << 11
+priv const WITHOUT_CACHE: u32 = 1
+
+/// A handler, `rtc_isr_handler_t`: the interrupts it takes, its function and argument, its flags and the next one.
+priv const MASK: u32 = 0
+priv const FUNCTION: u32 = 4
+priv const ARGUMENT: u32 = 8
+priv const FLAGS: u32 = 12
+priv const NEXT: u32 = 16
+priv const HANDLER_BYTES: u32 = 20
+
+/// The state: the list's spinlock and head, the interrupt's handle and core, the interrupts that may come with the
+/// cache off, and those to turn on again after.
+priv const LIST: u32 = 8
+priv const HANDLE: u32 = 12
+priv const CORE: u32 = 16
+priv const ALLOWED: u32 = 20
+priv const HELD: u32 = 24
+
+priv extern service Data {
+    /// `rtc_spinlock`, which the drivers of the RTC's peripherals take.
+    @c_static("rtc_spinlock", init: [0xB33FFFFF, 0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// Core -1 until the interrupt is there.
+    @c_static("blood_rtc_isr_state", init: [0xB33FFFFF, 0, 0, 0, 0xFFFFFFFF, 0, 0]) fn state() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_rtc_isr") fn isr() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Os {
+    fn alloc(source: u32, flags: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc";
+    fn core_of(handle: u32) -> u32 = "esp_intr_get_cpu";
+    fn malloc(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+}
+
+priv extern service Handler { @indirect fn call(handler: u64, arg: u32); }
+
+@inline
+priv fn mux() -> u32 needs { Data } { Data.state().raw().to_u32() }
+@inline @overflow(wrap)
+priv fn get(field: u32) -> u32 needs { std.Unsafe, Data } { idf.load(mux() + field) }
+@inline @overflow(wrap)
+priv fn set(field: u32, value: u32) needs { std.Unsafe, Data } { idf.store(mux() + field, value) }
+
+/// The interrupt: every handler that takes one of those pending. It leaves the lock around each.
+@export("blood_rtc_isr")
+@overflow(wrap)
+pub fn isr(arg: u32) {
+    let _ = arg
+    provide { std.Unsafe, Data, idf.Rtos } {
+        let pending = idf.reg_read(PENDING)
+        idf.enter(mux())
+        let at = get(LIST)
+        while at != 0 {
+            if idf.load(at + MASK) & pending != 0 {
+                idf.exit(mux())
+                let handler = idf.load(at + FUNCTION)
+                provide { Handler } { if handler != 0 { Handler.call(handler.to_u64(), idf.load(at + ARGUMENT)) } }
+                idf.enter(mux())
+            }
+            at = idf.load(at + NEXT)
+        }
+        idf.exit(mux())
+        idf.reg_write(CLEAR, pending)
+    }
+}
+
+/// Allocates the interrupt with the first handler, inside the lock, as C does.
+@inline
+priv fn install() -> i32 needs { std.Unsafe, Data, Os, idf.Rtos } {
+    idf.enter_from_task(mux())
+    let code = idf.OK
+    if get(HANDLE) == 0 {
+        idf.reg_write(ENABLED, 0)
+        idf.reg_write(CLEAR, 0xFFFF_FFFF)
+        code = Os.alloc(SOURCE, FLAG_IRAM, std.ffi.CFn.raw(Data.isr()).to_u32(), 0, handle())
+        if code == idf.OK { set(CORE, Os.core_of(get(HANDLE))) }
+    }
+    idf.exit_from_task(mux())
+    code
+}
+@inline @overflow(wrap)
+priv fn handle() -> u32 needs { Data } { mux() + HANDLE }
+
+@export("rtc_isr_register")
+@overflow(wrap)
+pub fn register(function: u32, arg: u32, mask: u32, flags: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos } {
+        let code = install()
+        if code != idf.OK { return code }
+        let at = Os.malloc(HANDLER_BYTES, CAP_INTERNAL)
+        if at == 0 { return idf.NO_MEM }
+        idf.store(at + FUNCTION, function)
+        idf.store(at + ARGUMENT, arg)
+        idf.store(at + MASK, mask)
+        idf.store(at + FLAGS, flags)
+        idf.enter_from_task(mux())
+        set(ALLOWED, if flags & WITHOUT_CACHE != 0 { get(ALLOWED) | mask } else { get(ALLOWED) & ~mask })
+        idf.store(at + NEXT, get(LIST))
+        set(LIST, at)
+        idf.exit_from_task(mux())
+        idf.OK
+    }
+}
+
+@export("rtc_isr_deregister")
+@overflow(wrap)
+pub fn deregister(function: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc } {
+        let code = idf.INVALID_STATE
+        idf.enter_from_task(mux())
+        // The word that leads to the handler looked at: the list's head, or the `next` of the one before.
+        let link = mux() + LIST
+        while idf.load(link) != 0 {
+            let at = idf.load(link)
+            if idf.load(at + FUNCTION) == function && idf.load(at + ARGUMENT) == arg {
+                idf.store(link, idf.load(at + NEXT))
+                if idf.load(at + FLAGS) & WITHOUT_CACHE != 0 { set(ALLOWED, get(ALLOWED) & ~idf.load(at + MASK)) }
+                idf.Libc.free(at)
+                code = idf.OK
+                break
+            }
+            link = at + NEXT
+        }
+        idf.exit_from_task(mux())
+        code
+    }
+}
+
+/// Before the cache goes off on `core`: holds back the interrupts whose handlers need it.
+@export("rtc_isr_noniram_disable")
+pub fn hold(core: u32) {
+    provide { std.Unsafe, Data } {
+        if get(CORE) != core { return }
+        set(HELD, get(HELD) | idf.reg_read(ENABLED))
+        idf.reg_write(ENABLED, idf.reg_read(ENABLED) & get(ALLOWED))
+    }
+}
+
+@export("rtc_isr_noniram_enable")
+pub fn release(core: u32) {
+    provide { std.Unsafe, Data } {
+        if get(CORE) != core { return }
+        idf.reg_write(ENABLED, get(HELD))
+        set(HELD, 0)
+    }
+}
+
+pub fn root() {}

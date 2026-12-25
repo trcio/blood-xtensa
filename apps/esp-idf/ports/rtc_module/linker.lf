@@ -1,0 +1,7 @@
+# rtc_module.c marks these IRAM_ATTR; the first is its rtc_isr.
+[mapping:blood_rtc_module]
+archive: libesp_hw_support.a
+entries:
+    rtc_module: blood_rtc_isr (noflash)
+    rtc_module: rtc_isr_noniram_disable (noflash)
+    rtc_module: rtc_isr_noniram_enable (noflash)
