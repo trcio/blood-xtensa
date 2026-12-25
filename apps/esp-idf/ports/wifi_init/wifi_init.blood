@@ -1,0 +1,339 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_wifi/src/wifi_init.c.
+
+/// Starting and stopping Espressif's Wi-Fi library with what it needs of IDF: every function `components/esp_wifi/src/wifi_init.c` exports on
+/// the ESP32, without roaming, neighbour networks or the timing of frames. The library calls some functions here for what the configuration leaves out: the last
+/// ones, which do nothing.
+namespace wifi_init;
+
+/// `wifi_init_config_t`, whose flags are 64 bits.
+priv const TX_BUFFER_KIND: u32 = 56
+priv const MERGES_FRAMES: u32 = 92
+priv const FEATURES: u32 = 120
+priv const CACHES_TX: u32 = 2
+
+/// `wifi_interface_t`, `ESP_PM_APB_FREQ_MAX`, `PM_MODE_LIGHT_SLEEP` and `PM_MODE_CPU_MAX`.
+priv const STATION: u32 = 0
+priv const ACCESS_POINT: u32 = 1
+priv const FAST_BUS: u32 = 1
+priv const SLEEPING: u32 = 0
+priv const FASTEST: u32 = 3
+
+/// `ESP_ERR_WIFI_NOT_INIT` and `ESP_ERR_WIFI_NOT_STOPPED`.
+priv const NOT_STARTED: i32 = 0x3001
+priv const NOT_STOPPED: i32 = 0x3003
+
+priv const HAS_POWER_MANAGEMENT: bool = sdkconfig.PM_ENABLE != 0
+priv const SLEEPS_FROM_RAM: bool = HAS_POWER_MANAGEMENT && sdkconfig.ESP_WIFI_SLP_IRAM_OPT != 0
+priv const HAS_RADIO: bool = sdkconfig.ESP_PHY_ENABLED != 0
+priv const SHARES_RADIO: bool = sdkconfig.SW_COEXIST_ENABLE != 0 || sdkconfig.EXTERNAL_COEX_ENABLE != 0
+
+priv extern service Data {
+    /// `s_wifi_inited`, and `s_wifi_modem_sleep_lock`.
+    @c_static("blood_wifi_is_started", init: [0]) fn is_started() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_wifi_lock", init: [0]) fn lock() -> std.ffi.MutPtr<u32>;
+    /// What `phy_init.c` calls when the clock Wi-Fi's time comes from has been off. C leaves out `static`.
+    @c_static("s_wifi_mac_time_update_cb", init: [0]) fn on_time() -> std.ffi.MutPtr<u32>;
+    /// `ESP_EVENT_DEFINE_BASE(WIFI_EVENT)`: an event base is the address of its name.
+    @c_static("WIFI_EVENT", init: ["blood_wifi_event_name"], const: true) fn event() -> std.ffi.Ptr<u32>;
+    @c_static("blood_wifi_event_name", init: [0x4946_4957, 0x4556_455F, 0x0000_544E], const: true) fn event_name() -> std.ffi.Ptr<u32>;
+    /// `s_set_default_wifi_log_level`, an `__attribute__((constructor))`.
+    @c_static("blood_wifi_set_log_levels_entry", init: ["blood_wifi_set_log_levels"], section: ".ctors") fn constructor() -> std.ffi.MutPtr<u32>;
+    @c_symbol("esp_wifi_internal_update_mac_time") fn update_time() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_wifi_internal_update_light_sleep_default_params") fn update_sleep() -> std.ffi.CFn<u64>;
+}
+
+/// Espressif's library.
+priv extern service Wifi {
+    fn start(settings: u32) -> i32 = "esp_wifi_init_internal";
+    fn stop() -> i32 = "esp_wifi_deinit_internal";
+    fn is_running() -> u8 = "esp_wifi_get_user_init_flag_internal";
+    fn connect() -> i32 = "esp_wifi_connect_internal";
+    fn disconnect() -> i32 = "esp_wifi_disconnect_internal";
+    fn on_receive(interface: u32, f: u32) -> i32 = "esp_wifi_internal_reg_rxcb";
+    fn set_log_level(level: u32) = "esp_wifi_internal_set_log_level";
+    fn set_least_awake(micros: u32) = "esp_wifi_set_sleep_min_active_time";
+    fn set_keep_alive(micros: u32) = "esp_wifi_set_keep_alive_time";
+    fn set_broadcast_wait(micros: u32) = "esp_wifi_set_sleep_wait_broadcast_data_time";
+}
+/// The parts of IDF that Wi-Fi's start and stop go through.
+priv extern service Around {
+    fn power_up() = "esp_wifi_power_domain_on";
+    fn power_down() = "esp_wifi_power_domain_off";
+    fn start_radio() = "esp_phy_modem_init";
+    fn stop_radio() = "esp_phy_modem_deinit";
+    fn start_supplicant() -> i32 = "esp_supplicant_init";
+    fn stop_supplicant() -> i32 = "esp_supplicant_deinit";
+    fn share_radio() -> i32 = "coex_init";
+    fn set_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn has_psram() -> bool = "esp_psram_is_initialized";
+}
+/// `CONFIG_PM_ENABLE`.
+priv extern service Power {
+    fn new_lock(kind: u32, arg: i32, name: std.ffi.CStr, out: u32) -> i32 = "esp_pm_lock_create";
+    fn delete_lock(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn hold(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn frequency(mode: u32) -> i32 = "esp_pm_impl_get_cpu_freq";
+    fn set_sleep(least: i32, most: i32) = "esp_wifi_internal_update_light_sleep_default_params";
+    fn on_change(f: u32) = "esp_pm_register_light_sleep_default_params_config_callback";
+    fn off_change() = "esp_pm_unregister_light_sleep_default_params_config_callback";
+}
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv const INFO: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO
+priv extern service Out {
+    fn setting(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, what: std.ffi.CStr, n: u32) = "esp_log_write";
+    fn code(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, code: i32) = "esp_log_write";
+}
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"wifi_init", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_init", text) }
+}
+@inline(always)
+priv fn warn(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { idf.Log.text(idf.WARN, c"wifi_init", if COLORS { c"\u{1b}[0;33mW (%lu) %s: %s\u{1b}[0m\n" } else { c"W (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_init", text) }
+}
+@inline(always)
+priv fn info(text: std.ffi.CStr) needs { idf.Log } {
+    if INFO { idf.Log.text(idf.INFO, c"wifi_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), c"wifi_init", text) }
+}
+@inline(always)
+priv fn setting(what: std.ffi.CStr, n: u32) needs { Out, idf.Log } {
+    if INFO { Out.setting(idf.INFO, c"wifi_init", if COLORS { c"\u{1b}[0;32mI (%lu) %s: %s: %d\u{1b}[0m\n" } else { c"I (%lu) %s: %s: %d\n" }, idf.Log.timestamp(), c"wifi_init", what, n) }
+}
+@inline(always)
+priv fn failed(format: std.ffi.CStr, colored: std.ffi.CStr, code: i32) needs { Out, idf.Log } {
+    if ERROR { Out.code(idf.ERROR, c"wifi_init", if COLORS { colored } else { format }, idf.Log.timestamp(), c"wifi_init", code) }
+}
+
+/// The library has a log of its own, which knows nothing of the app's level. Set before `main`, so that the app can still change it.
+@export("blood_wifi_set_log_levels")
+pub fn set_log_levels() {
+    provide { Around } {
+        Around.set_level(c"wifi", sdkconfig.LOG_DEFAULT_LEVEL)
+        Around.set_level(c"mesh", sdkconfig.LOG_DEFAULT_LEVEL)
+        Around.set_level(c"smartconfig", sdkconfig.LOG_DEFAULT_LEVEL)
+        Around.set_level(c"ESPNOW", sdkconfig.LOG_DEFAULT_LEVEL)
+    }
+}
+
+// The end.
+
+/// `wifi_deinit_internal`, which a start that failed goes through too.
+@inline(never)
+priv fn stop() -> i32 needs { std.Unsafe, Data, Wifi, Around, Power, Out, idf.Log } {
+    if Wifi.is_running() != 0 {
+        error(c"Wi-Fi not stop")
+        return NOT_STOPPED
+    }
+    if Wifi.on_receive(STATION, 0) != idf.OK || Wifi.on_receive(ACCESS_POINT, 0) != idf.OK { warn(c"Failed to unregister Rx callbacks") }
+    let _ = Around.stop_supplicant()
+    let code = Wifi.stop()
+    if code != idf.OK {
+        failed(c"E (%lu) %s: Failed to deinit Wi-Fi driver (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to deinit Wi-Fi driver (0x%x)\u{1b}[0m\n", code)
+        return code
+    }
+    if HAS_POWER_MANAGEMENT && lock() != 0 {
+        let _ = Power.delete_lock(lock())
+        idf.store(lock_at(), 0)
+    }
+    if HAS_RADIO { Around.power_down() }
+    if SLEEPS_FROM_RAM { Power.off_change() }
+    if HAS_RADIO { Around.stop_radio() }
+    idf.store(started_at(), 0)
+    idf.OK
+}
+@inline(always)
+priv fn started_at() -> u32 needs { Data } { Data.is_started().raw().to_u32() }
+@inline(always)
+priv fn lock_at() -> u32 needs { Data } { Data.lock().raw().to_u32() }
+@inline(always)
+priv fn lock() -> u32 needs { std.Unsafe, Data } { idf.load(lock_at()) }
+
+@export("esp_wifi_deinit")
+pub fn deinit() -> i32 { provide { std.Unsafe, Data, Wifi, Around, Power, Out, idf.Log } { if idf.load(started_at()) == 0 { NOT_STARTED } else { stop() } } }
+
+// The start.
+
+/// `esp_wifi_psram_check`.
+@inline(always)
+priv fn fits_psram(settings: u32) -> bool needs { std.Unsafe, Around, idf.Log } {
+    let caches = get(settings, FEATURES) & CACHES_TX != 0
+    if sdkconfig.SPIRAM_IGNORE_NOTFOUND != 0 && !Around.has_psram() {
+        if caches { warn(c"WiFi cache TX buffers should be disabled when initialize SPIRAM failed") }
+        if get(settings, TX_BUFFER_KIND) == 0 { warn(c"TX buffers type should be changed from static to dynamic when initialize SPIRAM failed") }
+        if sdkconfig.SPIRAM_TRY_ALLOCATE_WIFI_LWIP != 0 { warn(c"WiFi/LWIP prefer SPIRAM should be disabled when initialize SPIRAM failed") }
+        if get(settings, MERGES_FRAMES) != 0 { warn(c"WiFi AMSDU TX should be disabled when initialize SPIRAM failed") }
+    }
+    if caches && sdkconfig.ESP_WIFI_CACHE_TX_BUFFER_NUM == 0 {
+        error(c"Number of WiFi cache TX buffers should not equal 0 when enable SPIRAM")
+        return false
+    }
+    true
+}
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+
+/// `esp_wifi_config_info`.
+@inline(never)
+priv fn show_settings() needs { Out, idf.Log } {
+    if sdkconfig.ESP_WIFI_RX_BA_WIN != 0 { setting(c"rx ba win", sdkconfig.ESP_WIFI_RX_BA_WIN) }
+    if sdkconfig.ESP_NETIF_TCPIP_LWIP == 0 {
+        info(c"LWIP disabled")
+        return
+    }
+    setting(c"accept mbox", sdkconfig.LWIP_TCP_ACCEPTMBOX_SIZE)
+    setting(c"tcpip mbox", sdkconfig.LWIP_TCPIP_RECVMBOX_SIZE)
+    setting(c"udp mbox", sdkconfig.LWIP_UDP_RECVMBOX_SIZE)
+    setting(c"tcp mbox", sdkconfig.LWIP_TCP_RECVMBOX_SIZE)
+    setting(c"tcp tx win", sdkconfig.LWIP_TCP_SND_BUF_DEFAULT)
+    setting(c"tcp rx win", sdkconfig.LWIP_TCP_WND_DEFAULT)
+    setting(c"tcp mss", sdkconfig.LWIP_TCP_MSS)
+    if sdkconfig.SPIRAM_TRY_ALLOCATE_WIFI_LWIP != 0 { info(c"WiFi/LWIP prefer SPIRAM") }
+    if sdkconfig.ESP_WIFI_IRAM_OPT != 0 { info(c"WiFi IRAM OP enabled") }
+    if sdkconfig.ESP_WIFI_RX_IRAM_OPT != 0 { info(c"WiFi RX IRAM OP enabled") }
+    if sdkconfig.ESP_WIFI_SLP_IRAM_OPT != 0 { info(c"WiFi SLP IRAM OP enabled") }
+    if sdkconfig.LWIP_IRAM_OPTIMIZATION != 0 { info(c"LWIP IRAM OP enabled") }
+}
+
+/// What comes after the library has started: the radio, and what its keys are made with.
+@inline(always)
+priv fn start_rest() -> i32 needs { std.Unsafe, Data, Around, Power, Out, idf.Log } {
+    if HAS_RADIO { Around.start_radio() }
+    idf.store(Data.on_time().raw().to_u32(), Data.update_time().raw().to_u32())
+    if HAS_POWER_MANAGEMENT && lock() == 0 {
+        let code = Power.new_lock(FAST_BUS, 0, c"wifi", lock_at())
+        if code != idf.OK {
+            failed(c"E (%lu) %s: Failed to create pm lock (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to create pm lock (0x%x)\u{1b}[0m\n", code)
+            return code
+        }
+    }
+    let code = Around.start_supplicant()
+    if code != idf.OK { failed(c"E (%lu) %s: Failed to init supplicant (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to init supplicant (0x%x)\u{1b}[0m\n", code) }
+    code
+}
+
+@export("esp_wifi_init")
+pub fn init(settings: u32) -> i32 {
+    provide { std.Unsafe, Data, Wifi, Around, Power, Out, idf.Log } {
+        if idf.load(started_at()) != 0 { return idf.OK }
+        if sdkconfig.SPIRAM != 0 && !fits_psram(settings) { return idf.NOT_SUPPORTED }
+        if SLEEPS_FROM_RAM {
+            let least = Power.frequency(SLEEPING)
+            Power.set_sleep(least, Power.frequency(FASTEST))
+            Power.on_change(Data.update_sleep().raw().to_u32())
+        }
+        Wifi.set_least_awake(sdkconfig.ESP_WIFI_SLP_DEFAULT_MIN_ACTIVE_TIME * 1000)
+        Wifi.set_keep_alive(sdkconfig.ESP_WIFI_SLP_DEFAULT_MAX_ACTIVE_TIME * 1000000)
+        Wifi.set_broadcast_wait(sdkconfig.ESP_WIFI_SLP_DEFAULT_WAIT_BROADCAST_DATA_TIME * 1000)
+        if SHARES_RADIO { let _ = Around.share_radio() }
+        Wifi.set_log_level(sdkconfig.LOG_MAXIMUM_LEVEL)
+        if HAS_RADIO { Around.power_up() }
+        let code = Wifi.start(settings)
+        if code == idf.OK { code = start_rest() }
+        if code != idf.OK {
+            let stopped = stop()
+            if stopped != idf.OK { failed(c"E (%lu) %s: Failed to deinit Wi-Fi (0x%x)\n", c"\u{1b}[0;31mE (%lu) %s: Failed to deinit Wi-Fi (0x%x)\u{1b}[0m\n", stopped) }
+            return code
+        }
+        show_settings()
+        idf.store(started_at(), 1)
+        idf.OK
+    }
+}
+
+@export("esp_wifi_connect")
+pub fn connect() -> i32 { provide { Wifi } { Wifi.connect() } }
+@export("esp_wifi_disconnect")
+pub fn disconnect() -> i32 { provide { Wifi } { Wifi.disconnect() } }
+
+/// `CONFIG_PM_ENABLE`: keeps the bus fast while the radio is on. IDF's `linker.lf` puts both in IRAM.
+@export("wifi_apb80m_request")
+pub fn hold_bus() {
+    provide { std.Unsafe, Data, Power, idf.Libc } {
+        idf.check(lock() != 0, c"wifi_init.c", 507, c"wifi_apb80m_request", c"s_wifi_modem_sleep_lock")
+        let _ = Power.hold(lock())
+    }
+}
+@export("wifi_apb80m_release")
+pub fn release_bus() {
+    provide { std.Unsafe, Data, Power, idf.Libc } {
+        idf.check(lock() != 0, c"wifi_init.c", 513, c"wifi_apb80m_release", c"s_wifi_modem_sleep_lock")
+        let _ = Power.release(lock())
+    }
+}
+
+// What the library finds in place of the parts it has only weak names for. C's take arguments, which none looks at.
+
+@export("ieee80211_ftm_attach")
+pub fn no_ftm_attach() -> i32 { 0 }
+@export("ftm_initiator_cleanup")
+pub fn no_ftm_cleanup() {}
+
+/// Without `CONFIG_ESP_WIFI_SOFTAP_SUPPORT`.
+@export("net80211_softap_funcs_init")
+pub fn no_softap_init() {}
+@export("ieee80211_ap_try_sa_query")
+pub fn no_sa_query() -> u32 { 0 }
+@export("ieee80211_ap_sa_query_timeout")
+pub fn no_sa_query_timeout() -> u32 { 0 }
+@export("add_mic_ie_bip")
+pub fn no_mic_ie() -> i32 { 0 }
+@export("ieee80211_free_beacon_eb")
+pub fn no_beacon_to_free() {}
+@export("ieee80211_pwrsave")
+pub fn no_power_save() -> i32 { 0 }
+@export("cnx_node_remove")
+pub fn no_node_to_remove() {}
+@export("ieee80211_set_tim")
+pub fn no_tim() -> i32 { 0 }
+@export("ieee80211_is_bufferable_mmpdu")
+pub fn no_bufferable_frame() -> u32 { 0 }
+@export("cnx_node_leave")
+pub fn no_node_to_leave() {}
+@export("ieee80211_beacon_construct")
+pub fn no_beacon() {}
+@export("ieee80211_assoc_resp_construct")
+pub fn no_association_response() -> u32 { 0 }
+@export("ieee80211_alloc_proberesp")
+pub fn no_probe_response() -> u32 { 0 }
+@export("hostap_query_mac_in_list")
+pub fn no_mac_in_list() -> u32 { 0 }
+@export("hostap_add_in_mac_list")
+pub fn no_mac_to_add() -> i32 { 0 }
+@export("hostap_del_mac_info_from_list")
+pub fn no_mac_to_remove() -> i32 { 0 }
+@export("create_new_bss_for_sa_query_failed_sta")
+pub fn no_new_station() {}
+
+/// Neighbour networks.
+@export("nan_start")
+pub fn no_nan_start() -> i32 { 0 }
+@export("nan_stop")
+pub fn no_nan_stop() -> i32 { 0 }
+@export("nan_input")
+pub fn no_nan_input() -> i32 { 0 }
+@export("nan_sm_handle_event")
+pub fn no_nan_event() {}
+@export("wifi_create_nan")
+pub fn no_nan() -> i32 { 0 }
+@export("wifi_nan_set_config_local")
+pub fn no_nan_settings() -> i32 { 0 }
+@export("nan_dp_post_tx")
+pub fn no_nan_sent() -> i32 { 0 }
+@export("nan_dp_delete_peer")
+pub fn no_nan_peer() {}
+@export("nan_dp_search_node")
+pub fn no_nan_node() -> u32 { 0 }
+@export("nan_ndp_resp_timeout_process")
+pub fn no_nan_timeout() {}
+
+/// Without `CONFIG_ESP_WIFI_SLP_SAMPLE_BEACON_FEATURE`.
+@export("pm_beacon_offset_funcs_init")
+pub fn no_beacon_offsets() {}
+
+pub fn root() {}
