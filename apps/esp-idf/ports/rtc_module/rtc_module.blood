@@ -21,7 +21,8 @@ priv const FLAG_IRAM: u32 = 1 << 10
 priv const CAP_INTERNAL: u32 = 1 << 11
 priv const WITHOUT_CACHE: u32 = 1
 
-/// A handler, `rtc_isr_handler_t`: the interrupts it takes, its function and argument, its flags and the next one.
+/// A handler, `rtc_isr_handler_t`: the interrupts it takes, its function and argument, its flags and the next one. C asks for
+/// internal memory and no more, which may be instruction RAM: that is read and written by whole words only.
 priv const MASK: u32 = 0
 priv const FUNCTION: u32 = 4
 priv const ARGUMENT: u32 = 8
@@ -65,18 +66,18 @@ priv fn set(field: u32, value: u32) needs { std.Unsafe, Data } { idf.store(mux()
 @overflow(wrap)
 pub fn isr(arg: u32) {
     let _ = arg
-    provide { std.Unsafe, Data, idf.Rtos } {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Words } {
         let pending = idf.reg_read(PENDING)
         idf.enter(mux())
         let at = get(LIST)
         while at != 0 {
-            if idf.load(at + MASK) & pending != 0 {
+            if idf.word_at(at, MASK) & pending != 0 {
                 idf.exit(mux())
-                let handler = idf.load(at + FUNCTION)
-                provide { Handler } { if handler != 0 { Handler.call(handler.to_u64(), idf.load(at + ARGUMENT)) } }
+                let handler = idf.word_at(at, FUNCTION)
+                provide { Handler } { if handler != 0 { Handler.call(handler.to_u64(), idf.word_at(at, ARGUMENT)) } }
                 idf.enter(mux())
             }
-            at = idf.load(at + NEXT)
+            at = idf.word_at(at, NEXT)
         }
         idf.exit(mux())
         idf.reg_write(CLEAR, pending)
@@ -103,18 +104,18 @@ priv fn handle() -> u32 needs { Data } { mux() + HANDLE }
 @export("rtc_isr_register")
 @overflow(wrap)
 pub fn register(function: u32, arg: u32, mask: u32, flags: u32) -> i32 {
-    provide { std.Unsafe, Data, Os, idf.Rtos } {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Words } {
         let code = install()
         if code != idf.OK { return code }
         let at = Os.malloc(HANDLER_BYTES, CAP_INTERNAL)
         if at == 0 { return idf.NO_MEM }
-        idf.store(at + FUNCTION, function)
-        idf.store(at + ARGUMENT, arg)
-        idf.store(at + MASK, mask)
-        idf.store(at + FLAGS, flags)
+        idf.set_word_at(at, FUNCTION, function)
+        idf.set_word_at(at, ARGUMENT, arg)
+        idf.set_word_at(at, MASK, mask)
+        idf.set_word_at(at, FLAGS, flags)
         idf.enter_from_task(mux())
         set(ALLOWED, if flags & WITHOUT_CACHE != 0 { get(ALLOWED) | mask } else { get(ALLOWED) & ~mask })
-        idf.store(at + NEXT, get(LIST))
+        idf.set_word_at(at, NEXT, get(LIST))
         set(LIST, at)
         idf.exit_from_task(mux())
         idf.OK
@@ -124,16 +125,16 @@ pub fn register(function: u32, arg: u32, mask: u32, flags: u32) -> i32 {
 @export("rtc_isr_deregister")
 @overflow(wrap)
 pub fn deregister(function: u32, arg: u32) -> i32 {
-    provide { std.Unsafe, Data, idf.Rtos, idf.Libc } {
+    provide { std.Unsafe, Data, idf.Rtos, idf.Libc, idf.Words } {
         let code = idf.INVALID_STATE
         idf.enter_from_task(mux())
         // The word that leads to the handler looked at: the list's head, or the `next` of the one before.
         let link = mux() + LIST
-        while idf.load(link) != 0 {
-            let at = idf.load(link)
-            if idf.load(at + FUNCTION) == function && idf.load(at + ARGUMENT) == arg {
-                idf.store(link, idf.load(at + NEXT))
-                if idf.load(at + FLAGS) & WITHOUT_CACHE != 0 { set(ALLOWED, get(ALLOWED) & ~idf.load(at + MASK)) }
+        while idf.word(link) != 0 {
+            let at = idf.word(link)
+            if idf.word_at(at, FUNCTION) == function && idf.word_at(at, ARGUMENT) == arg {
+                idf.set_word(link, idf.word_at(at, NEXT))
+                if idf.word_at(at, FLAGS) & WITHOUT_CACHE != 0 { set(ALLOWED, get(ALLOWED) & ~idf.word_at(at, MASK)) }
                 idf.Libc.free(at)
                 code = idf.OK
                 break
