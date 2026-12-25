@@ -1,0 +1,2 @@
+# Built for speed, as firmware that ships is.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
