@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/port/esp32/rtc_time.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "rtc_time", entry: "rtc_time.root", ffi: Ffi { symbols: ["*", "@asm"] } }

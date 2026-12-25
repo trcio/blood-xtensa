@@ -1,0 +1,245 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/rtc_time.c, with parts of
+// components/hal/esp32/include/hal/clk_tree_ll.h, rtc_cntl_ll.h and timer_ll.h.
+
+/// Measuring the slow clocks against the crystal, and the RTC's own count of time: every function
+/// `components/esp_hw_support/port/esp32/rtc_time.c` exports, and its constructor. Light sleep, start-up and changes of
+/// the CPU's frequency come through here, some without the flash cache: IDF's own `linker.lf` puts the whole file's code in
+/// IRAM.
+///
+/// Timer group 0 counts the crystal's cycles during a number of the slow clock's.
+namespace rtc_time;
+
+/// `RTC_CNTL_CLK_CONF_REG`: what runs, by bits that keep the RC oscillator and its divided clock off, and those that lead
+/// a clock to the digital part. The slow clock's source is in the top two.
+priv const CLOCKS: u32 = 0x3FF4_8070
+priv const RC_FAST_OFF: u32 = 1 << 6
+priv const D256_OFF: u32 = 1 << 7
+priv const XTAL32K_OUT: u32 = 1 << 8
+priv const D256_OUT: u32 = 1 << 9
+
+/// `TIMG_RTCCALICFG_REG(0)`: which clock, how many cycles, and starting; the result is in the top 25 bits of the next.
+priv const MEASURE: u32 = 0x3FF5_F068
+priv const RESULT: u32 = 0x3FF5_F06C
+priv const CYCLING: u32 = 1 << 12
+priv const SOURCE: u32 = 3 << 13
+priv const READY: u32 = 1 << 15
+priv const CYCLES: u32 = 0x7FFF << 16
+priv const START: u32 = 1 << 31
+priv const MOST_COUNTED: u32 = 0x1FF_FFFF
+
+/// `rtc_cal_sel_t`, and the same three clocks as the slow clock's source.
+priv const RTC_MUX: u32 = 0
+priv const D256: u32 = 1
+priv const XTAL32K: u32 = 2
+priv const FROM_XTAL32K: u32 = 1
+priv const FROM_D256: u32 = 2
+
+priv const MHZ: u32 = 1_000_000
+priv const RC_SLOW_HZ: u32 = 150_000
+priv const D256_HZ: u32 = 33_203
+priv const XTAL32K_HZ: u32 = 32_768
+/// The fraction bits of a period in microseconds.
+priv const FRACTION: u32 = 19
+
+/// `RTC_CNTL_TIME_UPDATE_REG`, `_TIME0_REG`, `_TIME1_REG` and `_INT_CLR_REG`.
+priv const TIME_UPDATE: u32 = 0x3FF4_800C
+priv const TIME_LOW: u32 = 0x3FF4_8010
+priv const TIME_HIGH: u32 = 0x3FF4_8014
+priv const INT_CLEAR: u32 = 0x3FF4_8048
+priv const UPDATE: u32 = 1 << 31
+priv const VALID: u32 = 1 << 30
+priv const VALID_INT: u32 = 1 << 4
+
+/// `PERIPH_TIMG0_MODULE`, its bit, the clock and reset registers and the group's `wdtconfig0`.
+priv const MODULE: u32 = 8
+priv const GROUP_BIT: u32 = 1 << 13
+priv const MODULE_CLOCKS: u32 = 0x3FF0_00C0
+priv const MODULE_RESETS: u32 = 0x3FF0_00C4
+priv const WATCHDOG_CONFIG: u32 = 0x3FF5_F048
+priv const FLASH_BOOT: u32 = 1 << 14
+
+priv extern service Chip {
+    /// `__attribute__((constructor))`.
+    @c_static("blood_rtc_time_constructor", init: ["blood_rtc_time_start"], section: ".ctors") fn constructor() -> std.ffi.MutPtr<u32>;
+    fn delay(us: u32) = "esp_rom_delay_us";
+    fn rc_fast_enable(on: bool, d256: bool) = "rtc_clk_8m_enable";
+    fn slow_source() -> u32 = "rtc_clk_slow_src_get";
+    fn crystal_mhz() -> u32 = "rtc_clk_xtal_freq_get";
+    fn acquire(module: u32) -> u8 = "periph_rcc_acquire_enter";
+    fn acquired(module: u32, users: u8) = "periph_rcc_acquire_exit";
+    fn print(text: std.ffi.CStr) = "esp_rom_printf";
+}
+
+/// 64-bit division by the function gcc's `/` calls, which is in the ROM: these run without flash.
+priv extern service Wide {
+    fn divide(a: u64, b: u64) -> u64 = "__udivdi3";
+    fn remainder(a: u64, b: u64) -> u64 = "__umoddi3";
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"rtc_time.c", line, func, expr) }
+
+/// `rtc_clk_cal_internal`: the crystal's cycles during `cycles` of `clock`, 0 when that clock doesn't run. A clock that
+/// was off is on for the measurement only.
+@inline(never) @overflow(wrap)
+priv fn count(clock: u32, cycles: u32) -> u32 needs { std.Unsafe, Chip, Wide, idf.Libc, idf.Log, idf.Early } {
+    check(cycles < 32767, 39, c"rtc_clk_cal_internal", c"slowclk_cycles < 32767")
+    let before = idf.reg_read(CLOCKS)
+    if clock == XTAL32K && before & XTAL32K_OUT == 0 { idf.reg_set(CLOCKS, XTAL32K_OUT) }
+    let rc_fast_was_on = idf.reg_read(CLOCKS) & RC_FAST_OFF == 0
+    let d256_was_on = idf.reg_read(CLOCKS) & D256_OFF == 0
+    if clock == D256 {
+        Chip.rc_fast_enable(true, true)
+        idf.reg_set(CLOCKS, D256_OUT)
+    }
+    idf.reg_field(MEASURE, SOURCE, clock << 13)
+    idf.reg_clear(MEASURE, CYCLING)
+    idf.reg_field(MEASURE, CYCLES, cycles << 16)
+    // How long it should take, by the clock's nominal frequency.
+    let source = Chip.slow_source()
+    let hertz = if clock == XTAL32K || clock == RTC_MUX && source == FROM_XTAL32K {
+        XTAL32K_HZ
+    } else if clock == D256 || clock == RTC_MUX && source == FROM_D256 {
+        D256_HZ
+    } else {
+        RC_SLOW_HZ
+    }
+    let us = Wide.divide(cycles.to_u64() * MHZ.to_u64(), hertz.to_u64()).to_u32()
+    // The counter has 25 bits. A crystal not known yet is taken for the fastest, 40 MHz.
+    let mhz = Chip.crystal_mhz()
+    if mhz == 0 { mhz = 40 }
+    if us >= MOST_COUNTED / mhz {
+        idf.early_error(c"rtc_time", c"slowclk_cycles value too large, possible overflow")
+        return 0
+    }
+    idf.reg_clear(MEASURE, START)
+    idf.reg_set(MEASURE, START)
+    Chip.delay(us)
+    let left = us
+    while idf.reg_read(MEASURE) & READY == 0 && left.to_i32() > 0 {
+        left -= 1
+        Chip.delay(1)
+    }
+    if clock == XTAL32K && before & XTAL32K_OUT == 0 { idf.reg_clear(CLOCKS, XTAL32K_OUT) }
+    if clock == D256 {
+        idf.reg_clear(CLOCKS, D256_OUT)
+        Chip.rc_fast_enable(rc_fast_was_on, d256_was_on)
+    }
+    if left == 0 { 0 } else { idf.reg_read(RESULT) >> 7 }
+}
+
+/// How many of the crystal's cycles one of `clock`'s takes, with 19 bits of fraction.
+@export("rtc_clk_cal_ratio")
+@overflow(wrap)
+pub fn ratio(clock: u32, cycles: u32) -> u32 {
+    provide { std.Unsafe, Chip, Wide, idf.Libc, idf.Log, idf.Early } {
+        check(cycles != 0, 115, c"rtc_clk_cal_ratio", c"slowclk_cycles")
+        Wide.divide(count(clock, cycles).to_u64() << FRACTION, cycles.to_u64()).to_u32()
+    }
+}
+
+/// The period of `clock` in microseconds, with 19 bits of fraction. A crystal of 32 kHz more than 5 in 10000 off is as good
+/// as none: 0.
+@export("rtc_clk_cal")
+@overflow(wrap)
+pub fn measure(clock: u32, cycles: u32) -> u32 {
+    provide { std.Unsafe, Chip, Wide, idf.Libc, idf.Log, idf.Early } {
+        check(cycles != 0, 131, c"rtc_clk_cal", c"slowclk_cycles")
+        let mhz = Chip.crystal_mhz()
+        let counted = count(clock, cycles).to_u64()
+        if clock == XTAL32K {
+            let expected = mhz.to_u64() * 1_000_000 * cycles.to_u64() >> 15
+            let most_off = Wide.divide(expected, 2000)
+            if counted < expected - most_off || counted > expected + most_off { return 0 }
+        }
+        let divider = mhz.to_u64() * cycles.to_u64()
+        Wide.divide((counted << FRACTION) + (divider >> 1) - 1, divider).to_u32()
+    }
+}
+
+@export("rtc_time_us_to_slowclk")
+@overflow(wrap)
+pub fn from_us(us: u64, period: u32) -> u64 {
+    provide { Wide, idf.Libc } {
+        check(period != 0, 147, c"rtc_time_us_to_slowclk", c"period")
+        let by = period.to_u64()
+        if us >> 64 - FRACTION != 0 {
+            return (Wide.divide(us, by) << FRACTION) + Wide.divide(Wide.remainder(us, by) << FRACTION, by)
+        }
+        Wide.divide(us << FRACTION, by)
+    }
+}
+
+@export("rtc_time_slowclk_to_us")
+@overflow(wrap)
+pub fn to_us(ticks: u64, period: u32) -> u64 { ticks * period.to_u64() >> FRACTION }
+
+/// The slow clock's cycles since power-on. The RTC hands them over at the clock's next edge.
+@export("rtc_time_get")
+@overflow(wrap)
+pub fn time() -> u64 {
+    provide { std.Unsafe, Chip } {
+        idf.reg_set(TIME_UPDATE, UPDATE)
+        let attempts: u32 = 1000
+        while idf.reg_read(TIME_UPDATE) & VALID == 0 {
+            Chip.delay(1)
+            if attempts != 0 {
+                attempts -= 1
+                if attempts == 0 && idf.reg_read(CLOCKS) & XTAL32K_OUT != 0 { Chip.print(c"32KHz xtal has been stopped\n") }
+            }
+        }
+        idf.reg_set(INT_CLEAR, VALID_INT)
+        let low = idf.reg_read(TIME_LOW)
+        low.to_u64() | idf.reg_read(TIME_HIGH).to_u64() << 32
+    }
+}
+
+/// Waits for the slow clock's next edge, by measuring none of its cycles.
+@export("rtc_clk_wait_for_slow_cycle")
+@overflow(wrap)
+pub fn wait_for_cycle() {
+    provide { std.Unsafe, Chip, idf.Log, idf.Early } {
+        idf.reg_clear(MEASURE, CYCLING | START)
+        idf.reg_clear(MEASURE, READY)
+        idf.reg_field(MEASURE, SOURCE, RTC_MUX)
+        idf.reg_field(MEASURE, CYCLES, 0)
+        idf.reg_set(MEASURE, START)
+        Chip.delay(1)
+        let attempts: u32 = 1000
+        while idf.reg_read(MEASURE) & READY == 0 {
+            Chip.delay(1)
+            if attempts != 0 {
+                attempts -= 1
+                if attempts == 0 && idf.reg_read(CLOCKS) & XTAL32K_OUT != 0 { idf.early_error(c"rtc_time", c"32kHz xtal has been stopped") }
+            }
+        }
+    }
+}
+
+/// A frequency in hertz from a period, and the other way round, which is `rtc_clk_freq_to_period`.
+@export("rtc_clk_freq_cal")
+@overflow(wrap)
+pub fn frequency(period: u32) -> u32 {
+    provide { Wide } { if period == 0 { 0 } else { Wide.divide(MHZ.to_u64() << FRACTION, period.to_u64()).to_u32() } }
+}
+
+/// Timer group 0 has to run before anything is measured.
+@export("blood_rtc_time_start")
+pub fn start() {
+    provide { std.Unsafe, Chip, idf.Dport } {
+        let users = Chip.acquire(MODULE)
+        if users == 0 {
+            idf.dport_set(MODULE_CLOCKS, GROUP_BIT)
+            idf.reg_write(MODULE_RESETS, GROUP_BIT)
+            idf.reg_write(MODULE_RESETS, 0)
+            idf.reg_clear(WATCHDOG_CONFIG, FLASH_BOOT)
+        }
+        Chip.acquired(MODULE, users)
+    }
+}
+
+pub fn root() {}
