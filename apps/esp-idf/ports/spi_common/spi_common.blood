@@ -1,0 +1,683 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_spi/src/gpspi/spi_common.c, with parts of
+// components/hal/esp32/include/hal/spi_ll.h.
+
+/// What the SPI master and slave drivers share: every function
+/// `components/esp_driver_spi/src/gpspi/spi_common.c` exports on the ESP32. It sets up a bus's pads and its
+/// place on the one SPI DMA's two channels, links the DMA's descriptors, and holds one channel's reset back
+/// while the other is busy, since the chip can reset only both.
+///
+/// A bus's context is this file's own but for `spi_bus_attr_t` inside it, and `spi_dma_ctx_t` is C's:
+/// `layout.c` holds gcc to the offsets below.
+namespace spi_common;
+
+/// The context of a bus. C's has a mutex too, for a register backup the ESP32 lacks.
+priv const HOST: u32 = 0
+priv const DESTROY: u32 = 4
+priv const DESTROY_ARG: u32 = 8
+priv const DMA: u32 = 12
+priv const ATTR: u32 = 16
+priv const BYTES: u32 = ATTR + 76 + 4 * sdkconfig.PM_ENABLE
+
+/// `spi_bus_attr_t`, which starts with the caller's `spi_bus_config_t`.
+priv const ATTR_FLAGS: u32 = ATTR + 56
+priv const ATTR_MAX_BYTES: u32 = ATTR + 60
+priv const ATTR_HAS_DMA: u32 = ATTR + 64
+priv const ATTR_ALIGNMENT: u32 = ATTR + 68
+priv const ATTR_LOCK: u32 = ATTR + 72
+priv const ATTR_PM_LOCK: u32 = ATTR + 76
+
+/// `spi_bus_config_t`: five pads, four the ESP32 has no use for, then the rest. A pad below 0 is none.
+priv const MOSI: u32 = 0
+priv const MISO: u32 = 4
+priv const SCLK: u32 = 8
+priv const WP: u32 = 12
+priv const HD: u32 = 16
+priv const IDLE_LEVEL: u32 = 36
+priv const MAX_BYTES: u32 = 40
+priv const FLAGS: u32 = 44
+priv const INTR_FLAGS: u32 = 52
+priv const CONFIG_BYTES: u32 = 56
+
+/// `spi_dma_ctx_t`: two handles of the same channel, each a host, a direction and a channel, then the
+/// descriptors for each direction.
+priv const TX_HOST: u32 = 0
+priv const TX_DIRECTION: u32 = 4
+priv const TX_CHANNEL: u32 = 8
+priv const RX_HOST: u32 = 12
+priv const RX_DIRECTION: u32 = 16
+priv const RX_CHANNEL: u32 = 20
+priv const DESCRIPTORS: u32 = 24
+priv const TX_DESCRIPTORS: u32 = 28
+priv const RX_DESCRIPTORS: u32 = 32
+priv const DMA_BYTES: u32 = 36
+
+/// `dma_descriptor_t`: the size of its buffer, the bytes in it, whether it is the last and who has it, in the
+/// first word.
+priv const DESC_BUFFER: u32 = 4
+priv const DESC_NEXT: u32 = 8
+priv const DESC_BYTES: u32 = 12
+priv const DESC_LENGTH: u32 = 0x00FF_F000
+priv const DESC_RESERVED: u32 = 0x3F00_0000
+priv const DESC_LAST: u32 = 1 << 30
+priv const DESC_HARDWARE: u32 = 1 << 31
+/// The most one descriptor covers, on a word boundary.
+priv const DESC_MOST: u32 = 4092
+
+/// `spi_signal_conn_t`: bytes, then the pads' function.
+priv const SIGNAL_BYTES: u32 = 32
+priv const CS_OUT: u32 = 10
+priv const CS_IN: u32 = 13
+priv const CS_PAD: u32 = 21
+priv const IRQ: u32 = 22
+priv const IRQ_DMA: u32 = 23
+priv const PAD_FUNC: u32 = 24
+
+/// `SPICOMMON_BUSFLAG_*`.
+priv const MASTER: u32 = 1
+priv const IOMUX_PINS: u32 = 1 << 1
+priv const GPIO_PINS: u32 = 1 << 2
+priv const HAS_SCLK: u32 = 1 << 3
+priv const HAS_MISO: u32 = 1 << 4
+priv const HAS_MOSI: u32 = 1 << 5
+priv const DUAL: u32 = 1 << 6
+priv const HAS_WPHD: u32 = 1 << 7
+priv const SLEEP_ALLOWS_OFF: u32 = 1 << 9
+
+priv const HOSTS: u32 = 3
+priv const DMA_CHANNELS: u32 = 2
+/// `spi_dma_chan_t`: none, one of the two, or whichever is free.
+priv const NO_DMA: u32 = 0
+priv const ANY_DMA: u32 = 3
+/// `SOC_SPI_MAXIMUM_BUFFER_SIZE`: what a transaction without DMA can carry.
+priv const NO_DMA_MOST: u32 = 64
+priv const CS_LINES: u32 = 3
+
+/// Above priority 3, edge-triggered, or disabled: what a bus may not ask of its interrupt.
+priv const INTR_REFUSED: u32 = 0xF0 | 1 << 9 | 1 << 11
+priv const INTR_IRAM: u32 = 1 << 10
+
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+priv const CLOCK_SPI_DMA: u32 = 1 << 22
+/// Which DMA channel each host has, two bits for each.
+priv const DMA_SELECT: u32 = 0x3FF0_05A8
+
+/// The matrix's inputs, a word for each signal: bit 7 says it goes through the matrix.
+priv const MATRIX_IN: u32 = 0x3FF4_4130
+priv const THROUGH_MATRIX: u32 = 1 << 7
+priv const VALID_PADS: u64 = 0xFF_0EFF_FFFF
+priv const VALID_OUTPUT: u64 = 0x03_0EFF_FFFF
+priv const FUNC_GPIO: u32 = 2
+priv const PAD_INPUT: u32 = 1
+priv const PAD_BOTH: u32 = 3
+
+priv const PM_APB_FREQ_MAX: u32 = 1
+priv const CAP_SPIRAM: u32 = 1 << 10
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA`.
+priv const CAPS_DMA: u32 = 0x808
+priv const CAPS: u32 = if sdkconfig.SPI_MASTER_ISR_IN_IRAM != 0 || sdkconfig.SPI_SLAVE_ISR_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+
+/// The workaround's state: which channels are busy, whose numbers, 1 and 2, are a bit each, the one a reset waits for, 0 when none does, and what to
+/// call after that.
+priv const BUSY: u32 = 0
+priv const WAITS_FOR: u32 = 4
+priv const RESUME: u32 = 8
+priv const RESUME_ARG: u32 = 12
+
+priv extern service Data {
+    /// SPI1's, the bus of the flash, is here from the start, with 64 as its `max_transfer_sz`.
+    @c_static("blood_spi_main_bus", init: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0, 0]) fn main_bus() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_spi_buses", init: ["blood_spi_main_bus", 0, 0]) fn buses() -> std.ffi.MutPtr<u32>;
+    /// A bit for each DMA channel taken.
+    @c_static("blood_spi_dma_taken", init: [0]) fn dma_taken() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_spi_dma_mux", init: [0xB33FFFFF, 0]) fn dma_mux() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_spi_reset", init: [0; 4]) fn reset() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_spi_reset_mux", init: [0xB33FFFFF, 0]) fn reset_mux() -> std.ffi.MutPtr<u32>;
+    @c_symbol("spi_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+}
+
+priv extern service Driver {
+    fn claim(host: u32, name: std.ffi.CStr) -> bool = "spicommon_periph_claim";
+    fn unclaim(host: u32) -> bool = "spicommon_periph_free";
+    fn init_lock(out: u32, mut config: LockConfig) -> i32 = "spi_bus_init_lock";
+    fn deinit_lock(lock: u32) = "spi_bus_deinit_lock";
+    fn burst(host: u32, direction: u32, channel: u32, data: bool, descriptors: bool) = "spi_dma_enable_burst";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    /// `DPORT_READ_PERI_REG` with both cores running.
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn aligned_calloc(alignment: u32, n: u32, bytes: u32, caps: u32) -> u32 = "heap_caps_aligned_calloc";
+    fn pm_create(kind: u32, arg: i32, name: std.ffi.CStr, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+}
+
+/// The exports this file calls itself, by their C names.
+priv extern service Own {
+    fn dma_alloc(host: u32, channel: u32, out: u32) -> i32 = "spicommon_dma_chan_alloc";
+    fn dma_free(dma: u32) -> i32 = "spicommon_dma_chan_free";
+    fn descriptors_alloc(dma: u32, most: i32, out: u32) -> i32 = "spicommon_dma_desc_alloc";
+    fn init_io(host: u32, config: u32, flags: u32, out: u32) -> i32 = "spicommon_bus_initialize_io";
+}
+
+priv extern service Pads {
+    fn iomux_in(pad: u32, signal: u32) = "gpio_iomux_in";
+    fn iomux_out(pad: u32, func: u32, inverted: bool) = "gpio_iomux_out";
+    fn set_direction(pad: u32, mode: u32) -> i32 = "gpio_set_direction";
+    fn func_sel(pad: u32, func: u32) -> i32 = "gpio_func_sel";
+    fn reset(pad: u32) -> i32 = "gpio_reset_pin";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+    fn connect_out(pad: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+}
+
+priv extern service Callback {
+    @indirect fn destroy(function: u64, arg: u32) -> i32;
+    @indirect fn resume(function: u64, arg: u32);
+}
+
+/// `spi_bus_lock_config_t`.
+@repr(C) @derive(Copy)
+pub struct LockConfig { host: u32, cs_lines: u32 }
+
+priv const TAG: std.ffi.CStr = c"spi"
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+/// `assert(ok)`, on the lines `spi_common.c` has it.
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"spi_common.c", line, func, expr) }
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+/// Where the host's context is kept, and the context, or 0 without one.
+@inline(always) @overflow(wrap)
+priv fn bus_at(host: u32) -> u32 needs { Data } { Data.buses().raw().to_u32() + 4 * host }
+@inline(always)
+priv fn bus(host: u32) -> u32 needs { std.Unsafe, Data } { idf.load(bus_at(host)) }
+
+/// One of the bytes `spi_periph_signal` has for a host, and the function its own pads have in the IO mux.
+@inline @overflow(wrap)
+priv fn signal(host: u32, field: u32) -> u32 needs { std.Unsafe, Data } { idf.load_u8(Data.signals().raw().to_u32() + SIGNAL_BYTES * host + field) }
+@inline @overflow(wrap)
+priv fn pad_func(host: u32) -> u32 needs { std.Unsafe, Data } { idf.load(Data.signals().raw().to_u32() + SIGNAL_BYTES * host + PAD_FUNC) }
+
+/// Where a line's output and input signals and its own pad are in there. `line` is the pad's offset in
+/// `spi_bus_config_t`, so each constant has a digit for MOSI, MISO, SCLK, WP and HD, from the right.
+@inline(always)
+priv fn out_field(line: u32) -> u32 { 0x5_4032 >> line & 15 }
+@inline(always)
+priv fn in_field(line: u32) -> u32 { 0x9_8176 >> line & 15 }
+@inline(always) @overflow(wrap)
+priv fn pad_field(line: u32) -> u32 { 16 + (0x4_3021 >> line & 15) }
+
+/// Whether a pad is given at all, and whether it can be one, or an output.
+@inline(always)
+priv fn given(pad: u32) -> bool { pad < 0x8000_0000 }
+@inline(always)
+priv fn valid(pad: u32) -> bool { pad < 40 && VALID_PADS >> pad.to_u64() & 1 != 0 }
+@inline(always)
+priv fn valid_output(pad: u32) -> bool { pad < 40 && VALID_OUTPUT >> pad.to_u64() & 1 != 0 }
+
+@inline(always)
+priv fn dport_get(at: u32) -> u32 needs { std.Unsafe, Driver } { if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(at) } else { Driver.dport_read(at) } }
+/// `spi_dma_ll_reset_register` inside `PERIPH_RCC_ATOMIC`: resets both channels. In line, for IRAM.
+@inline(always)
+priv fn reset_dma() needs { std.Unsafe, Driver } {
+    Driver.rcc_enter()
+    idf.reg_write(CLOCK_RESET, dport_get(CLOCK_RESET) | CLOCK_SPI_DMA)
+    idf.reg_write(CLOCK_RESET, dport_get(CLOCK_RESET) & ~CLOCK_SPI_DMA)
+    Driver.rcc_exit()
+}
+priv fn dma_clock(on: bool) needs { std.Unsafe, Driver } {
+    Driver.rcc_enter()
+    idf.reg_write(CLOCK_ENABLE, dport_get(CLOCK_ENABLE) & ~CLOCK_SPI_DMA | (if on { CLOCK_SPI_DMA } else { 0 }))
+    Driver.rcc_exit()
+}
+
+@export("spicommon_irqsource_for_host")
+pub fn irqsource_for_host(host: u32) -> u32 { provide { std.Unsafe, Data } { signal(host, IRQ) } }
+
+@export("spicommon_irqdma_source_for_host")
+pub fn irqdma_source_for_host(host: u32) -> u32 { provide { std.Unsafe, Data } { signal(host, IRQ_DMA) } }
+
+/// Takes a DMA channel unless it is taken. As in C, taking one resets the other as well.
+priv fn claim_dma(channel: u32) -> bool needs { std.Unsafe, Data, Driver, idf.Rtos } {
+    let mux = Data.dma_mux().raw().to_u32()
+    let taken = Data.dma_taken().raw().to_u32()
+    let bit = 1u32 << (channel & 31)
+    idf.enter_from_task(mux)
+    let free = idf.load(taken) & bit == 0
+    if free {
+        idf.store(taken, idf.load(taken) | bit)
+        dma_clock(true)
+        reset_dma()
+    }
+    idf.exit_from_task(mux)
+    free
+}
+
+@export("spicommon_dma_chan_alloc")
+@overflow(wrap)
+pub fn dma_chan_alloc(host: u32, wanted: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc, idf.Log } {
+        check(host < HOSTS, 271, c"spicommon_dma_chan_alloc", c"is_valid_host(host_id)")
+        check(wanted != NO_DMA && wanted <= ANY_DMA, 273, c"spicommon_dma_chan_alloc", c"dma_chan > SPI_DMA_DISABLED && dma_chan <= SPI_DMA_CH_AUTO")
+        let dma = idf.Libc.calloc(1, DMA_BYTES, CAPS)
+        if dma == 0 { return idf.NO_MEM }
+        let channel = if wanted == ANY_DMA { 1 } else { wanted }
+        let claimed = claim_dma(channel)
+        if !claimed && wanted == ANY_DMA {
+            channel = DMA_CHANNELS
+            claimed = claim_dma(channel)
+        }
+        if !claimed {
+            idf.Libc.free(dma)
+            return refuse(idf.NOT_FOUND, c"alloc_dma_chan", 211, c"no available dma channel")
+        }
+        set(dma, TX_HOST, host)
+        set(dma, TX_DIRECTION, 0)
+        set(dma, TX_CHANNEL, channel)
+        set(dma, RX_HOST, host)
+        set(dma, RX_DIRECTION, 1)
+        set(dma, RX_CHANNEL, channel)
+        idf.reg_write(DMA_SELECT, dport_get(DMA_SELECT) & ~(3u32 << (2 * host & 31)) | channel << (2 * host & 31))
+        Driver.burst(host, 0, channel, true, true)
+        Driver.burst(host, 1, channel, true, true)
+        idf.store(out, dma)
+        idf.OK
+    }
+}
+
+@export("spicommon_dma_desc_alloc")
+@overflow(wrap)
+pub fn dma_desc_alloc(dma: u32, most: i32, out: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Libc } {
+        let count = (most + 4091) / 4092
+        // 0 asks for the default, one descriptor.
+        if count == 0 { count = 1 }
+        let bytes = DESC_BYTES * count.to_u32()
+        let tx = Driver.aligned_calloc(4, 1, bytes, CAPS_DMA)
+        let rx = Driver.aligned_calloc(4, 1, bytes, CAPS_DMA)
+        if tx == 0 || rx == 0 {
+            idf.Libc.free(tx)
+            idf.Libc.free(rx)
+            set(dma, TX_DESCRIPTORS, 0)
+            set(dma, RX_DESCRIPTORS, 0)
+            return idf.NO_MEM
+        }
+        set(dma, TX_DESCRIPTORS, tx)
+        set(dma, RX_DESCRIPTORS, rx)
+        set(dma, DESCRIPTORS, count.to_u32())
+        idf.store(out, DESC_MOST * count.to_u32())
+        idf.OK
+    }
+}
+
+/// Links descriptors over `bytes` of a buffer, for the DMA to send or to fill. A descriptor to be filled keeps
+/// the length the DMA last put there, as in C.
+@export("spicommon_dma_desc_setup_link")
+@overflow(wrap)
+pub fn dma_desc_setup_link(descriptors: u32, buffer: u32, bytes: u32, receives: bool) {
+    provide { std.Unsafe } {
+        let (at, data, left) = (descriptors, buffer, bytes)
+        loop {
+            let chunk = if left > DESC_MOST { DESC_MOST } else { left }
+            left = left - chunk
+            // Receiving needs whole words.
+            let word = if receives { idf.load(at) & (DESC_RESERVED | DESC_LENGTH) | chunk + 3 & ~3 } else { idf.load(at) & DESC_RESERVED | chunk << 12 | chunk }
+            set(at, DESC_BUFFER, data)
+            if left == 0 {
+                set(at, DESC_NEXT, 0)
+                idf.store(at, word | DESC_LAST | DESC_HARDWARE)
+                return
+            }
+            set(at, DESC_NEXT, at + DESC_BYTES)
+            idf.store(at, word | DESC_HARDWARE)
+            at = at + DESC_BYTES
+            data = data + chunk
+        }
+    }
+}
+
+/// As in C, freeing one channel turns off the clock of both.
+@export("spicommon_dma_chan_free")
+pub fn dma_chan_free(dma: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Libc } {
+        check(dma != 0, 353, c"spicommon_dma_chan_free", c"dma_ctx")
+        let taken = Data.dma_taken().raw().to_u32()
+        let bit = 1u32 << (get(dma, TX_CHANNEL) & 31)
+        check(idf.load(taken) & bit != 0, 358, c"spicommon_dma_chan_free", c"spi_dma_chan_enabled & BIT(dma_chan)")
+        let mux = Data.dma_mux().raw().to_u32()
+        idf.enter_from_task(mux)
+        idf.store(taken, idf.load(taken) & ~bit)
+        dma_clock(false)
+        idf.exit_from_task(mux)
+        idf.Libc.free(dma)
+        idf.OK
+    }
+}
+
+/// Whether each pad given is the host's own, which the IO mux reaches without the matrix.
+@overflow(wrap)
+priv fn uses_iomux(host: u32, config: u32) -> bool needs { std.Unsafe, Data } {
+    for i in 0..5u32 {
+        let pad = get(config, 4 * i)
+        if given(pad) && pad != signal(host, pad_field(4 * i)) { return false }
+    }
+    true
+}
+
+/// `SPI_CHECK_PIN`.
+priv fn check_pad(pad: u32, outputs: bool, line: i32, text: std.ffi.CStr) -> bool needs { idf.Log } {
+    if if outputs { valid_output(pad) } else { valid(pad) } { return true }
+    let _ = refuse(idf.INVALID_ARG, c"spicommon_bus_initialize_io", line, text)
+    false
+}
+
+@cold
+priv fn tell_missing(missing: u32) needs { idf.Log } {
+    if missing & HAS_SCLK != 0 { idf.log_error(TAG, c"sclk pin required.") }
+    if missing & HAS_MOSI != 0 { idf.log_error(TAG, c"mosi pin required.") }
+    if missing & HAS_MISO != 0 { idf.log_error(TAG, c"miso pin required.") }
+    if missing & DUAL != 0 { idf.log_error(TAG, c"not both mosi and miso output capable") }
+    if missing & HAS_WPHD != 0 { idf.log_error(TAG, c"both wp and hd required.") }
+    if missing & IOMUX_PINS != 0 { idf.log_error(TAG, c"not using iomux pins") }
+}
+
+/// Sends one line through the matrix, or by the IO mux to the host's own pad.
+@overflow(wrap)
+priv fn route(host: u32, config: u32, line: u32, outputs: bool, iomux: bool) needs { std.Unsafe, Data, Pads } {
+    let pad = get(config, line)
+    if !given(pad) { return }
+    let input = signal(host, in_field(line))
+    if iomux {
+        Pads.iomux_in(pad, input)
+        return Pads.iomux_out(pad, pad_func(host), false)
+    }
+    let _ = Pads.set_direction(pad, if outputs { PAD_BOTH } else { PAD_INPUT })
+    if outputs { Pads.connect_out(pad, signal(host, out_field(line)), false, false) }
+    Pads.connect_in(pad, input, false)
+    let _ = Pads.func_sel(pad, FUNC_GPIO)
+}
+
+/// Checks the pads a bus is given, and connects them. `flags` says what the caller needs of them, and `out`
+/// gets what they can do.
+@export("spicommon_bus_initialize_io")
+@overflow(wrap)
+pub fn bus_initialize_io(host: u32, config: u32, flags: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, idf.Log } {
+        let master = flags & MASTER != 0
+        let dual = flags & DUAL != 0
+        let (miso_outputs, mosi_outputs) = (if master { dual } else { true }, if master { true } else { dual })
+        let (mosi, miso, sclk) = (get(config, MOSI), get(config, MISO), get(config, SCLK))
+        let (wp, hd) = (get(config, WP), get(config, HD))
+        let found: u32 = 0
+        if given(sclk) {
+            found = found | HAS_SCLK
+            if !check_pad(sclk, master, 546, c"sclk not valid") { return idf.INVALID_ARG }
+        }
+        if given(wp) && !check_pad(wp, true, 549, c"wp not valid") { return idf.INVALID_ARG }
+        if given(hd) && !check_pad(hd, true, 552, c"hd not valid") { return idf.INVALID_ARG }
+        if given(wp) && given(hd) { found = found | HAS_WPHD }
+        if given(mosi) {
+            found = found | HAS_MOSI
+            if !check_pad(mosi, mosi_outputs, 583, c"mosi not valid") { return idf.INVALID_ARG }
+        }
+        if given(miso) {
+            found = found | HAS_MISO
+            if !check_pad(miso, miso_outputs, 587, c"miso not valid") { return idf.INVALID_ARG }
+        }
+        if (!given(mosi) || valid_output(mosi)) && (!given(miso) || valid_output(miso)) { found = found | DUAL }
+        let iomux = flags & GPIO_PINS == 0 && uses_iomux(host, config)
+        found = found | (if iomux { IOMUX_PINS } else { GPIO_PINS })
+        let missing = flags & ~found & ~(MASTER | SLEEP_ALLOWS_OFF)
+        if missing != 0 {
+            tell_missing(missing)
+            return refuse(idf.INVALID_ARG, c"spicommon_bus_initialize_io", 632, c"not all required capabilities satisfied.")
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+            idf.Log.number(idf.DEBUG, TAG, if iomux { c"D (%lu) %s: SPI%d use iomux pins.\n" } else { c"D (%lu) %s: SPI%d use gpio matrix.\n" }, idf.Log.timestamp(), TAG, host + 1)
+        }
+        route(host, config, MOSI, mosi_outputs || found & DUAL != 0, iomux)
+        route(host, config, MISO, miso_outputs || found & DUAL != 0, iomux)
+        route(host, config, WP, true, iomux)
+        route(host, config, HD, true, iomux)
+        route(host, config, SCLK, master, iomux)
+        if out != 0 { idf.store(out, found) }
+        idf.OK
+    }
+}
+
+@export("spicommon_bus_free_io_cfg")
+@overflow(wrap)
+pub fn bus_free_io_cfg(config: u32) -> i32 {
+    provide { std.Unsafe, Pads } {
+        for i in 0..5u32 { if valid(get(config, 4 * i)) { let _ = Pads.reset(get(config, 4 * i)) } }
+        idf.OK
+    }
+}
+
+@export("spicommon_cs_initialize")
+@overflow(wrap)
+pub fn cs_initialize(host: u32, pad: u32, cs: u32, force_matrix: u32) {
+    provide { std.Unsafe, Data, Pads } {
+        if force_matrix == 0 && cs == 0 && pad == signal(host, CS_PAD) {
+            Pads.iomux_in(pad, signal(host, CS_IN))
+            return Pads.iomux_out(pad, pad_func(host), false)
+        }
+        let outputs = valid_output(pad)
+        let _ = Pads.set_direction(pad, if outputs { PAD_BOTH } else { PAD_INPUT })
+        if outputs { Pads.connect_out(pad, signal(host, CS_OUT + cs), false, false) }
+        if cs == 0 { Pads.connect_in(pad, signal(host, CS_IN), false) }
+        let _ = Pads.func_sel(pad, FUNC_GPIO)
+    }
+}
+
+@export("spicommon_cs_free_io")
+pub fn cs_free_io(pad: u32) {
+    provide { Pads, idf.Libc } {
+        check(valid(pad), 773, c"spicommon_cs_free_io", c"GPIO_IS_VALID_GPIO(cs_gpio_num)")
+        let _ = Pads.reset(pad)
+    }
+}
+
+/// Whether none of a host's data lines comes in through the matrix.
+@export("spicommon_bus_using_iomux")
+@overflow(wrap)
+pub fn bus_using_iomux(host: u32) -> bool {
+    provide { std.Unsafe, Data } {
+        for i in 0..5u32 { if 4 * i != SCLK && idf.reg_read(MATRIX_IN + 4 * signal(host, in_field(4 * i))) & THROUGH_MATRIX != 0 { return false } }
+        true
+    }
+}
+
+@export("spi_bus_main_set_lock")
+pub fn bus_main_set_lock(lock: u32) { provide { std.Unsafe, Data } { set(bus(0), ATTR_LOCK, lock) } }
+
+@export("spi_bus_lock_get_by_id")
+pub fn bus_lock_get_by_id(host: u32) -> u32 { provide { std.Unsafe, Data } { get(bus(host), ATTR_LOCK) } }
+
+/// What of `spi_bus_config_t` and the DMA channel the ESP32 refuses.
+priv fn check_config(host: u32, config: u32, channel: u32) -> i32 needs { std.Unsafe, Data, Driver, idf.Log } {
+    if host >= HOSTS { return refuse(idf.INVALID_ARG, c"spi_bus_initialize", 813, c"invalid host_id") }
+    if bus(host) != 0 { return refuse(idf.INVALID_STATE, c"spi_bus_initialize", 814, c"SPI bus already initialized.") }
+    if channel > ANY_DMA { return refuse(idf.INVALID_ARG, c"spi_bus_initialize", 816, c"invalid dma channel") }
+    let intr = get(config, INTR_FLAGS)
+    if intr & INTR_REFUSED != 0 { return refuse(idf.INVALID_ARG, c"spi_bus_initialize", 822, c"intr flag not allowed") }
+    if sdkconfig.SPI_MASTER_ISR_IN_IRAM == 0 && intr & INTR_IRAM != 0 {
+        return refuse(idf.INVALID_ARG, c"spi_bus_initialize", 824, c"ESP_INTR_FLAG_IRAM should be disabled when CONFIG_SPI_MASTER_ISR_IN_IRAM is not set.")
+    }
+    if get(config, IDLE_LEVEL) & 0xFF != 0 { return refuse(idf.INVALID_ARG, c"spi_bus_initialize", 827, c"no support changing io default level ") }
+    if !Driver.claim(host, c"spi master") { return refuse(idf.INVALID_STATE, c"spi_bus_initialize", 831, c"host_id already in use") }
+    idf.OK
+}
+
+/// Gives a context what a bus has: its DMA, its locks and its pads.
+@overflow(wrap)
+priv fn set_up(context: u32, host: u32, config: u32, channel: u32) -> i32 needs { std.Unsafe, Driver, Own, idf.Libc, idf.Log } {
+    set(context, HOST, host)
+    let _ = idf.Libc.copy(context + ATTR, config, CONFIG_BYTES)
+    if channel != NO_DMA {
+        set(context, ATTR_HAS_DMA, 1)
+        let e = Own.dma_alloc(host, channel, context + DMA)
+        if e != idf.OK { return e }
+        let e = Own.descriptors_alloc(get(context, DMA), idf.load_i32(config + MAX_BYTES), context + ATTR_MAX_BYTES)
+        if e != idf.OK { return e }
+        set(context, ATTR_ALIGNMENT, 4)
+    } else {
+        set(context, ATTR_MAX_BYTES, NO_DMA_MOST)
+    }
+    let lock = LockConfig { host: host, cs_lines: CS_LINES }
+    let e = Driver.init_lock(context + ATTR_LOCK, mut lock)
+    if e != idf.OK { return e }
+    if get(config, FLAGS) & SLEEP_ALLOWS_OFF != 0 { idf.log_error(TAG, c"power down peripheral in sleep is not enabled or not supported on your target") }
+    if sdkconfig.PM_ENABLE != 0 {
+        let e = Driver.pm_create(PM_APB_FREQ_MAX, 0, c"spi_master", context + ATTR_PM_LOCK)
+        if e != idf.OK { return e }
+    }
+    Own.init_io(host, config, MASTER | get(config, FLAGS), context + ATTR_FLAGS)
+}
+
+/// Gives all of that back, and the host.
+priv fn tear_down(context: u32, host: u32) needs { std.Unsafe, Data, Driver, Own, idf.Libc } {
+    if sdkconfig.PM_ENABLE != 0 { let _ = Driver.pm_delete(get(context, ATTR_PM_LOCK)) }
+    if get(context, ATTR_LOCK) != 0 { Driver.deinit_lock(get(context, ATTR_LOCK)) }
+    let dma = get(context, DMA)
+    if dma != 0 {
+        idf.Libc.free(get(dma, TX_DESCRIPTORS))
+        idf.Libc.free(get(dma, RX_DESCRIPTORS))
+        let _ = Own.dma_free(dma)
+    }
+    let _ = Driver.unclaim(host)
+    idf.Libc.free(context)
+    idf.store(bus_at(host), 0)
+}
+
+@export("spi_bus_initialize")
+pub fn bus_initialize(host: u32, config: u32, channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Own, idf.Libc, idf.Log } {
+        let e = check_config(host, config, channel)
+        if e != idf.OK { return e }
+        let context = idf.Libc.calloc(1, BYTES, CAPS)
+        if context == 0 {
+            let _ = Driver.unclaim(host)
+            return idf.NO_MEM
+        }
+        idf.store(bus_at(host), context)
+        let e = set_up(context, host, config, channel)
+        if e != idf.OK { tear_down(context, host) }
+        e
+    }
+}
+
+@export("spi_bus_dma_memory_alloc")
+pub fn bus_dma_memory_alloc(_host: u32, bytes: u32, caps: u32) -> u32 {
+    provide { Driver, idf.Log } {
+        if caps & CAP_SPIRAM != 0 {
+            let _ = refuse(idf.INVALID_ARG, c"spi_bus_dma_memory_alloc", 947, c"external memory is not supported now")
+            return 0
+        }
+        Driver.aligned_calloc(16, 1, bytes, caps | CAPS_DMA)
+    }
+}
+
+@export("spi_bus_get_attr")
+@overflow(wrap)
+pub fn bus_get_attr(host: u32) -> u32 { provide { std.Unsafe, Data } { if bus(host) == 0 { 0 } else { bus(host) + ATTR } } }
+
+@export("spi_bus_get_dma_ctx")
+pub fn bus_get_dma_ctx(host: u32) -> u32 { provide { std.Unsafe, Data } { if bus(host) == 0 { 0 } else { get(bus(host), DMA) } } }
+
+@export("spi_bus_free")
+@overflow(wrap)
+pub fn bus_free(host: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Own, Pads, idf.Libc } { provide { Callback } {
+        let context = bus(host)
+        if context == 0 { return idf.INVALID_STATE }
+        // The driver on the bus may refuse, with devices still there.
+        let destroy = get(context, DESTROY)
+        if destroy != 0 {
+            let e = Callback.destroy(destroy.to_u64(), get(context, DESTROY_ARG))
+            if e != idf.OK { return e }
+        }
+        for i in 0..5u32 { if valid(get(context, ATTR + 4 * i)) { let _ = Pads.reset(get(context, ATTR + 4 * i)) } }
+        tear_down(context, host)
+        idf.OK
+    } }
+}
+
+@export("spi_bus_register_destroy_func")
+pub fn bus_register_destroy_func(host: u32, destroy: u32, arg: u32) -> i32 {
+    provide { std.Unsafe, Data } {
+        set(bus(host), DESTROY, destroy)
+        set(bus(host), DESTROY_ARG, arg)
+        idf.OK
+    }
+}
+
+/// The DMA of the first two revisions of the ESP32 hangs after a transfer cut short, and only a reset helps, of
+/// both channels at once. `true` when that is done now; `false` when the other channel is busy, and `resume` is
+/// called once it isn't.
+@export("spicommon_dmaworkaround_req_reset")
+@overflow(wrap)
+pub fn dmaworkaround_req_reset(channel: u32, resume: u32, arg: u32) -> bool {
+    provide { std.Unsafe, Data, Driver, idf.Rtos } {
+        let (mux, state) = (Data.reset_mux().raw().to_u32(), Data.reset().raw().to_u32())
+        let other: u32 = if channel == 1 { 2 } else { 1 }
+        idf.enter(mux)
+        let now = idf.reg_read(state + BUSY) & other == 0
+        if now {
+            reset_dma()
+        } else {
+            set(state, RESUME, resume)
+            set(state, RESUME_ARG, arg)
+            idf.reg_write(state + WAITS_FOR, other)
+        }
+        idf.exit(mux)
+        now
+    }
+}
+
+@export("spicommon_dmaworkaround_reset_in_progress")
+@overflow(wrap)
+pub fn dmaworkaround_reset_in_progress() -> bool { provide { std.Unsafe, Data } { idf.reg_read(Data.reset().raw().to_u32() + WAITS_FOR) != 0 } }
+
+/// Says a channel has finished, and does the reset that waits for it.
+@export("spicommon_dmaworkaround_idle")
+@overflow(wrap)
+pub fn dmaworkaround_idle(channel: u32) {
+    provide { std.Unsafe, Data, Driver, idf.Rtos } { provide { Callback } {
+        let (mux, state) = (Data.reset_mux().raw().to_u32(), Data.reset().raw().to_u32())
+        idf.enter(mux)
+        idf.reg_write(state + BUSY, idf.reg_read(state + BUSY) & ~channel)
+        if idf.reg_read(state + WAITS_FOR) == channel {
+            reset_dma()
+            idf.reg_write(state + WAITS_FOR, 0)
+            let resume = get(state, RESUME)
+            if resume != 0 { Callback.resume(resume.to_u64(), get(state, RESUME_ARG)) }
+        }
+        idf.exit(mux)
+    } }
+}
+
+@export("spicommon_dmaworkaround_transfer_active")
+@overflow(wrap)
+pub fn dmaworkaround_transfer_active(channel: u32) {
+    provide { std.Unsafe, Data, idf.Rtos } {
+        let (mux, state) = (Data.reset_mux().raw().to_u32(), Data.reset().raw().to_u32())
+        idf.enter(mux)
+        idf.reg_write(state + BUSY, idf.reg_read(state + BUSY) | channel)
+        idf.exit(mux)
+    }
+}
+
+pub fn root() {}

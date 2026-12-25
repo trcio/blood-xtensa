@@ -1,0 +1,2 @@
+/// `components/esp_driver_spi/src/gpspi/spi_common.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "spi_common", entry: "spi_common.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

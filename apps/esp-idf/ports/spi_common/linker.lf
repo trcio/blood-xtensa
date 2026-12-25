@@ -1,0 +1,9 @@
+# The functions spi_common.c marks IRAM_ATTR: the master's and the slave's interrupt handlers call them.
+[mapping:blood_spi_common]
+archive: libesp_driver_spi.a
+entries:
+    spi_common: spicommon_dma_desc_setup_link (noflash)
+    spi_common: spicommon_dmaworkaround_req_reset (noflash)
+    spi_common: spicommon_dmaworkaround_reset_in_progress (noflash)
+    spi_common: spicommon_dmaworkaround_idle (noflash)
+    spi_common: spicommon_dmaworkaround_transfer_active (noflash)
