@@ -111,6 +111,7 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **An `@indirect` service is provided on its own**, `provide { Callback } { .. }` inside the `provide` of the rest, and only where that one has `std.Unsafe`. A helper that calls through it says `needs { Callback }`.
 - **A function C or another task calls by address takes a pointer as `u32`** and reads the struct with `Ptr.read_unchecked()`. A `@repr(C)` parameter of an `@export` is checked for null, with the panic.
 - **State that debuggers look for keeps its C name and type in `layout.c`**, as `ports/tasks` does with `pxCurrentTCBs`, the task lists and `TCB_t`. Variables nobody looks for are better in one `@c_static`: a function reaches them all with one address, where C loads one for each.
+- **Past 256 functions or 6000 weighted operations** (`EMIT_FN_RELEASE_SINGLE_MAX_WOPS`) a package is compiled as several LLVM modules, and `@inline(always)` ends at a module's edge: helpers come out of line with their null checks and the panic, in flash if the linker puts them there. `ports/tasks` is just under. `nm <port>.blood.o | grep check` prints nothing while all is well.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task

@@ -1,0 +1,6 @@
+# The app prints what the kernel answers. The same source over gcc's tasks.c and over Blood's has to print the same.
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_FREERTOS_HZ=100
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2
+CONFIG_FREERTOS_THREAD_LOCAL_STORAGE_POINTERS=2

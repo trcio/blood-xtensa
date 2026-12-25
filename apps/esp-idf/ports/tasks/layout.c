@@ -103,6 +103,13 @@ const DRAM_ATTR uint8_t FreeRTOS_openocd_params[8] = {
 };
 #endif
 
+// What a wrong notification index is refused with, as `configASSERT` spells it: with the configuration's number.
+#define WORDS(x) #x
+#define ASSERTED(x) WORDS(x)
+const char blood_tasks_index_to_notify[] = ASSERTED(uxIndexToNotify < configTASK_NOTIFICATION_ARRAY_ENTRIES);
+const char blood_tasks_index_to_wait[] = ASSERTED(uxIndexToWait < configTASK_NOTIFICATION_ARRAY_ENTRIES);
+const char blood_tasks_index_to_clear[] = ASSERTED(uxIndexToClear < configTASK_NOTIFICATION_ARRAY_ENTRIES);
+
 #define IS(name, value) _Static_assert((name) == (value), #name)
 IS(configMAX_PRIORITIES, 25); IS(tskIDLE_PRIORITY, 0); IS(tskNO_AFFINITY, 0x7FFFFFFF); IS(CONFIG_FREERTOS_NO_AFFINITY, 0x7FFFFFFF);
 IS(sizeof(StackType_t), 1); IS(portBYTE_ALIGNMENT, 16); IS(portSTACK_GROWTH, -1); IS(configUSE_PREEMPTION, 1); IS(configUSE_TIME_SLICING, 1);
