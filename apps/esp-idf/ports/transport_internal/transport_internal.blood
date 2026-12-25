@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2015-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/tcp_transport/transport_internal.c.
+
+/// What every transport starts with: the functions `components/tcp_transport/transport_internal.c` exports.
+/// `item.blood` has what the transports share.
+namespace transport_internal;
+
+/// Milliseconds as a `struct timeval` in `out`, whose address is the answer, or 0 for -1, which is for ever.
+@export("esp_transport_utils_ms_to_timeval")
+@overflow(wrap)
+pub fn time_of(ms: i32, out: u32) -> u32 {
+    provide { std.Unsafe } {
+        if ms == -1 { return 0 }
+        let seconds = ms / 1000
+        idf.store_i64(out, seconds.to_i64())
+        idf.store_i32(out + 8, (ms - seconds * 1000) * 1000)
+        out
+    }
+}
+
+/// Where a transport's errors go.
+@export("esp_transport_init_foundation_transport")
+pub fn new() -> u32 {
+    provide { std.Unsafe, idf.Libc, idf.Log, item.Out } {
+        let foundation = idf.Libc.calloc_r(0, 1, item.FOUNDATION_BYTES)
+        if foundation == 0 {
+            item.exhausted(c"transport", c"esp_transport_init_foundation_transport", 23)
+            return 0
+        }
+        let errors = idf.Libc.calloc_r(0, 1, item.ERRORS_BYTES)
+        idf.store(foundation, errors)
+        if errors == 0 {
+            item.exhausted(c"transport", c"esp_transport_init_foundation_transport", 25)
+            idf.Libc.free(foundation)
+            return 0
+        }
+        foundation
+    }
+}
+
+@export("esp_transport_destroy_foundation_transport")
+pub fn destroy(foundation: u32) {
+    provide { std.Unsafe, idf.Libc } {
+        if foundation != 0 { idf.Libc.free(idf.load(foundation)) }
+        idf.Libc.free(foundation)
+    }
+}
+
+pub fn root() {}

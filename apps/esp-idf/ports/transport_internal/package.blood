@@ -1,0 +1,2 @@
+/// `components/tcp_transport/transport_internal.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "transport_internal", entry: "transport_internal.root", ffi: Ffi { symbols: ["*", "@asm"] } }

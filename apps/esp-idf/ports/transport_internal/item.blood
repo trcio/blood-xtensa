@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: 2020-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/tcp_transport/private_include/esp_transport_internal.h.
+
+/// What the transports share, as `esp_transport_internal.h` is what their C files do. `layout.c` beside this
+/// file holds gcc to it.
+namespace item;
+
+/// `struct esp_transport_item_t`, a transport, by byte offset. The functions are C addresses, 0 for one it lacks.
+pub const PORT: u32 = 0
+pub const SCHEME: u32 = 4
+pub const DATA: u32 = 8
+pub const CONNECT: u32 = 12
+pub const READ: u32 = 16
+pub const WRITE: u32 = 20
+pub const CLOSE: u32 = 24
+pub const POLL_READ: u32 = 28
+pub const POLL_WRITE: u32 = 32
+pub const DESTROY: u32 = 36
+pub const CONNECT_ASYNC: u32 = 40
+pub const PARENT: u32 = 44
+pub const GET_SOCKET: u32 = 48
+pub const FOUNDATION: u32 = 56
+pub const NEXT: u32 = 60
+pub const ITEM_BYTES: u32 = 64
+
+/// `esp_foundation_transport_t` is one pointer, to an `esp_transport_error_storage`: esp-tls's last error, of three
+/// words, then the socket's.
+pub const FOUNDATION_BYTES: u32 = 4
+pub const LAST_ERROR: u32 = 0
+pub const TLS_ERROR_BYTES: u32 = 12
+pub const SOCKET_ERROR: u32 = 12
+pub const ERRORS_BYTES: u32 = 16
+
+/// `enum esp_tcp_transport_err_t`.
+pub const OUT_OF_MEMORY: i32 = -3
+pub const CONNECTION_FAILED: i32 = -2
+pub const CLOSED_BY_FIN: i32 = -1
+pub const TIMED_OUT: i32 = 0
+
+/// `transport.c`, by the names C gives it.
+pub extern service Transport {
+    fn new() -> u32 = "esp_transport_init";
+    fn destroy(t: u32) -> i32 = "esp_transport_destroy";
+    fn connect(t: u32, host: u32, port: i32, ms: i32) -> i32 = "esp_transport_connect";
+    fn read(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 = "esp_transport_read";
+    fn write(t: u32, buffer: u32, bytes: i32, ms: i32) -> i32 = "esp_transport_write";
+    fn poll_read(t: u32, ms: i32) -> i32 = "esp_transport_poll_read";
+    fn poll_write(t: u32, ms: i32) -> i32 = "esp_transport_poll_write";
+    fn close(t: u32) -> i32 = "esp_transport_close";
+    fn socket(t: u32) -> i32 = "esp_transport_get_socket";
+    fn data(t: u32) -> u32 = "esp_transport_get_context_data";
+    fn set_data(t: u32, data: u32) -> i32 = "esp_transport_set_context_data";
+    fn set_functions(t: u32, connect: u32, read: u32, write: u32, close: u32, poll_read: u32, poll_write: u32, destroy: u32) -> i32 = "esp_transport_set_func";
+    fn set_connect_async(t: u32, f: u32) -> i32 = "esp_transport_set_async_connect_func";
+    fn set_parent(t: u32, f: u32) -> i32 = "esp_transport_set_parent_transport_func";
+    fn errors(t: u32) -> u32 = "esp_transport_get_error_handle";
+    fn set_errors(t: u32, tls: u32) = "esp_transport_set_errors";
+    fn capture_errno(t: u32, code: i32) = "esp_transport_capture_errno";
+    fn capture(t: u32, error: i32) = "capture_tcp_transport_error";
+}
+
+/// A transport's log. A line takes as many of the numbers as it names.
+pub extern service Out {
+    fn line(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) = "esp_log_write";
+    fn one(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32) = "esp_log_write";
+    fn number(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: i32) = "esp_log_write";
+    fn two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: i32, b: i32) = "esp_log_write";
+    fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: i32, b: i32, c: i32) = "esp_log_write";
+    fn named(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: u32, a: i32, b: i32) = "esp_log_write";
+    fn named_one(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, text: u32, a: i32) = "esp_log_write";
+    fn failed(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, code: i32) = "esp_log_write";
+    fn error(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, code: i32, text: u32, fd: i32) = "esp_log_write";
+}
+
+/// `ESP_TRANSPORT_MEM_CHECK`, when what it checks is null, short of its action.
+@inline(always)
+pub fn exhausted(tag: std.ffi.CStr, func: std.ffi.CStr, line: i32) needs { idf.Log, Out } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.line(idf.ERROR, tag, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), tag, func, line, c"Memory exhausted")
+    }
+}
+
+@inline(always) @overflow(wrap)
+pub fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+pub fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
