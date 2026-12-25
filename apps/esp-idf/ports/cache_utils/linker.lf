@@ -1,0 +1,14 @@
+# What cache_utils.c marks IRAM_ATTR: it runs with the flash cache off, or turns it off and on.
+[mapping:blood_cache_utils]
+archive: libspi_flash.a
+entries:
+    if FREERTOS_UNICORE = n:
+        cache_utils: spi_flash_op_block_func (noflash)
+    cache_utils: spi_flash_disable_interrupts_caches_and_other_cpu (noflash)
+    cache_utils: spi_flash_enable_interrupts_caches_and_other_cpu (noflash)
+    cache_utils: spi_flash_disable_interrupts_caches_and_other_cpu_no_os (noflash)
+    cache_utils: spi_flash_enable_interrupts_caches_no_os (noflash)
+    cache_utils: spi_flash_enable_cache (noflash)
+    cache_utils: spi_flash_disable_cache (noflash)
+    cache_utils: spi_flash_restore_cache (noflash)
+    cache_utils: spi_flash_cache_enabled (noflash)

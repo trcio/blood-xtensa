@@ -1,0 +1,2 @@
+/// `components/spi_flash/cache_utils.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "cache_utils", entry: "cache_utils.root", ffi: Ffi { symbols: ["*", "@asm"] } }

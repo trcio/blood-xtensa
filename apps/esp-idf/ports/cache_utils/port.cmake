@@ -1,0 +1,6 @@
+set(BLOOD_CACHE_WITHOUT)
+if(CONFIG_FREERTOS_UNICORE)
+    set(BLOOD_CACHE_WITHOUT WITHOUT spi_flash_op_block_func)
+endif()
+blood_replace(COMPONENT spi_flash OBJECT cache_utils SOURCES cache_utils.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG FREERTOS_UNICORE FREERTOS_SMP ${BLOOD_CACHE_WITHOUT})

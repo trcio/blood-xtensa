@@ -1,0 +1,221 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/cache_utils.c.
+
+/// Turning the flash cache off for a flash operation, and on again: every function
+/// `components/spi_flash/cache_utils.c` exports on the ESP32.
+///
+/// While the flash is written or erased nothing can be read from it, so both cores have to stay out of it. This core
+/// keeps the scheduler from switching tasks and masks every interrupt that isn't in IRAM. The other core is sent a function
+/// ([[block]]) that does the same there and then spins until the operation is over.
+///
+/// From [[disable]] to [[enable]] only IRAM may run and only RAM may be read: `linker.lf` places every function C marks
+/// `IRAM_ATTR`, and nothing here has a checked operation whose trap would report through flash. The messages of the
+/// assertions are in flash, as C's are.
+namespace cache_utils;
+
+priv const ONE_CORE: bool = sdkconfig.FREERTOS_UNICORE != 0
+priv const ASSERTS: bool = sdkconfig.COMPILER_OPTIMIZATION_ASSERTIONS_DISABLE == 0
+
+/// `taskSCHEDULER_NOT_STARTED` and `taskSCHEDULER_RUNNING`.
+priv const NOT_STARTED: i32 = 1
+priv const RUNNING: i32 = 2
+/// `CACHE_LL_LEVEL_EXT_MEM` and `CACHE_TYPE_ALL`.
+priv const EXTERNAL: u32 = 1
+priv const ALL: u32 = 2
+/// `SOC_DRAM_LOW` and `SOC_DRAM_HIGH`, and `SOC_RTC_DRAM_LOW` and `_HIGH`, where the heap may put a stack too.
+priv const DRAM_LOW: u32 = 0x3FFA_E000
+priv const DRAM_HIGH: u32 = 0x4000_0000
+priv const RTC_LOW: u32 = 0x3FF8_0000
+priv const RTC_HIGH: u32 = 0x3FF8_2000
+/// The core of no flash operation.
+priv const NOBODY: u32 = 0xFFFF_FFFF
+
+priv extern service Os {
+    /// `s_flash_op_mutex`: one flash operation at a time.
+    @c_static("blood_flash_op_mutex", init: [0]) fn mutex() -> std.ffi.MutPtr<u32>;
+    /// `s_flash_op_can_start` and `s_flash_op_complete`, which the two cores wait for: C's `volatile bool`s.
+    @c_static("blood_flash_op_can_start", init: [0]) fn can_start() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_flash_op_complete", init: [0]) fn complete() -> std.ffi.MutPtr<u32>;
+    /// `s_flash_op_cpu`: the core the operation started on, for the assertions alone.
+    @c_static("blood_flash_op_cpu", init: [0xFFFF_FFFF]) fn cpu() -> std.ffi.MutPtr<u32>;
+    @c_symbol("spi_flash_op_block_func") fn block_function() -> std.ffi.Ptr<u32>;
+    @asm("mov %0, sp") fn sp() -> u32;
+    fn scheduler() -> i32 = "xTaskGetSchedulerState";
+    fn suspend_all() = "vTaskSuspendAll";
+    fn resume_all() -> i32 = "xTaskResumeAll";
+    fn preemption_off(task: u32) = "vTaskPreemptionDisable";
+    fn preemption_on(task: u32) = "vTaskPreemptionEnable";
+    fn call_nonblocking(cpu: u32, func: u32, arg: u32) -> i32 = "esp_ipc_call_nonblocking";
+    fn interrupts_off() = "esp_intr_noniram_disable";
+    fn interrupts_on() = "esp_intr_noniram_enable";
+    fn cache_suspend() = "esp_cache_suspend_ext_mem_cache";
+    fn cache_resume() = "esp_cache_resume_ext_mem_cache";
+    fn cache_is_on(level: u32, kind: u32) -> bool = "cache_hal_is_cache_enabled";
+}
+
+/// This file's own exports, called by name: `linker.lf` places each one.
+priv extern service Own {
+    fn lock() = "spi_flash_op_lock";
+    fn unlock() = "spi_flash_op_unlock";
+}
+
+@inline(always)
+priv fn check(ok: bool, line: i32, func: std.ffi.CStr, expr: std.ffi.CStr) needs { idf.Libc } { idf.check(ok, c"cache_utils.c", line, func, expr) }
+
+/// Keeps the scheduler from switching tasks on this core. The SMP kernel's `vTaskSuspendAll` stops both cores, so there it is
+/// this task alone that stays.
+@inline(always)
+priv fn hold() needs { Os } { if sdkconfig.FREERTOS_SMP != 0 { Os.preemption_off(0) } else { Os.suspend_all() } }
+@inline(always)
+priv fn let_go() needs { Os } { if sdkconfig.FREERTOS_SMP != 0 { Os.preemption_on(0) } else { let _ = Os.resume_all() } }
+
+@inline(always)
+priv fn read(at: std.ffi.MutPtr<u32>) -> u32 needs { std.Unsafe } { idf.reg_read(at.raw().to_u32()) }
+@inline(always)
+priv fn write(at: std.ffi.MutPtr<u32>, value: u32) needs { std.Unsafe } { idf.reg_write(at.raw().to_u32(), value) }
+
+@export("spi_flash_init_lock")
+pub fn init_lock() {
+    provide { std.Unsafe, Os, idf.Libc, idf.Semaphore } {
+        if ONE_CORE { return }
+        let made = idf.Semaphore.create_mutex(idf.RECURSIVE_MUTEX)
+        write(Os.mutex(), made)
+        check(made != 0, 95, c"spi_flash_init_lock", c"s_flash_op_mutex != NULL")
+    }
+}
+
+@export("spi_flash_op_lock")
+pub fn lock() {
+    provide { std.Unsafe, Os, idf.Semaphore } {
+        if !ONE_CORE { let _ = idf.Semaphore.take_recursive(read(Os.mutex()), idf.FOREVER) } else if sdkconfig.FREERTOS_SMP == 0 || Os.scheduler() == RUNNING { hold() }
+    }
+}
+
+@export("spi_flash_op_unlock")
+pub fn unlock() {
+    provide { std.Unsafe, Os, idf.Semaphore } {
+        if !ONE_CORE { let _ = idf.Semaphore.give_recursive(read(Os.mutex())) } else if sdkconfig.FREERTOS_SMP == 0 || Os.scheduler() == RUNNING { let_go() }
+    }
+}
+
+/// What the other core runs, in its IPC task, for as long as this one works on the flash. Only defined with two cores.
+@export("spi_flash_op_block_func")
+pub fn block(_cpu: u32) {
+    provide { std.Unsafe, Os } {
+        hold()
+        Os.interrupts_off()
+        // Cleared here and not by the core that sets it, or that one could finish, and start again, before this
+        // one had a look.
+        write(Os.complete(), 0)
+        write(Os.can_start(), 1)
+        while read(Os.complete()) == 0 {}
+        Os.cache_resume()
+        Os.interrupts_on()
+        let_go()
+    }
+}
+
+/// Gets the other core into [[block]] and waits until it is there. Answers the core this runs on by then.
+@inline(always)
+priv fn stop_other_core() -> u32 needs { std.Unsafe, Os, idf.Cpu } {
+    loop {
+        hold()
+        // Only now does the task stay on one core.
+        let cpu = idf.core_id()
+        if ASSERTS { write(Os.cpu(), cpu) }
+        write(Os.can_start(), 0)
+        if Os.call_nonblocking(cpu ^ 1, Os.block_function().raw().to_u32(), cpu ^ 1) == idf.OK {
+            while read(Os.can_start()) == 0 {}
+            return cpu
+        }
+        // Another such call is still running. Switching tasks doesn't speed it up, but lets a more urgent one in.
+        let_go()
+    }
+}
+
+@export("spi_flash_disable_interrupts_caches_and_other_cpu")
+pub fn disable() {
+    provide { std.Unsafe, Os, Own, idf.Libc, idf.Cpu } {
+        if ONE_CORE {
+            Own.lock()
+            Os.interrupts_off()
+            Os.cache_suspend()
+            return
+        }
+        let sp = Os.sp()
+        let sane = sp >= DRAM_LOW && sp < DRAM_HIGH || sdkconfig.ESP_SYSTEM_ALLOW_RTC_FAST_MEM_AS_HEAP != 0 && sp >= RTC_LOW && sp < RTC_HIGH
+        check(sane, 152, c"spi_flash_disable_interrupts_caches_and_other_cpu", c"esp_task_stack_is_sane_cache_disabled()")
+        Own.lock()
+        let cpu = idf.core_id()
+        if ASSERTS {
+            check(read(Os.cpu()) == NOBODY, 160, c"spi_flash_disable_interrupts_caches_and_other_cpu", c"s_flash_op_cpu == -1")
+            write(Os.cpu(), cpu)
+        }
+        // Before the scheduler starts, only core 0 gets here, and core 1 is in reset or spins in IRAM.
+        if Os.scheduler() == NOT_STARTED { check(cpu == 0, 170, c"spi_flash_disable_interrupts_caches_and_other_cpu", c"other_cpuid == 1") } else { let _ = stop_other_core() }
+        Os.interrupts_off()
+        // Once for each core's cache, as in C: each call turns both off, and the second finds them so.
+        Os.cache_suspend()
+        Os.cache_suspend()
+    }
+}
+
+@export("spi_flash_enable_interrupts_caches_and_other_cpu")
+pub fn enable() {
+    provide { std.Unsafe, Os, Own, idf.Libc, idf.Cpu } {
+        if ONE_CORE {
+            Os.cache_resume()
+            Os.interrupts_on()
+            Own.unlock()
+            return
+        }
+        let cpu = idf.core_id()
+        if ASSERTS {
+            check(cpu == read(Os.cpu()), 226, c"spi_flash_enable_interrupts_caches_and_other_cpu", c"cpuid == s_flash_op_cpu")
+            check(!(Os.scheduler() == NOT_STARTED && cpu != 0), 228, c"spi_flash_enable_interrupts_caches_and_other_cpu",
+                c"!(xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED && cpuid != 0)")
+            write(Os.cpu(), NOBODY)
+        }
+        Os.cache_resume()
+        Os.cache_resume()
+        if Os.scheduler() != NOT_STARTED { write(Os.complete(), 1) }
+        // Before the scheduler goes on, which may move this task to the other core.
+        Os.interrupts_on()
+        if Os.scheduler() != NOT_STARTED { let_go() }
+        Own.unlock()
+    }
+}
+
+/// The same after a crash, when the other core has been halted.
+@export("spi_flash_disable_interrupts_caches_and_other_cpu_no_os")
+pub fn disable_no_os() {
+    provide { Os } {
+        if !ONE_CORE { Os.cache_suspend() }
+        Os.interrupts_off()
+        Os.cache_suspend()
+    }
+}
+
+@export("spi_flash_enable_interrupts_caches_no_os")
+pub fn enable_no_os() {
+    provide { Os } {
+        Os.cache_resume()
+        Os.interrupts_on()
+    }
+}
+
+// C hands these the state of the cache, saved and to be put back, and uses neither: `esp_mm` knows it.
+@export("spi_flash_enable_cache")
+pub fn enable_cache(_cpu: u32) { provide { Os } { Os.cache_resume() } }
+@export("spi_flash_disable_cache")
+pub fn disable_cache(_cpu: u32, _saved: u32) { provide { Os } { Os.cache_suspend() } }
+@export("spi_flash_restore_cache")
+pub fn restore_cache(_cpu: u32, _saved: u32) { provide { Os } { Os.cache_resume() } }
+
+@export("spi_flash_cache_enabled")
+pub fn cache_enabled() -> bool { provide { Os } { Os.cache_is_on(EXTERNAL, ALL) } }
+
+pub fn root() {}
