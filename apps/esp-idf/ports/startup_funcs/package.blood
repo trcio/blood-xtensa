@@ -1,0 +1,2 @@
+/// `components/esp_system/startup_funcs.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "startup_funcs", entry: "startup_funcs.root", ffi: Ffi { symbols: ["*", "@asm"] } }

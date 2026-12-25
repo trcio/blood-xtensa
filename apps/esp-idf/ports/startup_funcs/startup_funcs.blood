@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/startup_funcs.c.
+
+/// What `components/esp_system/startup_funcs.c` has the start-up code run on core 0, in order, before the scheduler:
+/// its functions, and the record of each that `startup.c` finds in the image.
+namespace startup_funcs;
+
+/// `ESP_SYSTEM_INIT_FN`: the function, then core 0 and in the high half the stage, 0 for `CORE` and 1 for `SECONDARY`. The
+/// section's name ends in the priority.
+priv extern service Records {
+    @c_static("esp_system_init_fn_init_show_cpu_freq", init: ["__esp_system_init_fn_init_show_cpu_freq", 1], section: ".esp_system_init_fn.10") fn show() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_brownout", init: ["__esp_system_init_fn_init_brownout", 1], section: ".esp_system_init_fn.104") fn brownout() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_newlib_time", init: ["__esp_system_init_fn_init_newlib_time", 1], section: ".esp_system_init_fn.105") fn time() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_flash", init: ["__esp_system_init_fn_init_flash", 1], section: ".esp_system_init_fn.130") fn flash() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_pm", init: ["__esp_system_init_fn_init_pm", 0x10001], section: ".esp_system_init_fn.201") fn power() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_coexist", init: ["__esp_system_init_fn_init_coexist", 0x10001], section: ".esp_system_init_fn.204") fn coexist() -> std.ffi.MutPtr<u32>;
+    @c_static("esp_system_init_fn_init_disable_rtc_wdt", init: ["__esp_system_init_fn_init_disable_rtc_wdt", 0x10001], section: ".esp_system_init_fn.999") fn watchdog() -> std.ffi.MutPtr<u32>;
+}
+
+priv extern service Parts {
+    fn cpu_hertz() -> i32 = "esp_clk_cpu_freq";
+    fn hertz(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, hertz: i32) = "esp_rom_printf";
+    fn brownout() = "esp_brownout_init";
+    fn time() = "esp_newlib_time_init";
+    fn flash_app() = "esp_flash_app_init";
+    fn flash_chip() -> i32 = "esp_flash_init_default_chip";
+    fn flash_reset_check() = "spi_flash_needs_reset_check";
+    fn power() = "esp_pm_impl_init";
+    @c_symbol("g_coex_adapter_funcs") fn coexistence() -> std.ffi.MutPtr<u32>;
+    fn coexist_adapter(functions: u32) -> i32 = "esp_coex_adapter_register";
+    fn coexist() -> i32 = "coex_pre_init";
+}
+
+/// `wdt_hal_context_t` for the RTC's watchdog: `WDT_RWDT` and the RTC controller's registers.
+@repr(C) @derive(Copy)
+pub struct Watchdog { kind: u32, registers: u32 }
+priv const RTC_CONTROLLER: u32 = 0x3FF4_8000
+
+priv extern service Hal {
+    fn unlock(mut watchdog: Watchdog) = "wdt_hal_write_protect_disable";
+    fn lock(mut watchdog: Watchdog) = "wdt_hal_write_protect_enable";
+    fn disable(mut watchdog: Watchdog) = "wdt_hal_disable";
+}
+
+/// Refers to this file, so that the linker takes it in.
+@export("esp_system_include_startup_funcs")
+pub fn include() {}
+
+@export("__esp_system_init_fn_init_show_cpu_freq")
+pub fn show_cpu_freq() -> i32 {
+    provide { std.Unsafe, Parts, idf.Log, idf.Early } {
+        idf.early_info(c"cpu_start", c"Pro cpu start user code")
+        let hertz = Parts.cpu_hertz()
+        if idf.early_on_at(idf.INFO) {
+            Parts.hertz(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: cpu freq: %d Hz\u{1b}[0m\n" } else { c"I (%lu) %s: cpu freq: %d Hz\n" }, idf.Log.timestamp(), c"cpu_start", hertz)
+        }
+        idf.OK
+    }
+}
+
+@export("__esp_system_init_fn_init_brownout")
+pub fn brownout() -> i32 {
+    provide { Parts } { if sdkconfig.ESP_BROWNOUT_DET != 0 { Parts.brownout() } }
+    idf.OK
+}
+
+@export("__esp_system_init_fn_init_newlib_time")
+pub fn time() -> i32 {
+    provide { Parts } { Parts.time() }
+    idf.OK
+}
+
+@export("__esp_system_init_fn_init_flash")
+pub fn flash() -> i32 {
+    provide { Parts, idf.Libc } {
+        Parts.flash_app()
+        idf.check(Parts.flash_chip() == idf.OK, c"startup_funcs.c", 95, c"__esp_system_init_fn_init_flash", c"flash_ret == ESP_OK")
+        if sdkconfig.SPI_FLASH_BROWNOUT_RESET != 0 { Parts.flash_reset_check() }
+        idf.OK
+    }
+}
+
+@export("__esp_system_init_fn_init_pm")
+pub fn power() -> i32 {
+    provide { Parts } { Parts.power() }
+    idf.OK
+}
+
+@export("__esp_system_init_fn_init_coexist")
+pub fn coexist() -> i32 {
+    provide { Parts } {
+        let _ = Parts.coexist_adapter(Parts.coexistence().raw().to_u32())
+        let _ = Parts.coexist()
+    }
+    idf.OK
+}
+
+/// The bootloader's watchdog has done its work by now.
+@export("__esp_system_init_fn_init_disable_rtc_wdt")
+pub fn disable_watchdog() -> i32 {
+    provide { Hal } {
+        let watchdog = Watchdog { kind: 0, registers: RTC_CONTROLLER }
+        Hal.unlock(mut watchdog)
+        Hal.disable(mut watchdog)
+        Hal.lock(mut watchdog)
+    }
+    idf.OK
+}
+
+pub fn root() {}
