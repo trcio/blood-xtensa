@@ -1,0 +1,6 @@
+# The functions dac_dma.c marks IRAM_ATTR: the DAC's interrupt handler calls them.
+[mapping:blood_dac_dma]
+archive: libesp_driver_dac.a
+entries:
+    dac_dma: dac_dma_periph_intr_is_triggered (noflash)
+    dac_dma: dac_dma_periph_intr_get_eof_desc (noflash)

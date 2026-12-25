@@ -1,0 +1,2 @@
+/// `components/esp_driver_dac/esp32/dac_dma.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "dac_dma", entry: "dac_dma.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,277 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_dac/esp32/dac_dma.c, with parts of
+// components/hal/esp32/include/hal/i2s_ll.h.
+
+/// The DMA behind the DAC's continuous mode, which on the ESP32 is I2S0's: every function
+/// `components/esp_driver_dac/esp32/dac_dma.c` exports. I2S0 sends 16-bit samples, whose high bytes the DAC
+/// takes, and its word clock is the DAC's rate.
+///
+/// C keeps an object of its own on the heap for the peripheral's address and whether it runs on the APLL. Here
+/// a static word says the latter.
+namespace dac_dma;
+
+/// The states of that word: not in use, or on one of the two clocks.
+priv const IDLE: u32 = 0
+priv const ON_PLL: u32 = 1
+priv const ON_APLL: u32 = 2
+
+priv const I2S0: u32 = 0x3FF4_F000
+priv const CONF: u32 = I2S0 + 0x08
+priv const INTR_STATUS: u32 = I2S0 + 0x10
+priv const INTR_ENABLE: u32 = I2S0 + 0x14
+priv const INTR_CLEAR: u32 = I2S0 + 0x18
+priv const FIFO_CONF: u32 = I2S0 + 0x20
+priv const CONF_CHANNEL: u32 = I2S0 + 0x2C
+priv const OUT_LINK: u32 = I2S0 + 0x30
+/// The descriptor whose end raised the interrupt.
+priv const OUT_LAST_DESCRIPTOR: u32 = I2S0 + 0x38
+priv const LINK_CONF: u32 = I2S0 + 0x60
+priv const CONF2: u32 = I2S0 + 0xA8
+priv const CLOCK_CONF: u32 = I2S0 + 0xAC
+priv const RATE_CONF: u32 = I2S0 + 0xB0
+
+priv const TX_RESET: u32 = 1
+priv const TX_FIFO_RESET: u32 = 1 << 2
+priv const TX_START: u32 = 1 << 4
+priv const TX_SLAVE: u32 = 1 << 6
+priv const TX_RIGHT_FIRST: u32 = 1 << 8
+priv const TX_MSB_SHIFT: u32 = 1 << 10
+priv const TX_SHORT_SYNC: u32 = 1 << 12
+priv const TX_MSB_RIGHT: u32 = 1 << 16
+/// One buffer sent, and all of them.
+priv const SENT: u32 = 1 << 12
+priv const ALL_SENT: u32 = 1 << 16
+priv const USE_DESCRIPTORS: u32 = 1 << 12
+priv const TX_FIFO_MODE: u32 = 7 << 13
+priv const TX_FIFO_MODE_FORCED: u32 = 1 << 19
+priv const TX_CHANNEL_MODE: u32 = 7
+priv const LINK_ADDRESS: u32 = 0xF_FFFF
+priv const LINK_STOP: u32 = 1 << 28
+priv const LINK_START: u32 = 1 << 29
+priv const OUT_RESET: u32 = 1 << 1
+priv const OUT_WRITE_BACK: u32 = 1 << 6
+priv const OUT_EOF_ON_EMPTY: u32 = 1 << 8
+priv const CAMERA: u32 = 1
+priv const TO_DAC: u32 = 1 << 5
+priv const CLOCK_FROM_APLL: u32 = 1 << 21
+priv const TX_BCK_DIVIDER: u32 = 63
+priv const TX_BITS: u32 = 63 << 12
+
+/// Bits in a sample, and clocks of one in each period of the bit clock (`I2S_LL_AD_BCK_FACTOR`).
+priv const SAMPLE_BITS: u32 = 16
+priv const BCK_FACTOR: u32 = 2
+/// `CLK_LL_APLL_MIN_HZ`.
+priv const APLL_LEAST: u32 = 5_303_031
+
+/// What [[intr_is_triggered]] answers: `DAC_DMA_EOF_INTR` and `DAC_DMA_TEOF_INTR`.
+priv const EVENT_SENT: u32 = 1
+priv const EVENT_ALL_SENT: u32 = 2
+
+/// `hal_utils_clk_div_t`.
+@repr(C) @derive(Copy)
+pub struct Divider { whole: u32, denominator: u32, numerator: u32 }
+
+priv extern service Data {
+    @c_static("blood_dac_dma", init: [0]) fn state() -> std.ffi.MutPtr<u32>;
+    @c_symbol("i2s_periph_signal") fn signals() -> std.ffi.Ptr<u8>;
+}
+
+priv extern service Driver {
+    fn occupy(kind: u32, port: u32, name: std.ffi.CStr) -> i32 = "i2s_platform_acquire_occupation";
+    fn vacate(kind: u32, port: u32) -> i32 = "i2s_platform_release_occupation";
+    fn apll_acquire() = "periph_rtc_apll_acquire";
+    fn apll_release() = "periph_rtc_apll_release";
+    fn apll_set(wanted: u32, mut real: u32) -> i32 = "periph_rtc_apll_freq_set";
+    fn apb_hertz() -> u32 = "esp_clk_apb_freq";
+    fn divide(source: u32, wanted: u32, mut divider: Divider) = "i2s_hal_calc_mclk_precise_division";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+    fn debug(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"DAC_DMA"
+priv const DEBUGS: bool = sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+
+@inline(always)
+priv fn state() -> u32 needs { Data } { Data.state().raw().to_u32() }
+
+/// Sets a bit, then clears it.
+@inline
+priv fn pulse(at: u32, bit: u32) needs { std.Unsafe } {
+    idf.reg_set(at, bit)
+    idf.reg_clear(at, bit)
+}
+@inline
+priv fn switch(at: u32, bit: u32, on: bool) needs { std.Unsafe } { idf.reg_field(at, bit, if on { bit } else { 0 }) }
+
+/// Tunes the APLL to the smallest multiple of `clock` it can make; what it makes, or 0.
+@overflow(wrap)
+priv fn set_apll(clock: u32) -> u32 needs { Driver, idf.Log } {
+    // The hardware divides by at least 2.
+    let times = APLL_LEAST / clock + 1
+    let wanted = clock * (if times < 2 { 2 } else { times })
+    let real: u32 = 0
+    let e = Driver.apll_set(wanted, mut real)
+    if e == idf.INVALID_ARG { return 0 }
+    if e == idf.INVALID_STATE {
+        idf.warn_number(TAG, c"W (%lu) %s: APLL is occupied already, it is working at %lu Hz\n", c"\u{1b}[0;33mW (%lu) %s: APLL is occupied already, it is working at %lu Hz\u{1b}[0m\n", real)
+    }
+    if DEBUGS {
+        Driver.debug(idf.DEBUG, TAG, c"D (%lu) %s: APLL expected frequency is %lu Hz, real frequency is %lu Hz\n", idf.Log.timestamp(), TAG, wanted, real, 0, 0, 0)
+    }
+    real
+}
+
+/// Sets I2S0's clocks for `hertz` samples a second, of the DAC's two channels together or in turn.
+@overflow(wrap)
+priv fn set_clock(hertz: u32, on_apll: bool) -> i32 needs { std.Unsafe, Driver, idf.Log } {
+    let bit_clock = hertz * BCK_FACTOR
+    let clock = bit_clock * SAMPLE_BITS
+    // The PLL's 160 MHz reaches from 19.6 kHz to 2.5 MHz.
+    let source = if on_apll { set_apll(clock) } else { Driver.apb_hertz() * 2 }
+    if source == 0 && on_apll { return refuse(idf.INVALID_ARG, c"s_dac_dma_periph_set_clock", 88, c"set APLL coefficients failed") }
+    let times = source / clock
+    // C divides as `float` and compares with 1.99.
+    if source.to_u64() * 100 <= clock.to_u64() * 199 {
+        return refuse(idf.INVALID_ARG, c"s_dac_dma_periph_set_clock", 96, c"Frequency is too large, the mclk division is below minimum value 2")
+    }
+    if times >= 256 { return refuse(idf.INVALID_ARG, c"s_dac_dma_periph_set_clock", 97, c"Frequency is too small, the mclk division exceed the maximum value 255") }
+    if DEBUGS {
+        Driver.debug(idf.DEBUG, TAG, c"D (%lu) %s: [sclk] %lu [mclk] %lu [mclk_div] %lu [bclk] %lu [bclk_div] %lu\n", idf.Log.timestamp(), TAG, source, clock, times, bit_clock, SAMPLE_BITS)
+    }
+    switch(CLOCK_CONF, CLOCK_FROM_APLL, on_apll)
+    let divider = Divider { whole: 0, denominator: 0, numerator: 0 }
+    Driver.divide(source, clock, mut divider)
+    idf.reg_field(CLOCK_CONF, 0xFF, divider.whole)
+    idf.reg_field(CLOCK_CONF, 63 << 8, divider.numerator << 8)
+    idf.reg_field(CLOCK_CONF, 63 << 14, divider.denominator << 14)
+    idf.reg_field(RATE_CONF, TX_BCK_DIVIDER, SAMPLE_BITS)
+    idf.OK
+}
+
+/// Sets I2S0 up to feed the DAC: standard slots, right first, 16 bits, one sample for both channels or one for
+/// each in turn.
+priv fn set_format(alternates: bool) needs { std.Unsafe } {
+    idf.reg_set(CONF2, TO_DAC)
+    idf.reg_clear(CONF2, CAMERA)
+    pulse(CONF, TX_RESET)
+    pulse(LINK_CONF, OUT_RESET)
+    idf.reg_clear(CONF, TX_SLAVE)
+    idf.reg_clear(FIFO_CONF, TX_FIFO_MODE)
+    idf.reg_field(RATE_CONF, TX_BITS, SAMPLE_BITS << 12)
+    idf.reg_field(FIFO_CONF, TX_FIFO_MODE, if alternates { 0 } else { 1 << 13 })
+    idf.reg_field(CONF_CHANNEL, TX_CHANNEL_MODE, if alternates { 0 } else { 1 })
+    idf.reg_clear(CONF, TX_MSB_SHIFT)
+    idf.reg_clear(CONF, TX_SHORT_SYNC)
+    idf.reg_clear(CONF, TX_MSB_RIGHT)
+    idf.reg_set(CONF, TX_RIGHT_FIRST)
+    idf.reg_set(FIFO_CONF, TX_FIFO_MODE_FORCED)
+    idf.reg_set(LINK_CONF, OUT_WRITE_BACK)
+    idf.reg_set(INTR_ENABLE, SENT | ALL_SENT)
+}
+
+@export("dac_dma_periph_init")
+pub fn init(hertz: u32, alternates: bool, on_apll: bool) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Log } {
+        if sdkconfig.DAC_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let e = Driver.occupy(0, 0, c"dac_dma")
+        if e != idf.OK { return refuse(e, c"dac_dma_periph_init", 116, c"Failed to acquire DAC DMA peripheral") }
+        if on_apll { Driver.apll_acquire() }
+        idf.store(state(), if on_apll { ON_APLL } else { ON_PLL })
+        let e = set_clock(hertz, on_apll)
+        if e != idf.OK {
+            let _ = refuse(e, c"dac_dma_periph_init", 126, c"Failed to set clock of DMA peripheral")
+            let _ = release()
+            return e
+        }
+        set_format(alternates)
+        idf.OK
+    }
+}
+
+priv fn release() -> i32 needs { std.Unsafe, Data, Driver, idf.Log } {
+    let now = idf.load(state())
+    if now == IDLE { return idf.OK }
+    let e = Driver.vacate(0, 0)
+    if e != idf.OK { return refuse(e, c"dac_dma_periph_deinit", 157, c"Failed to release DAC DMA peripheral") }
+    idf.reg_clear(INTR_ENABLE, SENT | ALL_SENT)
+    if now == ON_APLL { Driver.apll_release() }
+    idf.store(state(), IDLE)
+    idf.OK
+}
+
+@export("dac_dma_periph_deinit")
+pub fn deinit() -> i32 { provide { std.Unsafe, Data, Driver, idf.Log } { release() } }
+
+@export("dac_dma_periph_get_intr_signal")
+@overflow(wrap)
+pub fn get_intr_signal() -> i32 {
+    // `i2s_periph_signal[0].irq` is a byte.
+    provide { std.Unsafe, Data } { idf.load_u8(Data.signals().raw().to_u32() + 12).to_i32() }
+}
+
+@inline(never)
+priv fn reset_tx() needs { std.Unsafe } {
+    pulse(CONF, TX_RESET)
+    pulse(LINK_CONF, OUT_RESET)
+    pulse(LINK_CONF, OUT_RESET)
+    pulse(CONF, TX_FIFO_RESET)
+}
+
+@export("dac_dma_periph_enable")
+pub fn enable() {
+    provide { std.Unsafe } {
+        reset_tx()
+        idf.reg_set(FIFO_CONF, USE_DESCRIPTORS)
+        idf.reg_set(INTR_ENABLE, SENT)
+        idf.reg_set(CONF, TX_START)
+        idf.reg_set(LINK_CONF, OUT_EOF_ON_EMPTY)
+        idf.reg_set(LINK_CONF, OUT_WRITE_BACK)
+    }
+}
+
+@export("dac_dma_periph_disable")
+pub fn disable() {
+    provide { std.Unsafe } {
+        reset_tx()
+        idf.reg_clear(CONF, TX_START)
+        idf.reg_set(OUT_LINK, LINK_STOP)
+        idf.reg_clear(INTR_ENABLE, SENT)
+        idf.reg_clear(FIFO_CONF, USE_DESCRIPTORS)
+        idf.reg_clear(LINK_CONF, OUT_EOF_ON_EMPTY)
+        idf.reg_clear(LINK_CONF, OUT_WRITE_BACK)
+    }
+}
+
+/// Which events the interrupt is for, cleared as they are read.
+@export("dac_dma_periph_intr_is_triggered")
+pub fn intr_is_triggered() -> u32 {
+    provide { std.Unsafe } {
+        let status = idf.reg_read(INTR_STATUS)
+        // Another peripheral's interrupt on the same line.
+        if status == 0 { return 0 }
+        idf.reg_write(INTR_CLEAR, status)
+        (if status & SENT != 0 { EVENT_SENT } else { 0 }) | (if status & ALL_SENT != 0 { EVENT_ALL_SENT } else { 0 })
+    }
+}
+
+@export("dac_dma_periph_intr_get_eof_desc")
+pub fn intr_get_eof_desc() -> u32 { provide { std.Unsafe } { idf.reg_read(OUT_LAST_DESCRIPTOR) } }
+
+@export("dac_dma_periph_dma_trans_start")
+pub fn dma_trans_start(descriptor: u32) {
+    provide { std.Unsafe } {
+        idf.reg_field(OUT_LINK, LINK_ADDRESS, descriptor)
+        idf.reg_set(OUT_LINK, LINK_START)
+    }
+}
+
+pub fn root() {}
