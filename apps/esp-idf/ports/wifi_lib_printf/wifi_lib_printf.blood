@@ -1,0 +1,25 @@
+// SPDX-FileCopyrightText: 2016-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_wifi/src/lib_printf.c.
+
+/// What Espressif's Wi-Fi library prints through: every function `components/esp_wifi/src/lib_printf.c` exports, each a `printf` under a
+/// tag of its own. `lib_line.blood` has the rest.
+namespace wifi_lib_printf;
+
+@export("pp_printf", variadic: true)
+pub fn print_pp(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"pp", format, args) } }
+@export("sc_printf", variadic: true)
+pub fn print_smartconfig(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"smartconfig", format, args) } }
+@export("core_printf", variadic: true)
+pub fn print_core(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"core", format, args) } }
+@export("net80211_printf", variadic: true)
+pub fn print_net80211(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"net80211", format, args) } }
+@export("target_printf", variadic: true)
+pub fn print_target(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"target", format, args) } }
+@export("wapi_printf", variadic: true)
+pub fn print_wapi(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"wapi", format, args) } }
+@export("mesh_printf", variadic: true)
+pub fn print_mesh(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"mesh", format, args) } }
+
+pub fn root() {}

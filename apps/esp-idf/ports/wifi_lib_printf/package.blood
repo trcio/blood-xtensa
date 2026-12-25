@@ -1,0 +1,2 @@
+/// `components/esp_wifi/src/lib_printf.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "wifi_lib_printf", entry: "wifi_lib_printf.root", ffi: Ffi { symbols: ["*", "@asm"] } }

@@ -1,0 +1,46 @@
+// SPDX-FileCopyrightText: 2016-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_wifi/src/lib_printf.c and components/esp_phy/src/lib_printf.c, whose
+// `lib_printf` is the same.
+
+/// How Espressif's closed libraries print: a line of up to 78 characters as one of IDF's log, without the line ends and spaces it ends in.
+namespace lib_line;
+
+@repr(C)
+pub struct Line { words: [u32; 20] }
+
+/// [[print]], with the tag as a string.
+pub extern service Printing { fn print(tag: std.ffi.CStr, format: u32, args: std.ffi.VaList) -> i32 = "blood_lib_print"; }
+priv extern service Os {
+    fn format(mut out: Line, bytes: u32, format: u32, args: std.ffi.VaList) -> i32 = "vsnprintf";
+    fn finish(mut line: Line, bytes: i32, tag: u32) = "blood_lib_line";
+}
+priv extern service Out { fn line(level: u32, tag: u32, format: std.ffi.CStr, ...time: u32, tag2: u32, text: u32) = "esp_log_write"; }
+
+/// Prints a line, and answers its length, uncut. Weak, as both ports that share this file have one, and [[finish]] is too.
+@export("blood_lib_print", weak: true)
+pub fn print(tag: u32, format: u32, args: std.ffi.VaList) -> i32 {
+    provide { Os } {
+        let line = Line { words: [0; 20] }
+        let bytes = Os.format(mut line, 79, format, args)
+        Os.finish(mut line, bytes, tag)
+        bytes
+    }
+}
+
+/// Cuts the end and hands the line to the log, unless it has less than two characters. C starts at the length the whole line would have
+/// had, which for a long one is past the end of its buffer.
+@export("blood_lib_line", weak: true) @overflow(wrap)
+pub fn finish(line: u32, bytes: i32, tag: u32) {
+    provide { std.Unsafe, idf.Log, Out } {
+        let last = (if bytes > 78 { 78 } else { bytes }) - 1
+        while last >= 0 {
+            let c = idf.load_u8(line + last.to_u32())
+            if c != 10 && c != 13 && c != 32 { break }
+            idf.store_u8(line + last.to_u32(), 0)
+            last -= 1
+        }
+        if last > 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO { Out.line(idf.INFO, tag, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: %s\u{1b}[0m\n" } else { c"I (%lu) %s: %s\n" }, idf.Log.timestamp(), tag, line) }
+    }
+}
