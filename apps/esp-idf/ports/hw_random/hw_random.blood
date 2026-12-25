@@ -41,15 +41,21 @@ pub fn random() -> u32 {
     }
 }
 
+/// The buffer may be instruction RAM if it is made of whole words, as with C's `memcpy`: those are written as such.
 @export("esp_fill_random")
 @overflow(wrap)
 pub fn fill(buffer: u32, bytes: u32) {
-    provide { std.Unsafe, idf.Libc } {
+    provide { std.Unsafe, idf.Libc, idf.Words } {
         idf.check(buffer != 0, c"hw_random.c", 92, c"esp_fill_random", c"buf != NULL")
         let at = buffer
         let end = buffer + bytes
         while at != end {
             let word = random()
+            if at & 3 == 0 && end - at >= 4 {
+                idf.set_word(at, word)
+                at += 4
+                continue
+            }
             let stop = if end - at < 4 { end } else { at + 4 }
             while at != stop {
                 idf.store_u8(at, word & 0xFF)
