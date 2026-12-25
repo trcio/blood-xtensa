@@ -1,0 +1,2 @@
+/// `components/esp_phy/src/lib_printf.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "phy_lib_printf", entry: "phy_lib_printf.root", ffi: Ffi { symbols: ["*", "@asm"] } }

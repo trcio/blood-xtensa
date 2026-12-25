@@ -1,0 +1,15 @@
+// SPDX-FileCopyrightText: 2016-2022 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_phy/src/lib_printf.c.
+
+/// What Espressif's radio library prints through: every function `components/esp_phy/src/lib_printf.c` exports, each a `printf` under a
+/// tag of its own. `lib_line.blood` has the rest.
+namespace phy_lib_printf;
+
+@export("phy_printf", variadic: true)
+pub fn print_phy(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"phy", format, args) } }
+@export("rtc_printf", variadic: true)
+pub fn print_rtc(format: u32, mut args: std.ffi.VaList) -> i32 { provide { lib_line.Printing } { lib_line.Printing.print(c"rtc", format, args) } }
+
+pub fn root() {}
