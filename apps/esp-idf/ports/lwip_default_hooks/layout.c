@@ -12,7 +12,22 @@
 #endif
 #define N CONFIG_LWIP_IPV6_NUM_ADDRESSES
 #define CLIENT_DATA (((76 + N * 25 + 3) & ~3) + 8 * N + 20 + 4 * CONFIG_LWIP_NETIF_STATUS_CALLBACK)
-#define HOSTNAME (CLIENT_DATA + 4 * (4 + CONFIG_LWIP_NUM_NETIF_CLIENT_DATA))
+#ifdef CONFIG_LWIP_AUTOIP
+#define AUTOIP 1
+#else
+#define AUTOIP 0
+#endif
+#if defined(CONFIG_LWIP_AUTOIP) || defined(CONFIG_LWIP_DHCP_DOES_ARP_CHECK) || defined(CONFIG_LWIP_DHCP_DOES_ACD_CHECK)
+#define ACD 1
+#else
+#define ACD 0
+#endif
+#if defined(CONFIG_LWIP_PPP_SUPPORT) || defined(CONFIG_ESP_NETIF_BRIDGE_EN)
+#define ESP_NETIF_DATA 1
+#else
+#define ESP_NETIF_DATA 0
+#endif
+#define HOSTNAME (CLIENT_DATA + 4 * (3 + AUTOIP + ACD + ESP_NETIF_DATA + CONFIG_LWIP_NUM_NETIF_CLIENT_DATA))
 
 _Static_assert(offsetof(struct netif, next) == 0 && sizeof(ip_addr_t) == 24 && offsetof(ip_addr_t, u_addr) == 0, "next and ip_addr_t");
 _Static_assert(offsetof(struct netif, ip_addr) == 4 && offsetof(struct netif, netmask) == 28 && offsetof(struct netif, ip6_addr) == 76, "addresses");

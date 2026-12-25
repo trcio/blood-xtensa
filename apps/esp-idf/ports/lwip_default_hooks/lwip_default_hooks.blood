@@ -21,7 +21,11 @@ priv const COUNT6: u32 = sdkconfig.LWIP_IPV6_NUM_ADDRESSES
 priv const LIFETIMES: u32 = (ADDRESS6 + COUNT6 * (ADDRESS_BYTES + 1) + 3) & ~3u32
 /// Past the four functions and the driver's `state`.
 priv const CLIENT_DATA: u32 = LIFETIMES + 8 * COUNT6 + 20 + 4 * sdkconfig.LWIP_NETIF_STATUS_CALLBACK
-priv const HOSTNAME: u32 = CLIENT_DATA + 4 * (4 + sdkconfig.LWIP_NUM_NETIF_CLIENT_DATA)
+/// DHCP, IGMP and MLD6 each keep a pointer there, and AUTOIP, address conflict detection and esp_netif when they are on.
+priv const CLIENTS: u32 = 3 + sdkconfig.LWIP_AUTOIP
+    + (sdkconfig.LWIP_AUTOIP | sdkconfig.LWIP_DHCP_DOES_ARP_CHECK | sdkconfig.LWIP_DHCP_DOES_ACD_CHECK)
+    + (sdkconfig.LWIP_PPP_SUPPORT | sdkconfig.ESP_NETIF_BRIDGE_EN) + sdkconfig.LWIP_NUM_NETIF_CLIENT_DATA
+priv const HOSTNAME: u32 = CLIENT_DATA + 4 * CLIENTS
 priv const MTU: u32 = HOSTNAME + 4
 priv const HWADDR: u32 = HOSTNAME + 8
 priv const HWADDR_LEN: u32 = HWADDR + 6
