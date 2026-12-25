@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2020-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp-tls/esp-tls-crypto/esp_tls_crypto.c.
+
+/// SHA-1 and base64 for the WebSocket handshake: both functions `esp-tls-crypto/esp_tls_crypto.c` exports, over mbedTLS.
+namespace esp_tls_crypto;
+
+/// `mbedtls_sha1_context`: 92 bytes in software, 96 with the ESP32's SHA hardware.
+@repr(C) @derive(Copy)
+pub struct Block { a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32 }
+@repr(C)
+pub struct Context { a: Block, b: Block, c: Block }
+priv const NOTHING: Block = Block { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
+
+priv extern service Sha1 {
+    fn init(mut context: Context) = "mbedtls_sha1_init";
+    fn start(mut context: Context) -> i32 = "mbedtls_sha1_starts";
+    fn update(mut context: Context, input: u32, bytes: u32) -> i32 = "mbedtls_sha1_update";
+    fn finish(mut context: Context, out: u32) -> i32 = "mbedtls_sha1_finish";
+    fn free(mut context: Context) = "mbedtls_sha1_free";
+}
+priv extern service Base64 { fn encode(out: u32, space: u32, bytes: u32, input: u32, input_bytes: u32) -> i32 = "mbedtls_base64_encode"; }
+
+/// `MBEDTLS_ERR_PLATFORM_FEATURE_UNSUPPORTED`.
+priv const UNSUPPORTED: i32 = -0x72
+
+@export("esp_crypto_sha1")
+@overflow(wrap)
+pub fn sha1(input: u32, bytes: u32, out: u32) -> i32 {
+    provide { Sha1, idf.Log } {
+        if sdkconfig.MBEDTLS_SHA1_C == 0 && sdkconfig.MBEDTLS_HARDWARE_SHA == 0 {
+            idf.log_error(c"esp_crypto", c"Please enable CONFIG_MBEDTLS_SHA1_C or CONFIG_MBEDTLS_HARDWARE_SHA to support SHA1 operations")
+            return UNSUPPORTED
+        }
+        let context = Context { a: NOTHING, b: NOTHING, c: NOTHING }
+        Sha1.init(mut context)
+        let code = Sha1.start(mut context)
+        if code == 0 { code = Sha1.update(mut context, input, bytes) }
+        if code == 0 { code = Sha1.finish(mut context, out) }
+        Sha1.free(mut context)
+        if code != 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+            idf.Log.number(idf.ERROR, c"esp_crypto", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Error in calculating sha1 sum , Returned 0x%02X\u{1b}[0m\n" } else { c"E (%lu) %s: Error in calculating sha1 sum , Returned 0x%02X\n" }, idf.Log.timestamp(), c"esp_crypto", code.to_u32())
+        }
+        code
+    }
+}
+
+@export("esp_crypto_base64_encode")
+pub fn encode(out: u32, space: u32, bytes: u32, input: u32, input_bytes: u32) -> i32 { provide { Base64 } { Base64.encode(out, space, bytes, input, input_bytes) } }
+
+pub fn root() {}
