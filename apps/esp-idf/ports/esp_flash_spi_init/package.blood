@@ -1,0 +1,2 @@
+/// `components/spi_flash/esp_flash_spi_init.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_flash_spi_init", entry: "esp_flash_spi_init.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/spi_flash/esp_flash_spi_init.c.
+
+/// Setting up the main flash, and flash chips on the other SPI buses: every function and variable
+/// `components/spi_flash/esp_flash_spi_init.c` exports on the ESP32.
+namespace esp_flash_spi_init;
+
+/// `esp_flash_t`, by byte offset.
+priv const HOST: u32 = 0
+priv const OS_FUNC: u32 = 8
+priv const OS_FUNC_DATA: u32 = 12
+priv const READ_MODE: u32 = 16
+priv const SIZE: u32 = 20
+priv const CHIP_BYTES: u32 = 32
+/// `esp_flash_os_functions_t.start` and `.end`, `memspi_host_inst_t` and `esp_rom_spiflash_chip_t.chip_size`.
+priv const START: u32 = 0
+priv const END: u32 = 4
+priv const HOST_BYTES: u32 = 48
+priv const ROM_CHIP_SIZE: u32 = 4
+
+/// `esp_flash_spi_device_config_t`.
+priv const CONFIG_HOST: u32 = 0
+priv const CONFIG_CS_PIN: u32 = 4
+priv const CONFIG_IO_MODE: u32 = 8
+priv const CONFIG_INPUT_DELAY: u32 = 16
+priv const CONFIG_CS_ID: u32 = 20
+priv const CONFIG_MHZ: u32 = 24
+
+/// `memspi_host_config_t`. `cs_setup`, `iomux` and the two at the end stand for the word their byte is the first of,
+/// and `modes` for three `bool`s about octal flash and timing that stay 0 here.
+@repr(C) @derive(Copy)
+pub struct HostConfig {
+    extra_dummy: u32, cs_hold: u32, cs_setup: u32, clock_config: u32, iomux: u32, input_delay_ns: u32, speed: u32, host_id: i32, cs_num: i32, modes: u32, default_io_mode: u32,
+    freq_mhz: u32, clock_src_freq: u32, suspend: u32
+}
+/// `SPI_FLASH_LL_CLOCK_FREQUENCY_MHZ`.
+priv const CLOCK_MHZ: u32 = 80
+
+/// `spi_signal_conn_t`: the signals and pins of an SPI bus, a byte each but for `func`.
+priv const SIGNALS_BYTES: u32 = 32
+priv const D_IN: u32 = 6
+priv const Q_IN: u32 = 7
+priv const WP_IN: u32 = 8
+priv const HD_IN: u32 = 9
+priv const CS_OUT: u32 = 10
+priv const CS_IN: u32 = 13
+priv const FUNCTION: u32 = 24
+
+/// `spi_bus_lock_dev_config_t`: `SPI_BUS_LOCK_DEV_FLAG_CS_REQUIRED`.
+@repr(C) @derive(Copy)
+pub struct DeviceConfig { flags: u32 }
+priv const CS_REQUIRED: u32 = 1
+
+/// The GPIO matrix and the pads: `enable_w1ts` and `enable1_w1ts`, `pin[0]` with its `pad_driver`, `func_in_sel_cfg[0]`
+/// with its `sig_in_sel`, `DR_REG_IO_MUX_BASE` with `FUN_IE` and the field `MCU_SEL`, and `PIN_FUNC_GPIO`.
+priv const ENABLE_SET: u32 = 0x3FF4_4024
+priv const ENABLE1_SET: u32 = 0x3FF4_4030
+priv const PINS: u32 = 0x3FF4_4088
+priv const OPEN_DRAIN: u32 = 1 << 2
+priv const INPUTS: u32 = 0x3FF4_4130
+priv const THROUGH_MATRIX: u32 = 1 << 7
+priv const MUX: u32 = 0x3FF4_9000
+priv const PAD_INPUT: u32 = 1 << 9
+priv const PAD_FUNCTION: u32 = 7 << 12
+priv const PAD_GPIO: u32 = 2
+/// `SOC_GPIO_VALID_OUTPUT_GPIO_MASK`.
+priv const OUTPUTS: u64 = 0x3_0EFF_FFFF
+
+/// `SPI1_HOST`, and `SOC_SPI_PERIPH_CS_NUM`.
+priv const SPI1: i32 = 0
+priv const CS_COUNT: i32 = 3
+/// `MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT`, and `ESP_ERR_FLASH_SIZE_NOT_MATCH`.
+priv const CAP_INTERNAL_8BIT: u32 = 1 << 11 | 1 << 2
+priv const SIZE_NOT_MATCH: i32 = 0x104
+priv const SHARED_BUS: bool = sdkconfig.SPI_FLASH_SHARE_SPI1_BUS != 0
+
+/// The speed in MHz and the `esp_flash_io_mode_t` the project is set to: `SPI_FLASH_QIO`, `_QOUT`, `_DIO` and `_DOUT`.
+priv const DEFAULT_MHZ: u32 = if sdkconfig.ESPTOOLPY_FLASHFREQ_80M != 0 { 80 } else { if sdkconfig.ESPTOOLPY_FLASHFREQ_40M != 0 { 40 } else { if sdkconfig.ESPTOOLPY_FLASHFREQ_26M != 0 { 26 } else { 20 } } }
+priv const DEFAULT_MODE: u32 = if sdkconfig.ESPTOOLPY_FLASHMODE_QIO != 0 { 5 } else { if sdkconfig.ESPTOOLPY_FLASHMODE_QOUT != 0 { 4 } else { if sdkconfig.ESPTOOLPY_FLASHMODE_DIO != 0 { 3 } else { 2 } } }
+
+priv extern service Data {
+    @c_static("esp_flash_default_chip", init: [0]) fn default_chip() -> std.ffi.MutPtr<u32>;
+    /// `default_chip` and `esp_flash_default_host`. Until the system is up, the chip works without it. C fills in its host
+    /// and mode here too; [[init_default_chip]] does, because the compiler refuses a static that is both used and named in
+    /// another's `init`.
+    @c_static("blood_flash_main_chip", init: [0, 0, "esp_flash_noos_functions", 0, 0, 0, 0, 0]) fn chip() -> std.ffi.MutPtr<u32>;
+    @c_static("blood_flash_main_host", init: [0; 12]) fn host() -> std.ffi.MutPtr<u32>;
+    @c_symbol("g_rom_flashchip") fn rom_chip() -> std.ffi.Ptr<u32>;
+    @c_symbol("spi_periph_signal") fn signals() -> std.ffi.Ptr<u32>;
+    @c_symbol("GPIO_PIN_MUX_REG_OFFSET") fn mux_offsets() -> std.ffi.Ptr<u32>;
+    @c_symbol("g_flash_guard_default_ops") fn guard() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Os {
+    fn allocate(bytes: u32, caps: u32) -> u32 = "heap_caps_malloc";
+    fn init_functions(chip: u32, host: i32, device: u32) -> i32 = "esp_flash_init_os_functions";
+    fn deinit_functions(chip: u32, mut device: u32) -> i32 = "esp_flash_deinit_os_functions";
+    fn enable_functions(chip: u32) -> i32 = "esp_flash_app_enable_os_functions";
+    fn init_bus_lock() -> i32 = "esp_flash_init_main_bus_lock";
+    fn init_host(host: u32, config: HostConfig) -> i32 = "memspi_host_init_pointers";
+    fn init_chip(chip: u32) -> i32 = "esp_flash_init_main";
+    fn check_32bit() -> i32 = "esp_mspi_32bit_address_flash_feature_check";
+    fn init_lock() = "spi_flash_init_lock";
+    fn set_guard(functions: u32) = "spi_flash_guard_set";
+    fn reset_counters() = "esp_flash_reset_counters";
+    fn sizes(format: std.ffi.CStr, ...time: u32, tag: std.ffi.CStr, found: u32, set: u32) = "esp_rom_printf";
+}
+
+priv extern service Bus {
+    fn lock_of(host: i32) -> u32 = "spi_bus_lock_get_by_id";
+    fn register(lock: u32, config: DeviceConfig, mut device: u32) -> i32 = "spi_bus_lock_register_dev";
+    fn unregister(device: u32) = "spi_bus_lock_unregister_dev";
+    fn id_of(device: u32) -> i32 = "spi_bus_lock_get_dev_id";
+}
+
+priv extern service Pins {
+    fn connect_out(pin: u32, signal: u32, inverted: bool, enable_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+    fn connect_in(pin: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+}
+
+priv extern service Call { @indirect fn run(function: u64, arg: u32) -> i32; }
+
+/// This file's own functions, called by name: `linker.lf` places the first one.
+priv extern service Own {
+    fn init_cs(chip: u32, pin: u32, signals: u32, iomux: bool, id: u32) = "blood_flash_cs_initialize";
+    fn remove(chip: u32) -> i32 = "spi_bus_remove_flash_device";
+}
+
+/// `ESP_LOGE(TAG, text)`, in line, since a function that is handed a `CStr` checks it.
+@inline(always)
+priv fn complain(text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"spi_flash", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"spi_flash", text) }
+}
+
+/// `_ESP_LOG_EARLY_ENABLED(ESP_LOG_WARN)`.
+@inline
+priv fn early_warnings() -> bool needs { std.Unsafe, idf.Early } {
+    sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN && (if sdkconfig.LOG_DYNAMIC_LEVEL_CONTROL != 0 { idf.Early.level().read_unchecked() } else { sdkconfig.LOG_DEFAULT_LEVEL }) >= idf.WARN
+}
+
+@inline(always) @overflow(wrap)
+priv fn signals_of(host: i32) -> u32 needs { Data } { Data.signals().raw().to_u32() + host.to_u32() * SIGNALS_BYTES }
+
+/// Whether an input signal comes straight from its own pad and not through the GPIO matrix.
+@inline @overflow(wrap)
+priv fn straight(signal: u32) -> bool needs { std.Unsafe } { idf.reg_read(INPUTS + 4 * signal) & THROUGH_MATRIX == 0 }
+
+/// Gives the chip its select line. On SPI1 that disturbs the lines the cache reads flash by, so the cache is off
+/// meanwhile: this is in IRAM, and it reads what it needs of the bus from flash first.
+@export("blood_flash_cs_initialize")
+@overflow(wrap)
+pub fn init_cs(chip: u32, pin: u32, signals: u32, iomux: bool, id: u32) {
+    provide { std.Unsafe, Data, Pins } {
+        let (input, output, function) = (idf.load_u8(signals + CS_IN), idf.load_u8(signals + CS_OUT + id), idf.load(signals + FUNCTION))
+        let pad = MUX + idf.load_u8(Data.mux_offsets().raw().to_u32() + pin)
+        let functions = idf.load(chip + OS_FUNC)
+        let (start, end) = (idf.load(functions + START), idf.load(functions + END))
+        let context = idf.load(chip + OS_FUNC_DATA)
+        // Every chip has both. Said here, so that the calls below need no check that would report through flash.
+        if start == 0 || end == 0 { return }
+        provide { Call } { let _ = Call.run(start.to_u64(), context) }
+        idf.reg_set(pad, PAD_INPUT)
+        if iomux {
+            idf.reg_field(pad, PAD_FUNCTION, function << 12)
+        } else {
+            if pin < 32 { idf.reg_write(ENABLE_SET, 1 << pin) } else { idf.reg_field(ENABLE1_SET, 0xFF, 1 << (pin - 32)) }
+            idf.reg_clear(PINS + 4 * pin, OPEN_DRAIN)
+            Pins.connect_out(pin, output, false, false)
+            if id == 0 { Pins.connect_in(pin, input, false) }
+            idf.reg_field(pad, PAD_FUNCTION, PAD_GPIO << 12)
+        }
+        provide { Call } { let _ = Call.run(end.to_u64(), context) }
+    }
+}
+
+/// Finds the chip's place on its bus: which select line it has, and its handle in the bus lock where there is one.
+@inline @overflow(wrap)
+priv fn acquire_device(config: u32, mut id: i32, mut device: u32) -> i32 needs { std.Unsafe, Bus, idf.Log } {
+    let host = idf.load_i32(config + CONFIG_HOST)
+    if host != SPI1 || SHARED_BUS {
+        let e = Bus.register(Bus.lock_of(host), DeviceConfig { flags: CS_REQUIRED }, mut device)
+        if e == idf.OK { id = Bus.id_of(device) } else if e == idf.NOT_SUPPORTED { complain(c"No free CS.") } else if e == idf.INVALID_ARG {
+            complain(c"Bus lock not initialized (check CONFIG_SPI_FLASH_SHARE_SPI1_BUS).")
+        }
+        return e
+    }
+    let wanted = idf.load_i32(config + CONFIG_CS_ID)
+    // The main flash has the first one.
+    if wanted >= CS_COUNT || wanted <= 0 {
+        complain(c"Not valid CS.")
+        return idf.INVALID_ARG
+    }
+    id = wanted
+    idf.OK
+}
+
+/// Fills in the chip and its host, once there is memory for both.
+@inline @overflow(wrap)
+priv fn set_up(chip: u32, host: u32, config: u32) -> i32 needs { std.Unsafe, Data, Os, Bus, Own, idf.Libc, idf.Log } {
+    let bus = idf.load_i32(config + CONFIG_HOST)
+    let id: i32 = -1
+    let device: u32 = 0
+    let e = acquire_device(config, mut id, mut device)
+    if e != idf.OK { return e }
+    // As in C, the bus lock keeps the device when this fails: nothing has its handle.
+    e = Os.init_functions(chip, bus, device)
+    if e != idf.OK { return e }
+    idf.check(bus != SPI1 || id != 0, c"esp_flash_spi_init.c", 268, c"spi_bus_add_flash_device", c"config->host_id != SPI1_HOST || dev_id != 0")
+    let signals = signals_of(bus)
+    let iomux = straight(idf.load_u8(signals + D_IN)) && straight(idf.load_u8(signals + Q_IN)) && straight(idf.load_u8(signals + WP_IN)) && straight(idf.load_u8(signals + HD_IN))
+    e = Os.init_host(host, HostConfig {
+        extra_dummy: 0, cs_hold: 0, cs_setup: 0, clock_config: 0, iomux: if iomux { 1 } else { 0 }, input_delay_ns: idf.load(config + CONFIG_INPUT_DELAY), speed: 0, host_id: bus, cs_num: id,
+        modes: 0, default_io_mode: 0, freq_mhz: idf.load(config + CONFIG_MHZ), clock_src_freq: CLOCK_MHZ, suspend: 0
+    })
+    if e != idf.OK { return e }
+    let pin = idf.load(config + CONFIG_CS_PIN)
+    let cs_input = idf.load_u8(signals + CS_IN)
+    // C compares the pin with the number of the signal, not with the bus's own pin for it.
+    Own.init_cs(chip, pin, signals, straight(cs_input) && pin == cs_input, id.to_u32())
+    idf.OK
+}
+
+@export("spi_bus_add_flash_device")
+@overflow(wrap)
+pub fn add_flash_device(out: u32, config: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Bus, Own, idf.Libc, idf.Log } {
+        if out == 0 { return idf.INVALID_ARG }
+        let pin = idf.load(config + CONFIG_CS_PIN)
+        if pin >= 64 || OUTPUTS >> pin & 1 == 0 { return idf.INVALID_ARG }
+        let caps = if idf.load_i32(config + CONFIG_HOST) == SPI1 { CAP_INTERNAL_8BIT } else { idf.CAP_DEFAULT }
+        let chip = Os.allocate(CHIP_BYTES, caps)
+        if chip == 0 { return idf.NO_MEM }
+        let host = Os.allocate(HOST_BYTES, caps)
+        for word in 0..CHIP_BYTES / 4 { idf.store(chip + 4 * word, 0) }
+        idf.store(chip + HOST, host)
+        idf.store(chip + READ_MODE, idf.load(config + CONFIG_IO_MODE))
+        let e = if host == 0 { idf.NO_MEM } else { set_up(chip, host, config) }
+        if e == idf.OK { idf.store(out, chip) } else { let _ = Own.remove(chip) }
+        e
+    }
+}
+
+@export("spi_bus_remove_flash_device")
+@overflow(wrap)
+pub fn remove_flash_device(chip: u32) -> i32 {
+    provide { std.Unsafe, Os, Bus, idf.Libc } {
+        if chip == 0 { return idf.INVALID_ARG }
+        let device: u32 = 0
+        let _ = Os.deinit_functions(chip, mut device)
+        if device != 0 { Bus.unregister(device) }
+        idf.Libc.free(idf.load(chip + HOST))
+        idf.Libc.free(chip)
+        idf.OK
+    }
+}
+
+@export("esp_flash_init_default_chip")
+@overflow(wrap)
+pub fn init_default_chip() -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Log, idf.Early } {
+        let chip = Data.chip().raw().to_u32()
+        let host = Data.host().raw().to_u32()
+        idf.store(chip + HOST, host)
+        idf.store(chip + READ_MODE, DEFAULT_MODE)
+        let e = Os.init_host(host, HostConfig {
+            extra_dummy: 0, cs_hold: 0, cs_setup: 1, clock_config: 0, iomux: 0, input_delay_ns: 0, speed: 0, host_id: SPI1, cs_num: 0, modes: 0, default_io_mode: 0, freq_mhz: DEFAULT_MHZ,
+            clock_src_freq: CLOCK_MHZ, suspend: 0
+        })
+        if e != idf.OK { return e }
+        e = Os.init_chip(chip)
+        if e != idf.OK { return e }
+        // The size in the header of the binary image, which the ROM read, is the one that counts.
+        let set = idf.load(Data.rom_chip().raw().to_u32() + ROM_CHIP_SIZE)
+        let found = idf.load(chip + SIZE)
+        if found < set {
+            if idf.early_on() {
+                Os.sizes(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Detected size(%dk) smaller than the size in the binary image header(%dk). Probe failed.\u{1b}[0m\n" } else {
+                    c"E (%lu) %s: Detected size(%dk) smaller than the size in the binary image header(%dk). Probe failed.\n"
+                }, idf.Log.timestamp(), c"spi_flash", found / 1024, set / 1024)
+            }
+            return SIZE_NOT_MATCH
+        }
+        if found > set && early_warnings() {
+            Os.sizes(if sdkconfig.LOG_COLORS != 0 {
+                c"\u{1b}[0;33mW (%lu) %s: Detected size(%dk) larger than the size in the binary image header(%dk). Using the size in the binary image header.\u{1b}[0m\n"
+            } else { c"W (%lu) %s: Detected size(%dk) larger than the size in the binary image header(%dk). Using the size in the binary image header.\n" }, idf.Log.timestamp(), c"spi_flash",
+                found / 1024, set / 1024)
+        }
+        if set > 16 * 1024 * 1024 {
+            e = Os.check_32bit()
+            if e != idf.OK {
+                if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && idf.early_on() {
+                    idf.Early.check(if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"spi_flash",
+                        c"esp_flash_init_default_chip", 415, c"32bit address feature check failed")
+                }
+                return e
+            }
+        }
+        idf.store(chip + SIZE, set)
+        idf.store(Data.default_chip().raw().to_u32(), chip)
+        idf.OK
+    }
+}
+
+@export("esp_flash_app_init")
+pub fn app_init() -> i32 {
+    provide { Data, Os } {
+        Os.init_lock()
+        Os.set_guard(Data.guard().raw().to_u32())
+        if sdkconfig.SPI_FLASH_ENABLE_COUNTERS != 0 { Os.reset_counters() }
+        if SHARED_BUS {
+            let e = Os.init_bus_lock()
+            if e != idf.OK { return e }
+        }
+        Os.enable_functions(Data.chip().raw().to_u32())
+    }
+}
+
+pub fn root() {}

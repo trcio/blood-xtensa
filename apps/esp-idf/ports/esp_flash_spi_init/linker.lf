@@ -1,0 +1,5 @@
+# The one function esp_flash_spi_init.c marks IRAM_ATTR, cs_initialize there.
+[mapping:blood_esp_flash_spi_init]
+archive: libspi_flash.a
+entries:
+    esp_flash_spi_init: blood_flash_cs_initialize (noflash)
