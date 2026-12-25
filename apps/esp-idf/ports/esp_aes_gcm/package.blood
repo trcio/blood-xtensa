@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/aes/esp_aes_gcm.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "esp_aes_gcm", entry: "esp_aes_gcm.root", ffi: Ffi { symbols: ["*", "@asm"] } }

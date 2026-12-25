@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/aes/esp_aes_gcm.c.
+
+/// AES-GCM for mbedTLS, whose `mbedtls_gcm_*` are other names of these: every function `aes/esp_aes_gcm.c` exports, as the ESP32 has them. The hardware
+/// encrypts, in counter mode, and the hash that makes the tag is worked out here. Other ciphers go to mbedTLS's own GCM.
+///
+/// As in C, a key set on a context that has started a message already keeps the last key's hash, so a context takes one key, and each [[update]] but the
+/// last has to be whole blocks.
+namespace esp_aes_gcm;
+
+/// `esp_gcm_context`, by byte offset: the hash's key H, the hash so far, the counter, sixteen multiples of H by their low and high 64 bits, the first
+/// counter, the nonce, how much there was of either kind of data, which way this goes, the key, how far it is, and the context for another cipher.
+priv const KEY_OF_HASH: u32 = 0
+priv const HASH: u32 = 16
+priv const COUNTER: u32 = 32
+priv const LOWS: u32 = 48
+priv const HIGHS: u32 = 176
+priv const FIRST_COUNTER: u32 = 304
+priv const NONCE: u32 = 320
+priv const NONCE_BYTES: u32 = 324
+priv const AAD_BYTES: u32 = 328
+priv const DATA_BYTES: u32 = 336
+priv const MODE: u32 = 340
+priv const AAD: u32 = 344
+priv const AES: u32 = 348
+priv const AES_KEY_BYTES: u32 = 348
+priv const AES_KEY: u32 = 350
+priv const STATE: u32 = 384
+priv const OTHER: u32 = 388
+priv const CONTEXT_BYTES: u32 = 392
+
+/// `esp_aes_gcm_state`.
+priv const NEW: u32 = 0
+priv const STARTED: u32 = 1
+priv const UPDATED: u32 = 2
+
+/// `ESP_AES_ENCRYPT` and `ESP_AES_DECRYPT`.
+priv const ENCRYPT: i32 = 1
+priv const DECRYPT: i32 = 0
+/// `MBEDTLS_CIPHER_ID_AES`.
+priv const IS_AES: u32 = 2
+/// `MBEDTLS_ERR_*`.
+priv const NOT_AUTHENTIC: i32 = -0x12
+priv const BAD_INPUT: i32 = -0x14
+priv const INVALID_KEY_LENGTH: i32 = -0x20
+priv const NO_MEMORY: i32 = -0x6180
+
+/// Whether other ciphers work too.
+priv const HAS_OTHERS: bool = sdkconfig.MBEDTLS_GCM_SUPPORT_NON_AES_CIPHER != 0
+
+@repr(C) @derive(Copy)
+pub struct Block { a: u32, b: u32, c: u32, d: u32 }
+
+/// `esp_aes.c`.
+priv extern service Aes {
+    fn ecb(context: u32, mode: i32, input: u32, out: u32) -> i32 = "esp_aes_crypt_ecb";
+    fn ctr(context: u32, bytes: u32, mut offset: u32, counter: u32, mut stream: Block, input: u32, out: u32) -> i32 = "esp_aes_crypt_ctr";
+}
+/// mbedTLS's own GCM, whose context's size `layout.c` has, as mbedTLS's options change it.
+priv extern service Soft {
+    @c_symbol("blood_gcm_soft_bytes") fn context_bytes() -> std.ffi.Ptr<u8>;
+    fn init(context: u32) = "mbedtls_gcm_init_soft";
+    fn free(context: u32) = "mbedtls_gcm_free_soft";
+    fn set_key(context: u32, cipher: u32, key: u32, bits: u32) -> i32 = "mbedtls_gcm_setkey_soft";
+    fn start(context: u32, mode: i32, nonce: u32, nonce_bytes: u32) -> i32 = "mbedtls_gcm_starts_soft";
+    fn update_aad(context: u32, aad: u32, bytes: u32) -> i32 = "mbedtls_gcm_update_ad_soft";
+    fn update(context: u32, input: u32, bytes: u32, out: u32, space: u32, written: u32) -> i32 = "mbedtls_gcm_update_soft";
+    fn finish(context: u32, out: u32, space: u32, written: u32, tag: u32, tag_bytes: u32) -> i32 = "mbedtls_gcm_finish_soft";
+    fn seal(context: u32, mode: i32, bytes: u32, nonce: u32, nonce_bytes: u32, aad: u32, aad_bytes: u32, input: u32, out: u32, tag_bytes: u32, tag: u32) -> i32 = "mbedtls_gcm_crypt_and_tag_soft";
+    fn open(context: u32, bytes: u32, nonce: u32, nonce_bytes: u32, aad: u32, aad_bytes: u32, tag: u32, tag_bytes: u32, input: u32, out: u32) -> i32 = "mbedtls_gcm_auth_decrypt_soft";
+}
+/// This file's own, by C names.
+priv extern service Own {
+    fn start(context: u32, mode: i32, nonce: u32, nonce_bytes: u32) -> i32 = "esp_aes_gcm_starts";
+    fn update_aad(context: u32, aad: u32, bytes: u32) -> i32 = "esp_aes_gcm_update_ad";
+    fn update(context: u32, input: u32, bytes: u32, out: u32, space: u32, mut written: u32) -> i32 = "esp_aes_gcm_update";
+    fn finish(context: u32, out: u32, space: u32, mut written: u32, tag: u32, tag_bytes: u32) -> i32 = "esp_aes_gcm_finish";
+    fn seal_and_tell(context: u32, mode: i32, bytes: u32, nonce: u32, nonce_bytes: u32, aad: u32, aad_bytes: u32, input: u32, out: u32, tag_bytes: u32, mut tag: Block) -> i32 = "esp_aes_gcm_crypt_and_tag";
+    fn multiply(context: u32, hash: u32) = "blood_gcm_multiply";
+    fn hash_block(context: u32, block: Block, bytes: u32, hash: u32) = "blood_gcm_hash";
+    fn hash(context: u32, input: u32, bytes: u32, hash: u32) = "blood_gcm_hash";
+}
+/// Four bits of a 128-bit shift to the right and a sum with it, by [[low]] for its last word, [[middle]] for the two before it and [[high]] for the first. Then
+/// where a table has an entry for four bits of a word, for which LLVM keeps a mask in a register, and a word's bytes in the other order. They are whole steps,
+/// as LLVM begins the next one before it ends the last, and has no registers for both. They use the shift register, which it isn't told, so no function with
+/// one of these may shift a wide number, or any by an amount it only knows as it runs.
+priv extern service Turn {
+    @asm("ssai 4 ; src %0, %1, %2 ; xor %0, %0, %3") fn low(above: u32, own: u32, added: u32) -> u32;
+    @asm("src %0, %1, %2 ; xor %0, %0, %3") fn middle(above: u32, own: u32, added: u32) -> u32;
+    @asm("srli %0, %1, 4 ; xor %0, %0, %2 ; xor %0, %0, %3") fn high(own: u32, added: u32, back: u32) -> u32;
+    @asm("extui %0, %1, 0, 4 ; addx4 %0, %0, %2") fn word_of(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 0, 4 ; addx8 %0, %0, %2") fn pair_0(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 4, 4 ; addx8 %0, %0, %2") fn pair_4(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 8, 4 ; addx8 %0, %0, %2") fn pair_8(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 12, 4 ; addx8 %0, %0, %2") fn pair_12(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 16, 4 ; addx8 %0, %0, %2") fn pair_16(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 20, 4 ; addx8 %0, %0, %2") fn pair_20(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 24, 4 ; addx8 %0, %0, %2") fn pair_24(n: u32, table: u32) -> u32;
+    @asm("extui %0, %1, 28, 4 ; addx8 %0, %0, %2") fn pair_28(n: u32, table: u32) -> u32;
+    @asm("ssai 8 ; srli %0, %1, 16 ; src %0, %0, %1 ; src %0, %0, %0 ; src %0, %1, %0") fn swapped(n: u32) -> u32;
+}
+/// What the four bits a shift drops come back as, for the field's polynomial.
+priv extern service Table {
+    @c_static("blood_gcm_dropped", init: [
+        0x0000_0000, 0x1C20_0000, 0x3840_0000, 0x2460_0000, 0x7080_0000, 0x6CA0_0000, 0x48C0_0000, 0x54E0_0000,
+        0xE100_0000, 0xFD20_0000, 0xD940_0000, 0xC560_0000, 0x9180_0000, 0x8DA0_0000, 0xA9C0_0000, 0xB5E0_0000
+    ], const: true) fn dropped() -> std.ffi.Ptr<u32>;
+}
+
+@inline(always)
+priv fn refuse(text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { idf.Log.text(idf.ERROR, c"esp-aes-gcm", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"esp-aes-gcm", text) }
+    BAD_INPUT
+}
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn set_block(at: u32, value: Block) needs { std.Unsafe } {
+    set(at, 0, value.a)
+    set(at, 4, value.b)
+    set(at, 8, value.c)
+    set(at, 12, value.d)
+}
+priv const ZERO: Block = Block { a: 0, b: 0, c: 0, d: 0 }
+/// The context for another cipher, or 0.
+@inline(always)
+priv fn other(context: u32) -> u32 needs { std.Unsafe } { if HAS_OTHERS { get(context, OTHER) } else { 0 } }
+
+// The hash.
+
+/// A word whose high byte comes first. By bytes, for a function that shifts wide numbers, see [[Turn]].
+@inline(always) @overflow(wrap)
+priv fn big(at: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at) << 24 | idf.load_u8(at + 1) << 16 | idf.load_u8(at + 2) << 8 | idf.load_u8(at + 3) }
+/// `gcm_gen_table`: H times each number of four bits, where the highest bit is the 1. A right shift by one, with the bit it drops put back at the top, is a
+/// product by the next power, and the others are sums.
+@inline(always) @overflow(wrap)
+priv fn make_table(context: u32) needs { std.Unsafe } {
+    let high = big(context + KEY_OF_HASH).to_u64() << 32 | big(context + KEY_OF_HASH + 4).to_u64()
+    let low = big(context + KEY_OF_HASH + 8).to_u64() << 32 | big(context + KEY_OF_HASH + 12).to_u64()
+    set_multiple(context, 0, 0, 0)
+    set_multiple(context, 8, low, high)
+    let i: u32 = 4
+    while i != 0 {
+        let dropped = low & 1
+        low = high << 63 | low >> 1
+        high = high >> 1 ^ (if dropped != 0 { 0xE100_0000_0000_0000u64 } else { 0 })
+        set_multiple(context, i, low, high)
+        i = i / 2
+    }
+    i = 2
+    while i != 16 {
+        for j in 1..i { set_multiple(context, i + j, idf.load_wide(context + LOWS + 8 * i) ^ idf.load_wide(context + LOWS + 8 * j), idf.load_wide(context + HIGHS + 8 * i) ^ idf.load_wide(context + HIGHS + 8 * j)) }
+        i = i * 2
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn set_multiple(context: u32, n: u32, low: u64, high: u64) needs { std.Unsafe } {
+    idf.store_wide(context + LOWS + 8 * n, low)
+    idf.store_wide(context + HIGHS + 8 * n, high)
+}
+
+/// Adds a multiple of H, `n` pairs of words on from the context, to four bits more of the product: `z` goes four bits to the right, and what that drops comes
+/// back at the top.
+@inline(always) @overflow(wrap)
+priv fn four_bits(mut z: Block, dropped: u32, multiple: u32) needs { std.Unsafe, Turn } {
+    let at = Turn.word_of(z.d, dropped)
+    let (d, c, b, a, back) = (idf.load(multiple + LOWS), idf.load(multiple + LOWS + 4), idf.load(multiple + HIGHS), idf.load(multiple + HIGHS + 4), idf.load(at))
+    z.d = Turn.low(z.c, z.d, d)
+    z.c = Turn.middle(z.b, z.c, c)
+    z.b = Turn.middle(z.a, z.b, b)
+    z.a = Turn.high(z.a, a, back)
+}
+
+/// `gcm_mult`: `hash`, on a word, times H.
+@export("blood_gcm_multiply")
+@overflow(wrap)
+pub fn multiply(context: u32, hash: u32) {
+    provide { std.Unsafe, Table, Turn } {
+        let (dropped, z, at) = (Table.dropped().raw().to_u32(), ZERO, hash + 12)
+        while true {
+            // The last byte first, and of each its low half.
+            let w = idf.load(at)
+            four_bits(mut z, dropped, Turn.pair_24(w, context))
+            four_bits(mut z, dropped, Turn.pair_28(w, context))
+            four_bits(mut z, dropped, Turn.pair_16(w, context))
+            four_bits(mut z, dropped, Turn.pair_20(w, context))
+            four_bits(mut z, dropped, Turn.pair_8(w, context))
+            four_bits(mut z, dropped, Turn.pair_12(w, context))
+            four_bits(mut z, dropped, Turn.pair_0(w, context))
+            four_bits(mut z, dropped, Turn.pair_4(w, context))
+            if at == hash { break }
+            at -= 4
+        }
+        set(hash, 0, Turn.swapped(z.a))
+        set(hash, 4, Turn.swapped(z.b))
+        set(hash, 8, Turn.swapped(z.c))
+        set(hash, 12, Turn.swapped(z.d))
+    }
+}
+
+/// `esp_gcm_ghash`: for each block of the input, `hash` = (`hash` + block) H. The last one is filled up with zeros. `hash` is on a word, the input anywhere.
+@export("blood_gcm_hash")
+@overflow(wrap)
+pub fn hash(context: u32, all: u32, all_bytes: u32, hash: u32) {
+    provide { std.Unsafe, Own } {
+        let (input, bytes) = (all, all_bytes)
+        while bytes >= 16 {
+            add_word(hash, input, 0)
+            add_word(hash, input, 4)
+            add_word(hash, input, 8)
+            add_word(hash, input, 12)
+            Own.multiply(context, hash)
+            input += 16
+            bytes -= 16
+        }
+        if bytes == 0 { return }
+        for i in 0..bytes { idf.store_u8(hash + i, idf.load_u8(hash + i) ^ idf.load_u8(input + i)) }
+        Own.multiply(context, hash)
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn add_word(hash: u32, input: u32, field: u32) needs { std.Unsafe } {
+    let word = if input & 3 == 0 { get(input, field) } else {
+        let (p, q, r, s) = (idf.load_u8(input + field), idf.load_u8(input + field + 1), idf.load_u8(input + field + 2), idf.load_u8(input + field + 3))
+        p | q << 8 | r << 16 | s << 24
+    }
+    set(hash, field, get(hash, field) ^ word)
+}
+
+// The context.
+
+@export("esp_aes_gcm_init")
+@overflow(wrap)
+pub fn init(context: u32) { provide { idf.Libc } { if context != 0 { let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES) } } }
+
+@inline(always)
+priv fn free_other(context: u32) needs { std.Unsafe, Soft, idf.Libc } {
+    if other(context) != 0 {
+        Soft.free(other(context))
+        idf.Libc.free(other(context))
+    }
+}
+@export("esp_aes_gcm_free")
+@overflow(wrap)
+pub fn free(context: u32) {
+    provide { std.Unsafe, Soft, idf.Libc } {
+        if context == 0 { return }
+        free_other(context)
+        let _ = idf.Libc.fill(context, 0, CONTEXT_BYTES)
+    }
+}
+
+@export("esp_aes_gcm_setkey")
+@overflow(wrap)
+pub fn set_key(context: u32, cipher: u32, key: u32, bits: u32) -> i32 {
+    provide { std.Unsafe, Soft, idf.Libc } {
+        if HAS_OTHERS {
+            free_other(context)
+            set(context, OTHER, 0)
+            if cipher != IS_AES {
+                let own = idf.Libc.malloc(Soft.context_bytes().raw().to_u32())
+                set(context, OTHER, own)
+                if own == 0 { return NO_MEMORY }
+                Soft.init(own)
+                return Soft.set_key(own, cipher, key, bits)
+            }
+        }
+        if bits != 128 && bits != 192 && bits != 256 { return INVALID_KEY_LENGTH }
+        idf.store_u8(context + AES_KEY_BYTES, bits / 8)
+        let _ = idf.Libc.copy(context + AES_KEY, key, bits / 8)
+        0
+    }
+}
+
+// A message.
+
+/// `esp_gcm_derive_J0`: the first counter is a nonce of 12 bytes and a 1, or the hash of any other and its length.
+@inline(always) @overflow(wrap)
+priv fn make_counter(context: u32, nonce: u32, bytes: u32) needs { std.Unsafe, Own, Turn, idf.Libc } {
+    let counter = context + COUNTER
+    set_block(counter, ZERO)
+    if bytes == 12 {
+        let _ = idf.Libc.copy(counter, nonce, 12)
+        set(counter, 12, 1 << 24)
+    } else {
+        Own.hash(context, nonce, bytes, counter)
+        Own.hash_block(context, Block { a: 0, b: 0, c: 0, d: Turn.swapped(bytes * 8) }, 16, counter)
+    }
+}
+
+/// Begins a message. A `nonce` may be used with a key once only.
+@export("esp_aes_gcm_starts")
+@overflow(wrap)
+pub fn start(context: u32, mode: i32, nonce: u32, nonce_bytes: u32) -> i32 {
+    provide { std.Unsafe, Aes, Own, Soft, Turn, idf.Libc, idf.Log } {
+        if context == 0 { return refuse(c"No AES context supplied") }
+        if other(context) != 0 { return Soft.start(other(context), mode, nonce, nonce_bytes) }
+        if nonce_bytes == 0 || nonce_bytes >> 29 != 0 { return BAD_INPUT }
+        if nonce == 0 { return refuse(c"No IV supplied") }
+        set_block(context + HASH, ZERO)
+        set(context, DATA_BYTES, 0)
+        set(context, AAD, 0)
+        idf.store_wide(context + AAD_BYTES, 0)
+        set(context, NONCE, nonce)
+        set(context, NONCE_BYTES, nonce_bytes)
+        idf.store_i32(context + MODE, mode)
+        // H is a block of zeros, encrypted. It stays for as long as the context does.
+        if get(context, STATE) == NEW {
+            set_block(context + KEY_OF_HASH, ZERO)
+            let code = Aes.ecb(context + AES, ENCRYPT, context + KEY_OF_HASH, context + KEY_OF_HASH)
+            if code != 0 { return code }
+            make_table(context)
+        }
+        make_counter(context, nonce, nonce_bytes)
+        // The tag is encrypted with the first counter, after all the others.
+        let _ = idf.Libc.copy(context + FIRST_COUNTER, context + COUNTER, 16)
+        set(context, STATE, STARTED)
+        0
+    }
+}
+
+/// The data that goes along in the clear, all of it, before any other.
+@export("esp_aes_gcm_update_ad")
+@overflow(wrap)
+pub fn update_aad(context: u32, aad: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Own, Soft, idf.Log } {
+        if context == 0 { return refuse(c"No AES context supplied") }
+        if other(context) != 0 { return Soft.update_aad(other(context), aad, bytes) }
+        if bytes >> 29 != 0 { return BAD_INPUT }
+        if bytes != 0 && aad == 0 { return refuse(c"No aad supplied") }
+        if get(context, STATE) != STARTED {
+            let _ = refuse(c"AES context in invalid state!")
+            return -1
+        }
+        set(context, AAD, aad)
+        idf.store_wide(context + AAD_BYTES, bytes.to_u64())
+        Own.hash(context, aad, bytes, context + HASH)
+        0
+    }
+}
+
+/// Encrypts or decrypts, and hashes the encrypted side. `out` may be `input`, or begin before it.
+@export("esp_aes_gcm_update")
+@overflow(wrap)
+pub fn update(context: u32, input: u32, bytes: u32, out: u32, space: u32, written: u32) -> i32 {
+    provide { std.Unsafe, Aes, Own, Soft, Turn, idf.Log } {
+        if context == 0 { return refuse(c"No GCM context supplied") }
+        if other(context) != 0 { return Soft.update(other(context), input, bytes, out, space, written) }
+        if written == 0 { return refuse(c"No output length supplied") }
+        idf.store(written, bytes)
+        if input == 0 { return refuse(c"No input supplied") }
+        if out == 0 { return refuse(c"No output supplied") }
+        if out > input && out - input < bytes { return BAD_INPUT }
+        // The first counter is the tag's. The hardware's part counts on from here.
+        if get(context, STATE) == STARTED {
+            set(context, COUNTER + 12, Turn.swapped(Turn.swapped(get(context, COUNTER + 12)) + 1))
+            set(context, STATE, UPDATED)
+        }
+        let mode = idf.load_i32(context + MODE)
+        if mode == DECRYPT { Own.hash(context, input, bytes, context + HASH) }
+        let (offset, stream) = (0u32, ZERO)
+        let code = Aes.ctr(context + AES, bytes, mut offset, context + COUNTER, mut stream, input, out)
+        if code != 0 { return code }
+        set(context, DATA_BYTES, get(context, DATA_BYTES) + bytes)
+        if mode == ENCRYPT { Own.hash(context, out, bytes, context + HASH) }
+        0
+    }
+}
+
+/// The tag, of 4 to 16 bytes. Nothing is left to write.
+@export("esp_aes_gcm_finish")
+@overflow(wrap)
+pub fn finish(context: u32, out: u32, space: u32, written: u32, tag: u32, tag_bytes: u32) -> i32 {
+    provide { std.Unsafe, Aes, Own, Soft, Turn } {
+        if other(context) != 0 { return Soft.finish(other(context), out, space, written, tag, tag_bytes) }
+        if tag_bytes > 16 || tag_bytes < 4 { return BAD_INPUT }
+        // Both lengths in bits, in 64 of them each. The first one is below 2^32, as [[update_aad]] sees to, and C works the second one out in 32.
+        Own.hash_block(context, Block { a: 0, b: Turn.swapped(get(context, AAD_BYTES) * 8), c: 0, d: Turn.swapped(get(context, DATA_BYTES) * 8) }, 16, context + HASH)
+        let (offset, stream) = (0u32, ZERO)
+        Aes.ctr(context + AES, tag_bytes, mut offset, context + FIRST_COUNTER, mut stream, context + HASH, tag)
+    }
+}
+
+/// A whole message in one call, and its tag.
+@export("esp_aes_gcm_crypt_and_tag")
+pub fn seal(context: u32, mode: i32, bytes: u32, nonce: u32, nonce_bytes: u32, aad: u32, aad_bytes: u32, input: u32, out: u32, tag_bytes: u32, tag: u32) -> i32 {
+    provide { std.Unsafe, Own, Soft, idf.Log } {
+        if context == 0 { return refuse(c"No AES context supplied") }
+        if other(context) != 0 { return Soft.seal(other(context), mode, bytes, nonce, nonce_bytes, aad, aad_bytes, input, out, tag_bytes, tag) }
+        let written: u32 = 0
+        let code = Own.start(context, mode, nonce, nonce_bytes)
+        if code == 0 { code = Own.update_aad(context, aad, aad_bytes) }
+        if code == 0 { code = Own.update(context, input, bytes, out, 0, mut written) }
+        if code == 0 { code = Own.finish(context, out, 0, mut written, tag, tag_bytes) }
+        code
+    }
+}
+
+/// Decrypts a whole message whose tag has to be `tag`. For any other it answers an error and leaves zeros where the message would be. Every byte of the tag
+/// is looked at, so how long that takes says nothing of where they differ.
+@export("esp_aes_gcm_auth_decrypt")
+@overflow(wrap)
+pub fn open(context: u32, bytes: u32, nonce: u32, nonce_bytes: u32, aad: u32, aad_bytes: u32, tag: u32, tag_bytes: u32, input: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Own, Soft, idf.Libc } {
+        if other(context) != 0 { return Soft.open(other(context), bytes, nonce, nonce_bytes, aad, aad_bytes, tag, tag_bytes, input, out) }
+        let ours = ZERO
+        let code = Own.seal_and_tell(context, DECRYPT, bytes, nonce, nonce_bytes, aad, aad_bytes, input, out, tag_bytes, mut ours)
+        if code != 0 { return code }
+        let differs: u32 = 0
+        for i in 0..tag_bytes { differs = differs | idf.load_u8(tag + i) ^ byte_of(ours, i) }
+        if differs != 0 {
+            let _ = idf.Libc.fill(out, 0, bytes)
+            return NOT_AUTHENTIC
+        }
+        0
+    }
+}
+/// Byte `i` of a block, for an `i` below 16, which is all [[finish]] lets through.
+@inline(always) @overflow(wrap)
+priv fn byte_of(block: Block, i: u32) -> u32 {
+    let w = if i < 4 { block.a } else if i < 8 { block.b } else if i < 12 { block.c } else { block.d }
+    w >> 8 * (i & 3) & 255
+}
+
+pub fn root() {}
