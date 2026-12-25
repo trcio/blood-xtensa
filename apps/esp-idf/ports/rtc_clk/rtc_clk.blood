@@ -1,0 +1,664 @@
+// SPDX-FileCopyrightText: 2015-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/port/esp32/rtc_clk.c, with parts of
+// components/hal/esp32/include/hal/clk_tree_ll.h, timer_ll.h, gpio_ll.h and efuse_ll.h.
+
+/// The chip's clocks: every function `components/esp_hw_support/port/esp32/rtc_clk.c` exports. The CPU's clock comes from
+/// the crystal, the main PLL or the RC oscillator, the RTC's from a slow one, and the audio PLL is a driver's.
+///
+/// Start-up, light sleep, changes of frequency and the panic handler all come here, some without the flash cache, so
+/// IDF's own `linker.lf` keeps the whole file in RAM, constants included. No check in here may trap.
+namespace rtc_clk;
+
+/// `RTC_CNTL_OPTIONS0_REG`: the internal I2C bus of the analog blocks, and the PLL with its part of it, forced off.
+priv const OPTIONS: u32 = 0x3FF4_8000
+priv const PLL_OFF: u32 = 1 << 6 | 1 << 8 | 1 << 10
+priv const I2C_OFF: u32 = 1 << 18
+/// `RTC_CNTL_TIMER1_REG`: how long the RC oscillator takes to start, in bits 6 to 13.
+priv const WAITS: u32 = 0x3FF4_801C
+priv const RC_FAST_WAIT: u32 = 0xFF << 6
+/// `RTC_CNTL_ANA_CONF_REG`: the audio PLL, forced on and off.
+priv const ANALOG: u32 = 0x3FF4_8030
+priv const APLL_ON: u32 = 1 << 24
+priv const APLL_OFF: u32 = 1 << 23
+/// `RTC_CNTL_CLK_CONF_REG`: what is off, what goes to the digital part, and which clock the CPU, the RTC's fast part and
+/// its slow part run from.
+priv const CLOCKS: u32 = 0x3FF4_8070
+priv const RC_FAST_OFF: u32 = 1 << 6
+priv const D256_OFF: u32 = 1 << 7
+priv const XTAL32K_OUT: u32 = 1 << 8
+priv const RC_FAST_OUT: u32 = 1 << 10
+priv const CPU_SOURCE: u32 = 3 << 27
+priv const FAST_SOURCE: u32 = 1 << 29
+priv const SLOW_SOURCE: u32 = 3 << 30
+/// `RTC_CNTL_REG`: the digital part's voltage, as `RTC_CNTL_DBIAS_1V00`, `_1V10` or `_1V25`.
+priv const VOLTAGES: u32 = 0x3FF4_807C
+priv const DIGITAL: u32 = 7 << 11
+priv const V_1_00: u32 = 2 << 11
+priv const V_1_10: u32 = 4 << 11
+priv const V_1_25: u32 = 7 << 11
+/// `DIG_DBIAS_80M_160M`: flash at 80 MHz needs the higher one too.
+priv const V_160_MHZ: u32 = if sdkconfig.ESPTOOLPY_FLASHFREQ_80M != 0 { V_1_25 } else { V_1_10 }
+
+/// `RTC_XTAL_FREQ_REG` and `RTC_APB_FREQ_REG`, which keep the crystal's frequency in MHz and the bus's in 4096 Hz, twice
+/// over. Bit 0 of the first tells the ROM to print nothing.
+priv const CRYSTAL: u32 = 0x3FF4_80B0
+priv const BUS: u32 = 0x3FF4_80B4
+priv const QUIET: u32 = 0x1_0001
+
+/// `RTC_IO_XTAL_32K_PAD_REG`: the pads of the 32 kHz crystal.
+priv const PADS_32K: u32 = 0x3FF4_848C
+priv const PULLS_AND_INPUTS: u32 = 0x18C0_0820
+priv const PADS_ARE_RTC: u32 = 3 << 17
+priv const START_PULLS: u32 = 1 << 22 | 1 << 28
+priv const OSCILLATOR_ON: u32 = 1 << 19
+/// Its current in bits 20 and 21, its resistance in 3 and 4 and its bias in 1 and 2, for a crystal, for a clock on the pin
+/// and for a start with pulses.
+priv const DRIVE: u32 = 3 << 20
+priv const RESISTANCE: u32 = 3 << 3
+priv const BIAS: u32 = 3 << 1
+priv const FOR_CRYSTAL: u32 = 1 << 20 | 3 << 3
+priv const FOR_PIN: u32 = 2 << 20 | 3 << 3 | 1 << 1
+priv const FOR_START: u32 = 3 << 20 | 3 << 3
+
+/// The touch sensor lends chips before v2.0 some of its current: `RTC_IO_TOUCH_CFG_REG`, `RTC_IO_TOUCH_PAD8_REG`,
+/// `RTC_IO_TOUCH_PAD9_REG` and `SENS_SAR_TOUCH_CTRL2_REG`.
+priv const MORE_CURRENT: bool = sdkconfig.RTC_EXT_CRYST_ADDIT_CURRENT != 0
+priv const MORE_CURRENT_V2: bool = !MORE_CURRENT && sdkconfig.RTC_EXT_CRYST_ADDIT_CURRENT_V2 != 0
+priv const TOUCH: u32 = 0x3FF4_8490
+priv const TOUCH_BIAS: u32 = 1 << 31
+priv const TOUCH_CURRENT: u32 = 3 << 23
+priv const PAD_8: u32 = 0x3FF4_84B4
+priv const PAD_9: u32 = 0x3FF4_84B8
+priv const PAD_ON: u32 = 1 << 20
+priv const PAD_TO_SUPPLY: u32 = 1 << 21
+priv const PAD_START: u32 = 1 << 22
+priv const TOUCH_CONTROL: u32 = 0x3FF4_8884
+priv const TOUCH_BY_TIMER: u32 = 1 << 11
+
+/// GPIO 32 and 33, the crystal's pads: `GPIO_OUT1_W1TS_REG`, `_W1TC_REG`, `GPIO_ENABLE1_W1TS_REG` and `_W1TC_REG`.
+priv const HIGH: u32 = 0x3FF4_4014
+priv const LOW: u32 = 0x3FF4_4018
+priv const DRIVEN: u32 = 0x3FF4_4030
+priv const LET_GO: u32 = 0x3FF4_4034
+priv const PAD_P: u32 = 1
+priv const PAD_N: u32 = 2
+
+/// `SYSCON_SYSCLK_CONF_REG`, which divides the crystal for the CPU, and `SYSCON_XTAL_TICK_CONF_REG` and the two after it,
+/// which make 1 MHz of the bus's clock while the CPU runs from each source.
+priv const DIVIDER: u32 = 0x3FF6_6000
+priv const TICK_FROM_CRYSTAL: u32 = 0x3FF6_6004
+priv const TICK_FROM_PLL: u32 = 0x3FF6_6008
+priv const TICK_FROM_RC: u32 = 0x3FF6_600C
+/// `DPORT_CPU_PER_CONF_REG`: 80, 160 or 240 MHz from the PLL.
+priv const CPU_PERIOD: u32 = 0x3FF0_003C
+/// `TIMG_LACTCONFIG_REG(0)`: `esp_timer`'s counter runs from the bus, over a divider that keeps it at 2 MHz.
+priv const TIMER: u32 = 0x3FF5_F070
+priv const TIMER_DIVIDER: u32 = 0xFFFF << 13
+
+/// `EFUSE_BLK0_RDATA3_REG`, where bit 15 is set from the first revision on.
+priv const FUSES: u32 = 0x3FF5_A00C
+
+/// `soc_cpu_clk_src_t`, `soc_rtc_slow_clk_src_t` and their frequencies.
+priv const FROM_CRYSTAL: u32 = 0
+priv const FROM_PLL: u32 = 1
+priv const FROM_RC: u32 = 2
+priv const SLOW_RC: u32 = 0
+priv const SLOW_XTAL32K: u32 = 1
+priv const SLOW_D256: u32 = 2
+priv const MHZ: u32 = 1_000_000
+
+/// The analog blocks' registers, by `regi2c_ctrl_write_reg`: the PLL is block 0x66 on host 4, the audio PLL 0x6D on 3.
+priv const PLL: u8 = 0x66
+priv const PLL_HOST: u8 = 4
+priv const APLL: u8 = 0x6D
+priv const APLL_HOST: u8 = 3
+
+/// `rtc_cpu_freq_config_t`.
+priv const SPEED_SOURCE: u32 = 0
+priv const SPEED_SOURCE_MHZ: u32 = 4
+priv const SPEED_DIVIDER: u32 = 8
+priv const SPEED_MHZ: u32 = 12
+
+priv extern service Data {
+    /// `s_cur_pll_freq`: 320 or 480, or 0 while the PLL is off.
+    @c_static("blood_pll_mhz", init: [0]) fn pll_mhz() -> std.ffi.MutPtr<u32>;
+    /// `dfs_lact_compensate_table`, half words: from 10, 20 and 40 MHz, to 80, 160 and 240.
+    @c_static("blood_timer_compensation", init: [0x00AC004E, 0x0002FFFF, 0xFFA60069, 0xFFEEFF42, 0x0000FE8C], const: true) fn compensation() -> std.ffi.Ptr<u32>;
+}
+
+priv extern service Chip {
+    fn delay(us: u32) = "esp_rom_delay_us";
+    fn set_cpu_mhz(mhz: u32) = "esp_rom_set_cpu_ticks_per_us";
+    fn cpu_mhz() -> u32 = "esp_rom_get_cpu_ticks_per_us";
+    fn revision() -> u32 = "efuse_hal_chip_revision";
+    fn is_gpio(pad: u32) = "esp_rom_gpio_pad_select_gpio";
+    fn keep_in_sleep(mode: u32, on: bool) -> i32 = "esp_sleep_sub_mode_config";
+    fn wait_for_cycle() = "rtc_clk_wait_for_slow_cycle";
+    /// This file's own [[set_bus]], for the functions that aren't exports.
+    fn set_bus(hertz: u32) = "rtc_clk_apb_freq_update";
+    /// How many times to go round [[wait]]: this file's, or the app's own.
+    fn compensation(from: u32, to: u32) -> i16 = "rtc_clk_get_lact_compensation_delay";
+    /// The loop gcc makes of C's `nop`s, which the table was measured with: 1 or more times round.
+    @asm("mov.n %0, %1 ; 1: nop.n ; addi.n %0, %0, -1 ; bnez %0, 1b") fn wait(times: u32) -> u32;
+}
+
+priv extern service Analog {
+    fn write(block: u8, host: u8, register: u8, value: u8) = "regi2c_ctrl_write_reg";
+    fn write_mask(block: u8, host: u8, register: u8, high: u8, low: u8, value: u8) = "regi2c_ctrl_write_reg_mask";
+    fn read_mask(block: u8, host: u8, register: u8, high: u8, low: u8) -> u8 = "regi2c_ctrl_read_reg_mask";
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline
+priv fn is_old() -> bool needs { Chip } { Chip.revision() < 200 }
+
+/// `rtc_clk_32k_enable_common`: the crystal's pads and oscillator, set as `how` says.
+@inline(never)
+priv fn start_32k(how: u32) needs { std.Unsafe, Chip } {
+    idf.reg_clear(PADS_32K, PULLS_AND_INPUTS)
+    idf.reg_set(PADS_32K, PADS_ARE_RTC)
+    if (MORE_CURRENT || MORE_CURRENT_V2) && is_old() {
+        idf.reg_set(TOUCH, TOUCH_BIAS)
+        if MORE_CURRENT_V2 {
+            idf.reg_field(TOUCH, TOUCH_CURRENT, 3 << 23)
+            idf.reg_clear(TOUCH_CONTROL, TOUCH_BY_TIMER)
+        }
+        // Pads 8 and 9 have their registers the other way round, but for the current.
+        idf.reg_set(PAD_9, PAD_TO_SUPPLY)
+        idf.reg_field(PAD_8, 7 << 23, if MORE_CURRENT { 4 << 23 } else { 1 << 23 })
+        idf.reg_set(PAD_9, PAD_ON)
+        if MORE_CURRENT_V2 { idf.reg_clear(PAD_9, PAD_START) }
+    }
+    idf.reg_field(PADS_32K, DRIVE, how)
+    idf.reg_field(PADS_32K, RESISTANCE, how)
+    idf.reg_field(PADS_32K, BIAS, how)
+    idf.reg_set(PADS_32K, OSCILLATOR_ON)
+}
+
+@export("rtc_clk_32k_enable")
+pub fn enable_32k(on: bool) {
+    provide { std.Unsafe, Chip } {
+        if on { return start_32k(FOR_CRYSTAL) }
+        idf.reg_clear(PADS_32K, OSCILLATOR_ON)
+        idf.reg_clear(PADS_32K, PADS_ARE_RTC)
+        if (MORE_CURRENT || MORE_CURRENT_V2) && is_old() {
+            if MORE_CURRENT_V2 {
+                idf.reg_clear(TOUCH, TOUCH_BIAS)
+                idf.reg_field(TOUCH, TOUCH_CURRENT, 0)
+            }
+            idf.reg_clear(PAD_9, PAD_ON)
+            if MORE_CURRENT_V2 { idf.reg_set(TOUCH_CONTROL, TOUCH_BY_TIMER) }
+        }
+    }
+}
+
+@export("rtc_clk_32k_enable_external")
+pub fn enable_32k_pin() { provide { std.Unsafe, Chip } { start_32k(FOR_PIN) } }
+@export("rtc_clk_32k_disable_external")
+pub fn disable_32k_pin() { provide { std.Unsafe } { idf.reg_clear(PADS_32K, OSCILLATOR_ON) } }
+
+/// Helps the crystal start: `cycles` pulses of about 32 kHz, one pad against the other, and then the oscillator.
+@export("rtc_clk_32k_bootstrap")
+@overflow(wrap)
+pub fn bootstrap_32k(cycles: u32) {
+    provide { std.Unsafe, Chip } {
+        if cycles != 0 {
+            Chip.is_gpio(32)
+            Chip.is_gpio(33)
+            // Read and written back, as `gpio_ll_output_enable` does.
+            idf.reg_field(DRIVEN, 0xFF, PAD_P)
+            idf.reg_field(DRIVEN, 0xFF, PAD_N)
+            idf.reg_write(HIGH, PAD_P)
+            idf.reg_write(LOW, PAD_N)
+            let left = cycles
+            while left != 0 {
+                idf.reg_write(HIGH, PAD_P)
+                idf.reg_write(LOW, PAD_N)
+                Chip.delay(15)
+                idf.reg_write(HIGH, PAD_N)
+                idf.reg_write(LOW, PAD_P)
+                Chip.delay(15)
+                left -= 1
+            }
+            idf.reg_field(LET_GO, 0xFF, PAD_P)
+            idf.reg_field(LET_GO, 0xFF, PAD_N)
+        }
+        idf.reg_clear(PADS_32K, OSCILLATOR_ON)
+        idf.reg_set(PADS_32K, START_PULLS)
+        Chip.delay(7)
+        start_32k(FOR_START)
+    }
+}
+
+@export("rtc_clk_32k_enabled")
+pub fn is_32k_enabled() -> bool { provide { std.Unsafe } { idf.reg_read(PADS_32K) & OSCILLATOR_ON != 0 } }
+
+/// The RC oscillator of about 8 MHz, and its clock over 256.
+@export("rtc_clk_8m_enable")
+pub fn enable_rc_fast(on: bool, d256: bool) {
+    provide { std.Unsafe, Chip } {
+        if on {
+            idf.reg_clear(CLOCKS, RC_FAST_OFF)
+            idf.reg_field(WAITS, RC_FAST_WAIT, 5 << 6)
+            if d256 { idf.reg_clear(CLOCKS, D256_OFF) } else { idf.reg_set(CLOCKS, D256_OFF) }
+            Chip.delay(50)
+        } else {
+            idf.reg_set(CLOCKS, RC_FAST_OFF)
+            idf.reg_field(WAITS, RC_FAST_WAIT, 20 << 6)
+        }
+    }
+}
+@export("rtc_clk_8m_enabled")
+pub fn is_rc_fast_enabled() -> bool { provide { std.Unsafe } { idf.reg_read(CLOCKS) & RC_FAST_OFF == 0 } }
+@export("rtc_clk_8md256_enabled")
+pub fn is_d256_enabled() -> bool { provide { std.Unsafe } { idf.reg_read(CLOCKS) & D256_OFF == 0 } }
+
+@export("rtc_dig_clk8m_enable")
+pub fn enable_rc_fast_out() {
+    provide { std.Unsafe, Chip } {
+        idf.reg_set(CLOCKS, RC_FAST_OUT)
+        Chip.delay(5)
+    }
+}
+@export("rtc_dig_clk8m_disable")
+pub fn disable_rc_fast_out() {
+    provide { std.Unsafe, Chip } {
+        idf.reg_clear(CLOCKS, RC_FAST_OUT)
+        Chip.delay(5)
+    }
+}
+@export("rtc_dig_8m_enabled")
+pub fn is_rc_fast_out() -> bool { provide { std.Unsafe } { idf.reg_read(CLOCKS) & RC_FAST_OUT != 0 } }
+
+@inline
+priv fn cpu_source() -> u32 needs { std.Unsafe } { idf.reg_read(CLOCKS) >> 27 & 3 }
+
+/// With neither PLL in use the analog blocks' bus can go off as well.
+@export("rtc_clk_apll_enable")
+pub fn enable_apll(on: bool) {
+    provide { std.Unsafe } {
+        if on {
+            idf.reg_clear(ANALOG, APLL_OFF)
+            idf.reg_set(ANALOG, APLL_ON)
+        } else {
+            idf.reg_set(ANALOG, APLL_OFF)
+            idf.reg_clear(ANALOG, APLL_ON)
+        }
+        if !on && cpu_source() != FROM_PLL { idf.reg_set(OPTIONS, I2C_OFF) } else { idf.reg_clear(OPTIONS, I2C_OFF) }
+    }
+}
+
+/// The audio PLL's settings for `hertz`, and the frequency they give, 0 when none do. It is
+/// `crystal * (4 + sdm2 + sdm1 / 256 + sdm0 / 65536) / ((o_div + 2) * 2)`, whose first product has to be within 350 and
+/// 500 MHz. C's mixture of `float` and `double` is kept, since the rounding decides the last bit.
+@export("rtc_clk_apll_coeff_calc")
+@overflow(wrap)
+pub fn work_out_apll(hertz: u32, o_div_at: u32, sdm0_at: u32, sdm1_at: u32, sdm2_at: u32) -> u32 {
+    provide { std.Unsafe, Whole, idf.Libc, idf.Log, idf.Early } {
+        let crystal = crystal_mhz()
+        if crystal == 0 {
+            idf.early_error(c"rtc_clk", c"Get xtal clock frequency failed, it has not been set yet")
+            idf.Libc.abort()
+        }
+        let doubled = hertz * 2
+        // What C's division makes of a zero here is as large.
+        let o_div = if doubled == 0 { 32 } else { (350_000_000.0f32 / doubled.to_f32() + 1.0f32).to_i32() - 2 }
+        if o_div > 31 {
+            idf.early_error(c"rtc_clk", c"Expected frequency is too small")
+            return 0
+        }
+        if o_div < 0 {
+            o_div = (500_000_000.0f32 / doubled.to_f32()).to_i32() - 2
+            if o_div < 0 {
+                idf.early_error(c"rtc_clk", c"Expected frequency is too big")
+                return 0
+            }
+        }
+        let product = (o_div.to_u32() + 2) * 2 * hertz
+        let sdm2 = quotient(product, crystal * MHZ).to_i32() - 4
+        let rest = product.to_f32() / (crystal.to_f32() * 1_000_000.0f32) - 4.0f32 - sdm2.to_f32()
+        let sdm1: i32 = 0
+        let sdm0: i32 = 0
+        if rest.to_f64() > 1.0 - 1.0 / 65536.0 / 2.0 {
+            sdm2 += 1
+        } else if rest.to_f64() > 1.0 / 65536.0 / 2.0 {
+            let nearest = (rest.to_f64() * 65536.0 + 0.5).to_i32()
+            sdm1 = nearest >> 8
+            sdm0 = nearest & 255
+        }
+        let real = (crystal * MHZ).to_f64() * ((4 + sdm2).to_f64() + sdm1.to_f64() / 256.0 + sdm0.to_f64() / 65536.0) / ((o_div.to_f32() + 2.0f32) * 2.0f32).to_f64()
+        idf.store(o_div_at, o_div.to_u32())
+        idf.store(sdm0_at, sdm0.to_u32())
+        idf.store(sdm1_at, sdm1.to_u32())
+        idf.store(sdm2_at, sdm2.to_u32())
+        real.to_u32()
+    }
+}
+
+/// Division that leaves a zero to the CPU, as C's does.
+priv extern service Whole { @asm("quou %0, %1, %2") fn divide(a: u32, b: u32) -> u32; }
+@inline
+priv fn quotient(a: u32, b: u32) -> u32 needs { Whole } { Whole.divide(a, b) }
+
+@export("rtc_clk_apll_coeff_set")
+@overflow(wrap)
+pub fn set_apll(o_div: u32, sdm0: u32, sdm1: u32, sdm2: u32) {
+    provide { std.Unsafe, Chip, Analog } {
+        // The first revision has no fraction.
+        let first = idf.reg_read(FUSES) & 1 << 15 == 0
+        Analog.write_mask(APLL, APLL_HOST, 7, 5, 0, sdm2.to_u8())
+        Analog.write_mask(APLL, APLL_HOST, 9, 7, 0, if first { 0 } else { sdm0.to_u8() })
+        Analog.write_mask(APLL, APLL_HOST, 8, 7, 0, if first { 0 } else { sdm1.to_u8() })
+        Analog.write(APLL, APLL_HOST, 5, 0x09)
+        Analog.write(APLL, APLL_HOST, 5, if first { 0x69 } else { 0x49 })
+        Analog.write_mask(APLL, APLL_HOST, 4, 4, 0, o_div.to_u8())
+        // The calibration, and its end.
+        Analog.write(APLL, APLL_HOST, 0, 0x0F)
+        Analog.write(APLL, APLL_HOST, 0, 0x3F)
+        Analog.write(APLL, APLL_HOST, 0, 0x1F)
+        while Analog.read_mask(APLL, APLL_HOST, 3, 7, 7) == 0 { Chip.delay(1) }
+    }
+}
+
+@inline(always)
+priv fn slow_source() -> u32 needs { std.Unsafe } { idf.reg_read(CLOCKS) >> 30 }
+
+@export("rtc_clk_slow_src_set")
+pub fn set_slow_source(source: u32) {
+    provide { std.Unsafe, Chip, idf.Libc } {
+        let before = slow_source()
+        // The RC oscillator has to stay on in sleep while the RTC runs from it.
+        if source == SLOW_D256 && before != SLOW_D256 {
+            let _ = Chip.keep_in_sleep(0, true)
+        } else if source != SLOW_D256 && before == SLOW_D256 {
+            let _ = Chip.keep_in_sleep(0, false)
+        }
+        if source > SLOW_D256 { idf.Libc.abort() }
+        idf.reg_field(CLOCKS, SLOW_SOURCE, source << 30)
+        if source == SLOW_XTAL32K { idf.reg_set(CLOCKS, XTAL32K_OUT) } else { idf.reg_clear(CLOCKS, XTAL32K_OUT) }
+        Chip.delay(300)
+    }
+}
+@export("rtc_clk_slow_src_get")
+pub fn get_slow_source() -> u32 { provide { std.Unsafe } { slow_source() } }
+
+@export("rtc_clk_slow_freq_get_hz")
+pub fn slow_hertz() -> u32 {
+    provide { std.Unsafe } {
+        let source = slow_source()
+        if source == SLOW_RC { 150_000 } else if source == SLOW_XTAL32K { 32_768 } else if source == SLOW_D256 { 33_203 } else { 0 }
+    }
+}
+
+@export("rtc_clk_fast_src_set")
+pub fn set_fast_source(source: u32) {
+    provide { std.Unsafe, Chip, idf.Libc } {
+        if source > 1 { idf.Libc.abort() }
+        idf.reg_field(CLOCKS, FAST_SOURCE, source << 29)
+        Chip.delay(3)
+    }
+}
+@export("rtc_clk_fast_src_get")
+pub fn get_fast_source() -> u32 { provide { std.Unsafe } { idf.reg_read(CLOCKS) >> 29 & 1 } }
+
+@inline
+priv fn stop_pll() needs { std.Unsafe, Data } {
+    idf.reg_set(OPTIONS, PLL_OFF)
+    idf.store(Data.pll_mhz().raw().to_u32(), 0)
+    if idf.reg_read(ANALOG) & APLL_OFF != 0 { idf.reg_set(OPTIONS, I2C_OFF) }
+}
+
+/// Turns the PLL on, with its settings as they are after a reset.
+@inline
+priv fn start_pll() needs { std.Unsafe, Analog } {
+    idf.reg_clear(OPTIONS, I2C_OFF)
+    idf.reg_clear(OPTIONS, PLL_OFF)
+    Analog.write(PLL, PLL_HOST, 0, 0x18)
+    Analog.write(PLL, PLL_HOST, 1, 0x20)
+    Analog.write(PLL, PLL_HOST, 4, 0x9A)
+    Analog.write(PLL, PLL_HOST, 10, 0)
+    Analog.write(PLL, PLL_HOST, 12, 0)
+}
+
+/// Sets the PLL to 320 or 480 MHz, by the crystal it multiplies, and the voltage first.
+@inline(never) @overflow(wrap)
+priv fn set_pll(crystal: u32, mhz: u32) needs { std.Unsafe, Data, Chip, Analog } {
+    let slower = mhz == 320
+    idf.reg_field(VOLTAGES, DIGITAL, if slower { V_160_MHZ } else { V_1_25 })
+    if !slower { Chip.delay(3) }
+    // `lref`, `div10_8` and `div_ref` in one register, `div7_0` in the next, and `bw` and `dcur` in the last.
+    let reference: u32 = if crystal == 40 { 0 } else if crystal == 26 { 1 << 7 | 4 << 4 | 12 } else if crystal == 24 { 1 << 7 | 4 << 4 | 11 } else { 4 << 4 | 12 }
+    let known = crystal == 40 || crystal == 26 || crystal == 24
+    let times: u32 = if crystal == 40 { if slower { 32 } else { 28 } } else if slower || !known { 224 } else { 144 }
+    let current: u32 = if crystal == 40 { 3 << 6 | 6 } else if known { 1 << 6 } else { 0 }
+    Analog.write(PLL, PLL_HOST, 11, if slower { 0x43 } else { 0xC3 })
+    Analog.write(PLL, PLL_HOST, 9, if slower { 0x84 } else { 0x74 })
+    Analog.write(PLL, PLL_HOST, 2, reference.to_u8())
+    Analog.write(PLL, PLL_HOST, 3, times.to_u8())
+    Analog.write(PLL, PLL_HOST, 5, current.to_u8())
+    Chip.delay(if slow_source() == SLOW_RC { 80 } else { 160 })
+    idf.store(Data.pll_mhz().raw().to_u32(), mhz)
+}
+
+/// `timer_ll_set_lact_clock_prescale`: `esp_timer`'s counter over `divider`.
+@inline(always)
+priv fn divide_timer(divider: u32) needs { std.Unsafe, idf.Libc } {
+    idf.hal_check(divider >= 2, c"/IDF/components/hal/esp32/include/hal/timer_ll.h", 342, c"timer_ll_set_lact_clock_prescale", c"divider>=2")
+    idf.reg_field(TIMER, TIMER_DIVIDER, divider << 13)
+}
+
+/// `rtc_clk_cpu_freq_to_xtal`: the CPU and the bus at `mhz`, the crystal's over `divider`. The PLL stays as it is.
+@export("rtc_clk_cpu_freq_to_xtal")
+@overflow(wrap)
+pub fn run_from_crystal(mhz: i32, divider: i32) {
+    provide { std.Unsafe, Chip, idf.Libc } {
+        Chip.set_cpu_mhz(mhz.to_u32())
+        idf.hal_check(divider != 0, c"/IDF/components/hal/esp32/include/hal/clk_tree_ll.h", 637, c"clk_ll_cpu_set_divider", c"divider > 0")
+        idf.reg_field(DIVIDER, 0x3FF, divider.to_u32() - 1)
+        idf.reg_write(TICK_FROM_CRYSTAL, mhz.to_u32() - 1)
+        idf.reg_field(CLOCKS, CPU_SOURCE, FROM_CRYSTAL << 27)
+        divide_timer((mhz / 2).to_u32())
+        set_bus(mhz.to_u32() * MHZ)
+        idf.reg_field(VOLTAGES, DIGITAL, if mhz <= 2 { V_1_00 } else { V_1_10 })
+    }
+}
+
+/// `rtc_clk_cpu_freq_to_8m`.
+@inline(never)
+priv fn run_from_rc() needs { std.Unsafe, Chip, idf.Libc } {
+    Chip.set_cpu_mhz(8)
+    idf.reg_field(VOLTAGES, DIGITAL, V_1_10)
+    idf.reg_field(DIVIDER, 0x3FF, 0)
+    idf.reg_write(TICK_FROM_RC, 7)
+    idf.reg_field(CLOCKS, CPU_SOURCE, FROM_RC << 27)
+    divide_timer(4)
+    Chip.set_bus(8_500_000)
+}
+
+/// How many times round [[Chip.wait]] make up for what `esp_timer` misses or gains while the bus goes from the crystal's
+/// frequency to 80 MHz. Below 0 the counter's divider changes after the clock rather than before.
+@export("rtc_clk_get_lact_compensation_delay", weak: true)
+@overflow(wrap)
+pub fn compensation(from: u32, to: u32) -> i16 {
+    provide { std.Unsafe, Data } {
+        let i = 3 * (if from == 10 { 0 } else if from == 20 { 1 } else { 2 }) + (if to == 80 { 0 } else if to == 160 { 1 } else { 2 })
+        (idf.load(Data.compensation().raw().to_u32() + 4 * (i >> 1)) >> 16 * (i & 1)).to_i16()
+    }
+}
+
+/// `rtc_clk_cpu_freq_to_pll_mhz`: the CPU at 80, 160 or 240 MHz from the PLL, which is on.
+@inline(never) @overflow(wrap)
+priv fn run_from_pll(mhz: u32) needs { std.Unsafe, Chip, idf.Libc } {
+    idf.reg_field(VOLTAGES, DIGITAL, if mhz == 240 { V_1_25 } else { V_160_MHZ })
+    let from = Chip.cpu_mhz()
+    let times = Chip.compensation(from, mhz).to_i32()
+    let from_crystal = from <= 40
+    if from_crystal && times >= 0 {
+        divide_timer(40)
+        if times != 0 { let _ = Chip.wait(times.to_u32()) }
+    }
+    if mhz == 80 { idf.reg_write(CPU_PERIOD, 0) } else if mhz == 160 { idf.reg_write(CPU_PERIOD, 1) } else if mhz == 240 { idf.reg_write(CPU_PERIOD, 2) } else { idf.Libc.abort() }
+    idf.reg_write(TICK_FROM_PLL, 79)
+    idf.reg_field(CLOCKS, CPU_SOURCE, FROM_PLL << 27)
+    Chip.set_bus(80 * MHZ)
+    Chip.set_cpu_mhz(mhz)
+    if from_crystal && times < 0 {
+        let _ = Chip.wait((0 - times).to_u32())
+        divide_timer(40)
+    }
+    Chip.wait_for_cycle()
+    Chip.delay(30)
+}
+
+@export("rtc_clk_cpu_freq_set_xtal")
+pub fn set_crystal() {
+    use_crystal()
+    provide { std.Unsafe, Data } { stop_pll() }
+}
+/// The CPU as it runs after a reset. The panic handler and a restart end here.
+@export("rtc_clk_cpu_set_to_default_config")
+pub fn use_crystal() {
+    run_from_crystal(crystal_mhz().to_i32(), 1)
+    provide { Chip } { Chip.wait_for_cycle() }
+}
+@export("rtc_clk_cpu_freq_set_xtal_for_sleep")
+pub fn set_crystal_for_sleep() { set_crystal() }
+
+/// Fills in an `rtc_cpu_freq_config_t`.
+@inline
+priv fn fill(out: u32, source: u32, source_mhz: u32, divider: u32, mhz: u32) needs { std.Unsafe } {
+    set(out, SPEED_SOURCE, source)
+    set(out, SPEED_SOURCE_MHZ, source_mhz)
+    set(out, SPEED_DIVIDER, divider)
+    set(out, SPEED_MHZ, mhz)
+}
+
+/// How to run at `mhz`: a whole part of the crystal's frequency, rounded, or one of the PLL's three.
+@export("rtc_clk_cpu_freq_mhz_to_config")
+@overflow(wrap)
+pub fn config_for(mhz: u32, out: u32) -> bool {
+    provide { std.Unsafe, Whole } {
+        let crystal = crystal_mhz()
+        if mhz <= crystal && mhz != 0 {
+            let divider = quotient(crystal, mhz)
+            if quotient(crystal + (divider >> 1), divider) != mhz { return false }
+            fill(out, FROM_CRYSTAL, crystal, divider, mhz)
+        } else if mhz == 80 {
+            fill(out, FROM_PLL, 320, 4, 80)
+        } else if mhz == 160 {
+            fill(out, FROM_PLL, 320, 2, 160)
+        } else if mhz == 240 {
+            fill(out, FROM_PLL, 480, 2, 240)
+        } else {
+            return false
+        }
+        true
+    }
+}
+
+/// Goes by way of the crystal, so that the PLL can stop and start again.
+@export("rtc_clk_cpu_freq_set_config")
+pub fn set_config(config: u32) {
+    provide { std.Unsafe, Data, Chip, Analog, idf.Libc } {
+        let crystal = crystal_mhz()
+        let before = cpu_source()
+        if before != FROM_CRYSTAL {
+            run_from_crystal(crystal.to_i32(), 1)
+            Chip.wait_for_cycle()
+        }
+        if before == FROM_PLL { stop_pll() }
+        let source = get(config, SPEED_SOURCE)
+        if source == FROM_CRYSTAL {
+            if get(config, SPEED_DIVIDER) > 1 { run_from_crystal(get(config, SPEED_MHZ).to_i32(), get(config, SPEED_DIVIDER).to_i32()) }
+        } else if source == FROM_PLL {
+            start_pll()
+            Chip.wait_for_cycle()
+            set_pll(crystal_mhz(), get(config, SPEED_SOURCE_MHZ))
+            run_from_pll(get(config, SPEED_MHZ))
+        } else if source == FROM_RC {
+            run_from_rc()
+        }
+    }
+}
+
+@export("rtc_clk_cpu_freq_get_config")
+@overflow(wrap)
+pub fn get_config(out: u32) {
+    provide { std.Unsafe, Whole, idf.Libc, idf.Log, idf.Early, idf.Dport } {
+        let source = cpu_source()
+        if source == FROM_CRYSTAL {
+            let divider = (idf.reg_read(DIVIDER) & 0x3FF) + 1
+            let crystal = crystal_mhz()
+            return fill(out, source, crystal, divider, quotient(crystal, divider))
+        }
+        if source == FROM_PLL {
+            let selected = idf.dport_read(CPU_PERIOD) & 3
+            if selected == 0 { return fill(out, source, 320, 4, 80) }
+            if selected == 1 { return fill(out, source, 320, 2, 160) }
+            if selected == 2 { return fill(out, source, 480, 2, 240) }
+        } else if source == FROM_RC {
+            return fill(out, source, 8, 1, 8)
+        }
+        idf.early_error(c"rtc_clk", c"unsupported frequency configuration")
+        idf.Libc.abort()
+    }
+}
+
+/// Stays with the PLL when it already runs at the frequency asked for.
+@export("rtc_clk_cpu_freq_set_config_fast")
+pub fn set_config_fast(config: u32) {
+    provide { std.Unsafe, Data, Chip, idf.Libc } {
+        let source = get(config, SPEED_SOURCE)
+        if source == FROM_CRYSTAL {
+            run_from_crystal(get(config, SPEED_MHZ).to_i32(), get(config, SPEED_DIVIDER).to_i32())
+        } else if source == FROM_PLL && idf.load(Data.pll_mhz().raw().to_u32()) == get(config, SPEED_SOURCE_MHZ) {
+            run_from_pll(get(config, SPEED_MHZ))
+        } else {
+            set_config(config)
+        }
+    }
+}
+
+/// The crystal's frequency in MHz, 0 while nobody has stored one. It is also `rtc_get_xtal`, for `libphy.a`.
+@export("rtc_clk_xtal_freq_get")
+pub fn crystal_mhz() -> u32 {
+    provide { std.Unsafe } {
+        let kept = idf.reg_read(CRYSTAL)
+        if kept & 0xFFFF == kept >> 16 && kept != 0 && kept != 0xFFFF_FFFF { kept & 0xFFFE } else { 0 }
+    }
+}
+
+@export("rtc_clk_xtal_freq_update")
+pub fn set_crystal_mhz(mhz: u32) {
+    provide { std.Unsafe } {
+        let half = (if idf.reg_read(CRYSTAL) & QUIET == QUIET { mhz | 1 } else { mhz }) & 0xFFFF
+        idf.reg_write(CRYSTAL, half | half << 16)
+    }
+}
+
+@export("rtc_clk_apb_freq_update")
+pub fn set_bus(hertz: u32) {
+    provide { std.Unsafe } {
+        let half = hertz >> 12 & 0xFFFF
+        idf.reg_write(BUS, half | half << 16)
+    }
+}
+
+/// Rounded to a whole MHz.
+@export("rtc_clk_apb_freq_get")
+@overflow(wrap)
+pub fn bus_hertz() -> u32 {
+    provide { std.Unsafe } {
+        let hertz = ((idf.reg_read(BUS) & 0xFFFF) << 12) + MHZ / 2
+        hertz - hertz % MHZ
+    }
+}
+
+pub fn root() {}
