@@ -1,0 +1,829 @@
+// SPDX-FileCopyrightText: 2021-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_driver_pcnt/src/pulse_cnt.c, with parts of
+// components/hal/esp32/include/hal/pcnt_ll.h and gpio_ll.h.
+
+/// The pulse counter driver: every function `components/esp_driver_pcnt/src/pulse_cnt.c` exports on the
+/// ESP32, and its interrupt handler. The one group of eight units, the units and their channels are this
+/// file's own: a caller holds each only by its address.
+///
+/// The handler is always in IRAM. With `CONFIG_PCNT_ISR_IRAM_SAFE` it runs while the flash cache is off, and
+/// with `CONFIG_PCNT_CTRL_FUNC_IN_IRAM` so may [[start]], [[stop]], [[clear_count]] and [[get_count]], which
+/// IDF's `linker.lf` puts there by the names they have here.
+namespace pulse_cnt;
+
+/// The group.
+priv const GROUP_PRIORITY: u32 = 0
+priv const GROUP_MUX: u32 = 4
+priv const GROUP_UNITS: u32 = 12
+priv const GROUP_BYTES: u32 = GROUP_UNITS + 4 * UNITS
+priv const UNITS: u32 = 8
+/// Its interrupt's priority before a unit has asked for one.
+priv const NO_PRIORITY_YET: i32 = -1
+
+/// A unit. `WATCHED` has a bit for each event watched, and `VALUES` a count for each. The power lock's
+/// name is there only with `CONFIG_PM_ENABLE`.
+priv const GROUP: u32 = 0
+priv const MUX: u32 = 4
+priv const ID: u32 = 12
+priv const LOW_LIMIT: u32 = 16
+priv const HIGH_LIMIT: u32 = 20
+priv const ACCUMULATED: u32 = 24
+priv const ACCUMULATES: u32 = 28
+priv const UNIT_CHANNELS: u32 = 32
+priv const WATCHED: u32 = 40
+priv const VALUES: u32 = 44
+priv const INTR: u32 = 64
+priv const PM_LOCK: u32 = 68
+priv const STATE: u32 = 72
+priv const ON_REACH: u32 = 76
+priv const USER: u32 = 80
+priv const PM_NAME: u32 = 84
+priv const UNIT_BYTES: u32 = 84 + 16 * sdkconfig.PM_ENABLE
+priv const CHANNELS: u32 = 2
+
+/// Its states.
+priv const INIT: u32 = 0
+priv const ENABLED: u32 = 1
+
+/// A channel.
+priv const UNIT: u32 = 0
+priv const CHANNEL_ID: u32 = 4
+priv const EDGE_PAD: u32 = 8
+priv const LEVEL_PAD: u32 = 12
+priv const CHANNEL_BYTES: u32 = 16
+
+/// `s_platform`: its lock, the group once there is one, and how many hold it.
+priv const PLATFORM_GROUP: u32 = 4
+priv const PLATFORM_HOLDERS: u32 = 8
+
+/// `pcnt_ll_watch_event_id_t`. An event's bit in `WATCHED` and in the status register is `1 << event`, two
+/// bits further on in the latter; its switch in `CONF0` is bit `15 - event`.
+priv const THRESHOLD_1: u32 = 0
+priv const THRESHOLD_0: u32 = 1
+priv const REACHED_LOW: u32 = 2
+priv const REACHED_HIGH: u32 = 3
+priv const CROSSED_ZERO: u32 = 4
+priv const EVENTS: u32 = 5
+
+/// `pcnt_unit_zero_cross_mode_t`: the mode an event that crossed nothing has.
+priv const NOT_A_CROSSING: u32 = 4
+
+/// Unit 0's three config registers, 12 bytes for each unit, and its count and status, 4 bytes for each.
+priv const CONF0: u32 = 0x3FF5_7000
+priv const CONF1: u32 = 0x3FF5_7004
+priv const CONF2: u32 = 0x3FF5_7008
+priv const COUNT: u32 = 0x3FF5_7060
+priv const STATUS: u32 = 0x3FF5_7090
+priv const INTR_STATUS: u32 = 0x3FF5_7084
+priv const INTR_ENABLE: u32 = 0x3FF5_7088
+priv const INTR_CLEAR: u32 = 0x3FF5_708C
+/// Two bits for each unit: reset, then pause.
+priv const CONTROL: u32 = 0x3FF5_70B0
+
+priv const FILTER_WIDTH: u32 = 1023
+priv const FILTER_ON: u32 = 1 << 10
+priv const ALL_EVENTS: u32 = 31 << 11
+priv const LOW_HALF: u32 = 0xFFFF
+priv const HIGH_HALF: u32 = 0xFFFF_0000
+
+priv const CLOCK_ENABLE: u32 = 0x3FF0_00C0
+priv const CLOCK_RESET: u32 = 0x3FF0_00C4
+priv const CLOCK_PCNT: u32 = 1 << 10
+
+priv const PADS_ENABLE_SET: u32 = 0x3FF4_4024
+priv const PADS_ENABLE1_SET: u32 = 0x3FF4_4030
+priv const FUNC_GPIO: u32 = 2
+/// Matrix inputs that are always high and always low.
+priv const ALWAYS_HIGH: u32 = 0x38
+priv const ALWAYS_LOW: u32 = 0x30
+
+/// `PCNT_MEM_ALLOC_CAPS`: internal, byte-addressable memory when anything runs with the flash cache off.
+priv const CAPS: u32 = if sdkconfig.PCNT_ISR_IRAM_SAFE != 0 || sdkconfig.PCNT_CTRL_FUNC_IN_IRAM != 0 { 0x804 } else { idf.CAP_DEFAULT }
+/// `PCNT_INTR_ALLOC_FLAGS`: disabled and shared, and in IRAM when it must run without the cache.
+priv const INTR_FLAGS: u32 = 1 << 11 | 1 << 8 | sdkconfig.PCNT_ISR_IRAM_SAFE << 10
+priv const LOW_MEDIUM_PRIORITIES: u32 = 14
+priv const PM_APB_FREQ_MAX: u32 = 1
+
+/// `pcnt_unit_config_t`.
+@repr(C) @derive(Copy)
+pub struct UnitConfig { low: i32, high: i32, priority: u32, flags: u32 }
+priv const ACCUMULATE: u32 = 1
+
+/// `pcnt_chan_config_t`. A pad below 0 is none: the input is then held at a level of its own.
+@repr(C) @derive(Copy)
+pub struct ChannelConfig { edge_pad: i32, level_pad: i32, flags: u32 }
+priv const INVERT_EDGE: u32 = 1
+priv const INVERT_LEVEL: u32 = 2
+priv const EDGE_HIGH: u32 = 4
+priv const LEVEL_HIGH: u32 = 8
+priv const LOOP_BACK: u32 = 16
+
+/// `pcnt_watch_event_data_t`.
+@repr(C) @derive(Copy)
+pub struct Event { count: i32, crossing: u32 }
+
+priv extern service Callback { @indirect fn on_reach(callback: u64, unit: u32, mut event: Event, user: u32) -> bool; }
+
+priv extern service Data {
+    @c_static("blood_pcnt_platform", init: [0; 3]) fn platform() -> std.ffi.MutPtr<u32>;
+    @c_symbol("pcnt_periph_signals") fn signals() -> std.ffi.Ptr<u32>;
+    @c_symbol("pcnt_default_isr") fn handler() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Driver {
+    fn lock(lock: u32) = "_lock_acquire";
+    fn unlock(lock: u32) = "_lock_release";
+    fn rcc_enter() = "periph_rcc_enter";
+    fn rcc_exit() = "periph_rcc_exit";
+    /// `DPORT_READ_PERI_REG` with both cores running.
+    fn dport_read(at: u32) -> u32 = "esp_dport_access_reg_read";
+    fn apb_hertz() -> u32 = "esp_clk_apb_freq";
+    fn pm_create(kind: u32, arg: i32, name: u32, out: u32) -> i32 = "esp_pm_lock_create";
+    fn pm_delete(lock: u32) -> i32 = "esp_pm_lock_delete";
+    fn pm_acquire(lock: u32) -> i32 = "esp_pm_lock_acquire";
+    fn pm_release(lock: u32) -> i32 = "esp_pm_lock_release";
+    fn intr_alloc(source: u32, flags: u32, status_at: u32, status_bit: u32, handler: u32, arg: u32, handle: u32) -> i32 = "esp_intr_alloc_intrstatus";
+    fn intr_free(handle: u32) -> i32 = "esp_intr_free";
+    fn intr_enable(handle: u32) -> i32 = "esp_intr_enable";
+    fn intr_disable(handle: u32) -> i32 = "esp_intr_disable";
+    fn switch_after_isr() = "_frxt_setup_switch";
+    fn name(to: u32, format: std.ffi.CStr, ...group: u32, unit: u32) -> i32 = "sprintf";
+    fn log_level(tag: std.ffi.CStr, level: u32) = "esp_log_level_set";
+}
+
+priv extern service Pads {
+    fn pullup_en(pad: u32) -> i32 = "gpio_pullup_en";
+    fn pullup_dis(pad: u32) -> i32 = "gpio_pullup_dis";
+    fn pulldown_dis(pad: u32) -> i32 = "gpio_pulldown_dis";
+    fn func_sel(pad: u32, func: u32) -> i32 = "gpio_func_sel";
+    fn input_enable(pad: u32) -> i32 = "gpio_input_enable";
+    fn connect_in(pad: u32, signal: u32, inverted: bool) = "esp_rom_gpio_connect_in_signal";
+}
+
+priv extern service Out {
+    fn refused_two(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, func: std.ffi.CStr, line: i32, a: u32, b: u32) = "esp_log_write";
+    fn debug(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32) = "esp_log_write";
+}
+
+priv const TAG: std.ffi.CStr = c"pcnt"
+priv const ERRORS: bool = sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+
+@cold
+priv fn refuse(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { idf.Log } {
+    idf.refused(TAG, func, line, text)
+    code
+}
+/// `ESP_RETURN_ON_FALSE_ISR`, which prints through the ROM.
+@cold
+priv fn refuse_early(code: i32, func: std.ffi.CStr, line: i32, text: std.ffi.CStr) -> i32 needs { std.Unsafe, idf.Log, idf.Early } {
+    idf.refused_isr(TAG, func, line, text)
+    code
+}
+/// [[refuse]] for a message that ends in two numbers, given whole without and with `CONFIG_LOG_COLORS`.
+@cold
+priv fn refuse_two(code: i32, func: std.ffi.CStr, line: i32, format: std.ffi.CStr, colored: std.ffi.CStr, a: u32, b: u32) -> i32 needs { Out, idf.Log } {
+    if ERRORS { Out.refused_two(idf.ERROR, TAG, if sdkconfig.LOG_COLORS != 0 { colored } else { format }, idf.Log.timestamp(), TAG, func, line, a, b) }
+    code
+}
+/// `ESP_LOGD`, which `CONFIG_PCNT_ENABLE_DEBUG_LOG` compiles in whatever the most IDF as a whole logs. `format` prints as many of the numbers as it
+/// names, and leaves out C's colour reset at the end, as a debug line has no colour.
+@inline(always)
+priv fn debug(format: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32) needs { Out, idf.Log } {
+    if sdkconfig.PCNT_ENABLE_DEBUG_LOG != 0 || sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.debug(idf.DEBUG, TAG, format, idf.Log.timestamp(), TAG, a, b, c, d, e) }
+}
+
+@inline @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline @overflow(wrap)
+priv fn get_i32(at: u32, field: u32) -> i32 needs { std.Unsafe } { idf.load_i32(at + field) }
+@inline @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline @overflow(wrap)
+priv fn set_i32(at: u32, field: u32, value: i32) needs { std.Unsafe } { idf.store_i32(at + field, value) }
+
+@inline(always)
+priv fn platform() -> u32 needs { Data } { Data.platform().raw().to_u32() }
+
+/// The address of one of a unit's config registers, given unit 0's.
+@inline(always) @overflow(wrap)
+priv fn conf(register: u32, id: u32) -> u32 { register + 12 * id }
+@inline(always) @overflow(wrap)
+priv fn event_switch(event: u32) -> u32 { 1u32 << (15 - event & 31) }
+@inline(always) @overflow(wrap)
+priv fn unit_bit(id: u32) -> u32 { 1u32 << (id & 31) }
+/// A unit's reset bit in `CONTROL`; its pause bit is the next.
+@inline(always) @overflow(wrap)
+priv fn reset_bit(id: u32) -> u32 { 1u32 << (2 * id & 31) }
+
+/// The `int16_t` in the low half of a register.
+@inline(always) @overflow(wrap)
+priv fn low_half(word: u32) -> i32 { (word << 16).to_i32() >> 16 }
+@inline(always) @overflow(wrap)
+priv fn high_half(word: u32) -> i32 { word.to_i32() >> 16 }
+
+/// `pcnt_ll_clear_count`.
+@inline(always)
+priv fn reset_count(id: u32) needs { std.Unsafe } {
+    idf.reg_set(CONTROL, reset_bit(id))
+    idf.reg_clear(CONTROL, reset_bit(id))
+}
+
+/// Which matrix input carries a channel's edge signal; its level signal's follows.
+@inline(always) @overflow(wrap)
+priv fn edge_signal(unit: u32, channel: u32) -> u32 needs { std.Unsafe, Data } { idf.load(signal_at(unit, channel)) }
+@inline(always) @overflow(wrap)
+priv fn level_signal(unit: u32, channel: u32) -> u32 needs { std.Unsafe, Data } { idf.load(signal_at(unit, channel) + 4) }
+@inline(always) @overflow(wrap)
+priv fn signal_at(unit: u32, channel: u32) -> u32 needs { Data } { Data.signals().raw().to_u32() + 20 * unit + 8 * channel }
+
+@inline @overflow(wrap)
+priv fn dport_get(at: u32) -> u32 needs { std.Unsafe, Driver } {
+    if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE != 0 { idf.reg_read(at) } else { Driver.dport_read(at) }
+}
+/// `pcnt_ll_enable_bus_clock` inside `PERIPH_RCC_ATOMIC`, and on the way up `pcnt_ll_reset_register`.
+priv fn bus_clock(on: bool) needs { std.Unsafe, Driver } {
+    Driver.rcc_enter()
+    idf.reg_write(CLOCK_ENABLE, dport_get(CLOCK_ENABLE) & ~CLOCK_PCNT | (if on { CLOCK_PCNT } else { 0 }))
+    if on {
+        idf.reg_write(CLOCK_RESET, dport_get(CLOCK_RESET) | CLOCK_PCNT)
+        idf.reg_write(CLOCK_RESET, dport_get(CLOCK_RESET) & ~CLOCK_PCNT)
+    }
+    Driver.rcc_exit()
+}
+
+/// The group, made for its first unit; 0 without memory for it.
+@overflow(wrap)
+priv fn acquire_group() -> u32 needs { std.Unsafe, Data, Driver, Out, idf.Libc, idf.Log } {
+    let made = false
+    Driver.lock(platform())
+    let group = get(platform(), PLATFORM_GROUP)
+    if group == 0 {
+        group = idf.Libc.calloc(1, GROUP_BYTES, CAPS)
+        if group != 0 {
+            made = true
+            set(platform(), PLATFORM_GROUP, group)
+            set_i32(group, GROUP_PRIORITY, NO_PRIORITY_YET)
+            set(group, GROUP_MUX, idf.MUX_FREE)
+            bus_clock(true)
+        }
+    }
+    if group != 0 { set(platform(), PLATFORM_HOLDERS, get(platform(), PLATFORM_HOLDERS) + 1) }
+    Driver.unlock(platform())
+    if made { debug(c"D (%lu) %s: new group (%d) at %p\n", 0, group, 0, 0, 0) }
+    group
+}
+
+@overflow(wrap)
+priv fn release_group(group: u32) needs { std.Unsafe, Data, Driver, Out, idf.Libc, idf.Log } {
+    Driver.lock(platform())
+    let holders = get(platform(), PLATFORM_HOLDERS) - 1
+    set(platform(), PLATFORM_HOLDERS, holders)
+    if holders == 0 {
+        idf.check(get(platform(), PLATFORM_GROUP) != 0, c"pulse_cnt.c", 923, c"pcnt_release_group_handle", c"s_platform.groups[group_id]")
+        set(platform(), PLATFORM_GROUP, 0)
+        bus_clock(false)
+    }
+    Driver.unlock(platform())
+    if holders == 0 {
+        idf.Libc.free(group)
+        debug(c"D (%lu) %s: del group (%d)\n", 0, 0, 0, 0, 0)
+    }
+}
+
+/// Gives the unit the group's first free place.
+@overflow(wrap)
+priv fn join_group(unit: u32) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+    let group = acquire_group()
+    if group == 0 {
+        idf.refused_number(TAG, c"pcnt_register_to_group", 149, c"E (%lu) %s: %s(%d): no mem for group (%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no mem for group (%d)\u{1b}[0m\n", 0)
+        return idf.NO_MEM
+    }
+    let place: u32 = UNITS
+    idf.enter_from_task(group + GROUP_MUX)
+    for i in 0..UNITS {
+        if get(group, GROUP_UNITS + 4 * i) == 0 {
+            set(group, GROUP_UNITS + 4 * i, unit)
+            place = i
+            break
+        }
+    }
+    idf.exit_from_task(group + GROUP_MUX)
+    if place < UNITS {
+        set(unit, GROUP, group)
+        set(unit, ID, place)
+        return idf.OK
+    }
+    release_group(group)
+    refuse(idf.NOT_FOUND, c"pcnt_register_to_group", 168, c"no free unit")
+}
+
+@overflow(wrap)
+priv fn destroy(unit: u32) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+    if get(unit, PM_LOCK) != 0 {
+        let e = Driver.pm_delete(get(unit, PM_LOCK))
+        if e != idf.OK { return refuse(e, c"pcnt_destroy", 186, c"delete pm lock failed") }
+    }
+    if get(unit, INTR) != 0 {
+        let e = Driver.intr_free(get(unit, INTR))
+        if e != idf.OK { return refuse(e, c"pcnt_destroy", 189, c"delete interrupt service failed") }
+    }
+    let group = get(unit, GROUP)
+    if group != 0 {
+        idf.enter_from_task(group + GROUP_MUX)
+        set(group, GROUP_UNITS + 4 * get(unit, ID), 0)
+        idf.exit_from_task(group + GROUP_MUX)
+        release_group(group)
+    }
+    idf.Libc.free(unit)
+    idf.OK
+}
+
+/// Allocates the unit's share of the group's interrupt.
+@overflow(wrap)
+priv fn install_handler(unit: u32, func: std.ffi.CStr, line: i32) -> i32 needs { std.Unsafe, Data, Driver, idf.Log } {
+    let priority = get(get(unit, GROUP), GROUP_PRIORITY)
+    let level = if priority != 0 { 1u32 << (priority & 31) } else { LOW_MEDIUM_PRIORITIES }
+    // `groups[0].irq` follows the eight units' signals.
+    let source = idf.load(signal_at(UNITS, 0))
+    let e = Driver.intr_alloc(source, INTR_FLAGS | level, INTR_STATUS, unit_bit(get(unit, ID)), std.ffi.CFn.raw(Data.handler()).to_u32(), unit, unit + INTR)
+    if e != idf.OK { refuse(e, func, line, c"install interrupt service failed") } else { idf.OK }
+}
+
+/// All units share an interrupt, so the first to ask settles its priority until the group is released, and
+/// a later 0 takes what there is.
+@overflow(wrap)
+priv fn agree_priority(group: u32, wanted: u32) -> i32 needs { std.Unsafe, Out, idf.Rtos, idf.Log } {
+    idf.enter_from_task(group + GROUP_MUX)
+    let now = get_i32(group, GROUP_PRIORITY)
+    if now == NO_PRIORITY_YET { set(group, GROUP_PRIORITY, wanted) }
+    idf.exit_from_task(group + GROUP_MUX)
+    if now == NO_PRIORITY_YET || wanted == 0 || now.to_u32() == wanted { return idf.OK }
+    refuse_two(idf.INVALID_STATE, c"pcnt_new_unit", 240, c"E (%lu) %s: %s(%d): intr_priority conflict, already is %d but attempt to %d\n",
+        c"\u{1b}[0;31mE (%lu) %s: %s(%d): intr_priority conflict, already is %d but attempt to %d\u{1b}[0m\n", now.to_u32(), wanted)
+}
+
+/// Sets up a unit already in the group: its interrupt, its limits, and its count at 0, paused.
+@overflow(wrap)
+priv fn set_up(unit: u32, c: UnitConfig) -> i32 needs { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Log } {
+    let group = get(unit, GROUP)
+    let id = get(unit, ID)
+    let e = agree_priority(group, c.priority)
+    if e != idf.OK { return e }
+    // The handler is what adds the count up when it wraps at a limit.
+    let accumulates = c.flags & ACCUMULATE != 0
+    if accumulates {
+        let e = install_handler(unit, c"pcnt_new_unit", 251)
+        if e != idf.OK { return e }
+    }
+    if sdkconfig.PM_ENABLE != 0 {
+        // The filter counts cycles of the APB clock, which must not slow.
+        let _ = Driver.name(unit + PM_NAME, c"pcnt_%d_%d", 0, id)
+        let e = Driver.pm_create(PM_APB_FREQ_MAX, 0, unit + PM_NAME, unit + PM_LOCK)
+        if e != idf.OK { return refuse(e, c"pcnt_new_unit", 261, c"install pm lock failed") }
+        debug(c"D (%lu) %s: install APB_FREQ_MAX lock for unit (%d,%d)\n", 0, id, 0, 0, 0)
+    }
+    idf.reg_clear(conf(CONF0, id), ALL_EVENTS)
+    idf.reg_clear(conf(CONF0, id), FILTER_ON)
+    // The limits take effect when the count is next cleared, below.
+    idf.reg_field(conf(CONF2, id), LOW_HALF, c.high.to_u32())
+    idf.reg_field(conf(CONF2, id), HIGH_HALF, c.low.to_u32() << 16)
+    set_i32(unit, HIGH_LIMIT, c.high)
+    set_i32(unit, LOW_LIMIT, c.low)
+    set(unit, ACCUMULATES, c.flags & ACCUMULATE)
+    idf.enter_from_task(group + GROUP_MUX)
+    idf.reg_set(CONTROL, reset_bit(id) << 1)
+    reset_count(id)
+    idf.reg_field(INTR_ENABLE, unit_bit(id), if accumulates { unit_bit(id) } else { 0 })
+    idf.reg_write(INTR_CLEAR, unit_bit(id))
+    idf.exit_from_task(group + GROUP_MUX)
+    set(unit, MUX, idf.MUX_FREE)
+    idf.OK
+}
+
+/// The unit's other fields start at 0, as `calloc` leaves them: nothing watched or accumulated, and `INIT`.
+@export("pcnt_new_unit")
+@overflow(wrap)
+pub fn new_unit(config: Option<std.ffi.Ptr<UnitConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+        if sdkconfig.PCNT_ENABLE_DEBUG_LOG != 0 { Driver.log_level(TAG, idf.DEBUG) }
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"pcnt_new_unit", 205, c"invalid argument") }
+        if out == 0 { return refuse(idf.INVALID_ARG, c"pcnt_new_unit", 205, c"invalid argument") }
+        let c = given.read()
+        if c.low >= 0 || c.high <= 0 || c.low < -32768 || c.high > 32767 {
+            return refuse_two(idf.INVALID_ARG, c"pcnt_new_unit", 206, c"E (%lu) %s: %s(%d): invalid limit range:[%d,%d]\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid limit range:[%d,%d]\u{1b}[0m\n", c.low.to_u32(), c.high.to_u32())
+        }
+        if c.priority != 0 && 1u32 << (c.priority & 31) & LOW_MEDIUM_PRIORITIES == 0 {
+            idf.refused_number(TAG, c"pcnt_new_unit", 210, c"E (%lu) %s: %s(%d): invalid interrupt priority:%d\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): invalid interrupt priority:%d\u{1b}[0m\n", c.priority)
+            return idf.INVALID_ARG
+        }
+        let unit = idf.Libc.calloc(1, UNIT_BYTES, CAPS)
+        if unit == 0 { return refuse(idf.NO_MEM, c"pcnt_new_unit", 223, c"no mem for unit") }
+        let joined = join_group(unit)
+        let ready = if joined != idf.OK { refuse(joined, c"pcnt_new_unit", 225, c"register unit failed") } else { set_up(unit, c) }
+        if ready != idf.OK {
+            let _ = destroy(unit)
+            return ready
+        }
+        debug(c"D (%lu) %s: new pcnt unit (%d,%d) at %p, count range:[%d,%d]\n", 0, get(unit, ID), unit, c.low.to_u32(), c.high.to_u32())
+        idf.store(out, unit)
+        idf.OK
+    }
+}
+
+@export("pcnt_del_unit")
+@overflow(wrap)
+pub fn del_unit(unit: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, Out, idf.Rtos, idf.Libc, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_del_unit", 321, c"invalid argument") }
+        if get(unit, STATE) != INIT { return refuse(idf.INVALID_STATE, c"pcnt_del_unit", 322, c"unit not in init state") }
+        for i in 0..CHANNELS {
+            if get(unit, UNIT_CHANNELS + 4 * i) != 0 {
+                idf.refused_number(TAG, c"pcnt_del_unit", 328, c"E (%lu) %s: %s(%d): channel %d still in working\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): channel %d still in working\u{1b}[0m\n", i)
+                return idf.INVALID_STATE
+            }
+        }
+        debug(c"D (%lu) %s: del unit (%d,%d)\n", 0, get(unit, ID), 0, 0, 0)
+        let e = destroy(unit)
+        if e != idf.OK { refuse(e, c"pcnt_del_unit", 342, c"destroy pcnt unit failed") } else { idf.OK }
+    }
+}
+
+@export("pcnt_unit_set_glitch_filter")
+@overflow(wrap)
+pub fn set_glitch_filter(unit: u32, config: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Rtos, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_set_glitch_filter", 390, c"invalid argument") }
+        if get(unit, STATE) != INIT { return refuse(idf.INVALID_STATE, c"pcnt_unit_set_glitch_filter", 392, c"unit not in init state") }
+        let width: u32 = 0
+        if config != 0 {
+            width = Driver.apb_hertz() / 1_000_000 * idf.load(config) / 1000
+            if width > FILTER_WIDTH { return refuse(idf.INVALID_ARG, c"pcnt_unit_set_glitch_filter", 396, c"glitch width out of range") }
+        }
+        let at = conf(CONF0, get(unit, ID))
+        idf.enter_from_task(unit + MUX)
+        if config != 0 { idf.reg_field(at, FILTER_WIDTH, width) }
+        idf.reg_field(at, FILTER_ON, if config != 0 { FILTER_ON } else { 0 })
+        idf.exit_from_task(unit + MUX)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_enable")
+@overflow(wrap)
+pub fn enable(unit: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_enable", 414, c"invalid argument") }
+        if get(unit, STATE) != INIT { return refuse(idf.INVALID_STATE, c"pcnt_unit_enable", 415, c"unit not in init state") }
+        if get(unit, PM_LOCK) != 0 {
+            let e = Driver.pm_acquire(get(unit, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"pcnt_unit_enable", 419, c"acquire pm_lock failed") }
+        }
+        if get(unit, INTR) != 0 {
+            let e = Driver.intr_enable(get(unit, INTR))
+            if e != idf.OK { return refuse(e, c"pcnt_unit_enable", 423, c"enable interrupt service failed") }
+        }
+        set(unit, STATE, ENABLED)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_disable")
+@overflow(wrap)
+pub fn disable(unit: u32) -> i32 {
+    provide { std.Unsafe, Driver, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_disable", 432, c"invalid argument") }
+        if get(unit, STATE) != ENABLED { return refuse(idf.INVALID_STATE, c"pcnt_unit_disable", 433, c"unit not in enable state") }
+        if get(unit, INTR) != 0 {
+            let e = Driver.intr_disable(get(unit, INTR))
+            if e != idf.OK { return refuse(e, c"pcnt_unit_disable", 437, c"disable interrupt service failed") }
+        }
+        if get(unit, PM_LOCK) != 0 {
+            let e = Driver.pm_release(get(unit, PM_LOCK))
+            if e != idf.OK { return refuse(e, c"pcnt_unit_disable", 441, c"release APB_FREQ_MAX lock failed") }
+        }
+        set(unit, STATE, INIT)
+        idf.OK
+    }
+}
+
+/// All units share the register that pauses them, so it is changed under the group's lock.
+@export("pcnt_unit_start")
+@overflow(wrap)
+pub fn start(unit: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log, idf.Early } {
+        if unit == 0 { return refuse_early(idf.INVALID_ARG, c"pcnt_unit_start", 450, c"invalid argument") }
+        if get(unit, STATE) != ENABLED { return refuse_early(idf.INVALID_STATE, c"pcnt_unit_start", 451, c"unit not enabled yet") }
+        let group = get(unit, GROUP)
+        idf.enter(group + GROUP_MUX)
+        idf.reg_clear(CONTROL, reset_bit(get(unit, ID)) << 1)
+        idf.exit(group + GROUP_MUX)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_stop")
+@overflow(wrap)
+pub fn stop(unit: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log, idf.Early } {
+        if unit == 0 { return refuse_early(idf.INVALID_ARG, c"pcnt_unit_stop", 464, c"invalid argument") }
+        if get(unit, STATE) != ENABLED { return refuse_early(idf.INVALID_STATE, c"pcnt_unit_stop", 465, c"unit not enabled yet") }
+        let group = get(unit, GROUP)
+        idf.enter(group + GROUP_MUX)
+        idf.reg_set(CONTROL, reset_bit(get(unit, ID)) << 1)
+        idf.exit(group + GROUP_MUX)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_clear_count")
+@overflow(wrap)
+pub fn clear_count(unit: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log, idf.Early } {
+        if unit == 0 { return refuse_early(idf.INVALID_ARG, c"pcnt_unit_clear_count", 479, c"invalid argument") }
+        let group = get(unit, GROUP)
+        idf.enter(group + GROUP_MUX)
+        reset_count(get(unit, ID))
+        idf.exit(group + GROUP_MUX)
+        idf.enter(unit + MUX)
+        set(unit, ACCUMULATED, 0)
+        idf.exit(unit + MUX)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_get_count")
+@overflow(wrap)
+pub fn get_count(unit: u32, out: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log, idf.Early } {
+        if unit == 0 || out == 0 { return refuse_early(idf.INVALID_ARG, c"pcnt_unit_get_count", 498, c"invalid argument") }
+        // The handler adds to the accumulated count.
+        idf.enter(unit + MUX)
+        idf.store_i32(out, low_half(idf.reg_read(COUNT + 4 * get(unit, ID))) + get_i32(unit, ACCUMULATED))
+        idf.exit(unit + MUX)
+        idf.OK
+    }
+}
+
+@export("pcnt_unit_register_event_callbacks")
+@overflow(wrap)
+pub fn register_event_callbacks(unit: u32, callbacks: u32, user: u32) -> i32 {
+    provide { std.Unsafe, Data, Driver, idf.Rtos, idf.Log } {
+        if unit == 0 || callbacks == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_register_event_callbacks", 511, c"invalid argument") }
+        let on_reach = idf.load(callbacks)
+        if sdkconfig.PCNT_ISR_IRAM_SAFE != 0 {
+            if on_reach != 0 && !idf.in_iram(on_reach) { return refuse(idf.INVALID_ARG, c"pcnt_unit_register_event_callbacks", 519, c"on_reach callback not in IRAM") }
+            if user != 0 && !idf.internal(user) { return refuse(idf.INVALID_ARG, c"pcnt_unit_register_event_callbacks", 522, c"user context not in internal RAM") }
+        }
+        if get(unit, INTR) == 0 {
+            if get(unit, STATE) != INIT { return refuse(idf.INVALID_STATE, c"pcnt_unit_register_event_callbacks", 528, c"unit not in init state") }
+            let e = install_handler(unit, c"pcnt_unit_register_event_callbacks", 535)
+            if e != idf.OK { return e }
+        }
+        let group = get(unit, GROUP)
+        let bit = unit_bit(get(unit, ID))
+        idf.enter_from_task(group + GROUP_MUX)
+        idf.reg_field(INTR_ENABLE, bit, if on_reach != 0 { bit } else { 0 })
+        idf.exit_from_task(group + GROUP_MUX)
+        set(unit, ON_REACH, on_reach)
+        set(unit, USER, user)
+        idf.OK
+    }
+}
+
+@inline @overflow(wrap)
+priv fn watched(unit: u32, event: u32) -> bool needs { std.Unsafe } { get(unit, WATCHED) >> (event & 31) & 1 != 0 }
+
+/// Watches a count by the event that will tell of it: a limit's or zero's own, else a free threshold.
+@overflow(wrap)
+priv fn watch(unit: u32, count: i32) -> i32 needs { std.Unsafe } {
+    let id = get(unit, ID)
+    let event = CROSSED_ZERO
+    if count == 0 {
+        // Its value is 0.
+    } else if count == get_i32(unit, HIGH_LIMIT) {
+        event = REACHED_HIGH
+    } else if count == get_i32(unit, LOW_LIMIT) {
+        event = REACHED_LOW
+    } else {
+        event = THRESHOLD_1
+        if watched(unit, THRESHOLD_1) && get_i32(unit, VALUES + 4 * THRESHOLD_1) != count {
+            event = THRESHOLD_0
+            if watched(unit, THRESHOLD_0) && get_i32(unit, VALUES + 4 * THRESHOLD_0) != count { return idf.NOT_FOUND }
+        }
+    }
+    if watched(unit, event) { return idf.INVALID_STATE }
+    set(unit, WATCHED, get(unit, WATCHED) | 1u32 << (event & 31))
+    set_i32(unit, VALUES + 4 * event, count)
+    if event == THRESHOLD_1 { idf.reg_field(conf(CONF1, id), HIGH_HALF, count.to_u32() << 16) }
+    if event == THRESHOLD_0 { idf.reg_field(conf(CONF1, id), LOW_HALF, count.to_u32()) }
+    idf.reg_set(conf(CONF0, id), event_switch(event))
+    idf.OK
+}
+
+@export("pcnt_unit_add_watch_point")
+@overflow(wrap)
+pub fn add_watch_point(unit: u32, count: i32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_add_watch_point", 554, c"invalid argument") }
+        if count > get_i32(unit, HIGH_LIMIT) || count < get_i32(unit, LOW_LIMIT) { return refuse(idf.INVALID_ARG, c"pcnt_unit_add_watch_point", 555, c"watch_point out of limit") }
+        // The events' switches are among other bits of their register.
+        idf.enter_from_task(unit + MUX)
+        let e = watch(unit, count)
+        idf.exit_from_task(unit + MUX)
+        if e != idf.OK {
+            idf.refused_number(TAG, c"pcnt_unit_add_watch_point", 625, c"E (%lu) %s: %s(%d): add watchpoint %d failed\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): add watchpoint %d failed\u{1b}[0m\n", count.to_u32())
+        }
+        e
+    }
+}
+
+@export("pcnt_unit_remove_watch_point")
+@overflow(wrap)
+pub fn remove_watch_point(unit: u32, count: i32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log } {
+        if unit == 0 { return refuse(idf.INVALID_ARG, c"pcnt_unit_remove_watch_point", 633, c"invalid argument") }
+        let removed = false
+        idf.enter_from_task(unit + MUX)
+        for event in 0..EVENTS {
+            if watched(unit, event) && get_i32(unit, VALUES + 4 * event) == count {
+                set(unit, WATCHED, get(unit, WATCHED) & ~(1u32 << (event & 31)))
+                idf.reg_clear(conf(CONF0, get(unit, ID)), event_switch(event))
+                removed = true
+                break
+            }
+        }
+        idf.exit_from_task(unit + MUX)
+        if !removed {
+            idf.refused_number(TAG, c"pcnt_unit_remove_watch_point", 666, c"E (%lu) %s: %s(%d): watch point %d not added yet\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): watch point %d not added yet\u{1b}[0m\n", count.to_u32())
+            return idf.INVALID_STATE
+        }
+        idf.OK
+    }
+}
+
+/// Routes a pad, or a constant level when it is below 0, to one of a channel's two inputs.
+@overflow(wrap)
+priv fn connect(pad: i32, signal: u32, inverted: bool, high: bool, loops_back: bool) needs { std.Unsafe, Pads } {
+    if pad < 0 { return Pads.connect_in(if high { ALWAYS_HIGH } else { ALWAYS_LOW }, signal, inverted) }
+    let p = pad.to_u32()
+    let _ = Pads.pullup_en(p)
+    let _ = Pads.pulldown_dis(p)
+    let _ = Pads.func_sel(p, FUNC_GPIO)
+    let _ = Pads.input_enable(p)
+    Pads.connect_in(p, signal, inverted)
+    if loops_back {
+        // `gpio_ll_output_enable`
+        if p < 32 { idf.reg_write(PADS_ENABLE_SET, 1u32 << p) } else { idf.reg_field(PADS_ENABLE1_SET, 0xFF, 1u32 << (p & 31)) }
+    }
+}
+/// Leaves the input held high, and the pad without its pulls.
+@overflow(wrap)
+priv fn disconnect(pad: i32, signal: u32) needs { Pads } {
+    if pad < 0 { return }
+    Pads.connect_in(ALWAYS_HIGH, signal, false)
+    let _ = Pads.pullup_dis(pad.to_u32())
+    let _ = Pads.pulldown_dis(pad.to_u32())
+}
+
+@export("pcnt_new_channel")
+@overflow(wrap)
+pub fn new_channel(unit: u32, config: Option<std.ffi.Ptr<ChannelConfig>>, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, Out, idf.Rtos, idf.Libc, idf.Log } {
+        let Option.Some(given) = config else { return refuse(idf.INVALID_ARG, c"pcnt_new_channel", 717, c"invalid argument") }
+        if unit == 0 || out == 0 { return refuse(idf.INVALID_ARG, c"pcnt_new_channel", 717, c"invalid argument") }
+        if get(unit, STATE) != INIT { return refuse(idf.INVALID_STATE, c"pcnt_new_channel", 718, c"unit not in init state") }
+        let channel = idf.Libc.calloc(1, CHANNEL_BYTES, CAPS)
+        if channel == 0 { return refuse(idf.NO_MEM, c"pcnt_new_channel", 724, c"no mem for channel") }
+        let id = get(unit, ID)
+        let place: u32 = CHANNELS
+        idf.enter_from_task(unit + MUX)
+        for i in 0..CHANNELS {
+            if get(unit, UNIT_CHANNELS + 4 * i) == 0 {
+                set(unit, UNIT_CHANNELS + 4 * i, channel)
+                place = i
+                break
+            }
+        }
+        idf.exit_from_task(unit + MUX)
+        if place == CHANNELS {
+            let e = refuse_two(idf.NOT_FOUND, c"pcnt_new_channel", 737, c"E (%lu) %s: %s(%d): no free channel in unit (%d,%d)\n", c"\u{1b}[0;31mE (%lu) %s: %s(%d): no free channel in unit (%d,%d)\u{1b}[0m\n", 0, id)
+            idf.Libc.free(channel)
+            return e
+        }
+        let c = given.read()
+        connect(c.edge_pad, edge_signal(id, place), c.flags & INVERT_EDGE != 0, c.flags & EDGE_HIGH != 0, c.flags & LOOP_BACK != 0)
+        connect(c.level_pad, level_signal(id, place), c.flags & INVERT_LEVEL != 0, c.flags & LEVEL_HIGH != 0, c.flags & LOOP_BACK != 0)
+        set(channel, CHANNEL_ID, place)
+        set(channel, UNIT, unit)
+        set_i32(channel, EDGE_PAD, c.edge_pad)
+        set_i32(channel, LEVEL_PAD, c.level_pad)
+        debug(c"D (%lu) %s: new pcnt channel(%d,%d,%d) at %p\n", 0, id, place, channel, 0)
+        idf.store(out, channel)
+        idf.OK
+    }
+}
+
+@export("pcnt_del_channel")
+@overflow(wrap)
+pub fn del_channel(channel: u32) -> i32 {
+    provide { std.Unsafe, Data, Pads, Out, idf.Rtos, idf.Libc, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"pcnt_del_channel", 797, c"invalid argument") }
+        let unit = get(channel, UNIT)
+        let id = get(unit, ID)
+        let place = get(channel, CHANNEL_ID)
+        idf.enter_from_task(unit + MUX)
+        set(unit, UNIT_CHANNELS + 4 * place, 0)
+        idf.exit_from_task(unit + MUX)
+        disconnect(get_i32(channel, LEVEL_PAD), level_signal(id, place))
+        disconnect(get_i32(channel, EDGE_PAD), edge_signal(id, place))
+        idf.Libc.free(channel)
+        debug(c"D (%lu) %s: del pcnt channel(%d,%d,%d)\n", 0, id, place, 0, 0)
+        idf.OK
+    }
+}
+
+/// Writes two of a channel's 2-bit modes, one after the other as C does. Channel 0's start at bit 16 of
+/// `CONF0` and channel 1's at bit 24: falling edge, rising edge, high level, low level.
+@overflow(wrap)
+priv fn set_modes(channel: u32, first_shift: u32, first: u32, second_shift: u32, second: u32) needs { std.Unsafe, idf.Rtos } {
+    let unit = get(channel, UNIT)
+    let at = conf(CONF0, get(unit, ID))
+    let base = if get(channel, CHANNEL_ID) == 0 { 16u32 } else { 24u32 }
+    idf.enter_from_task(unit + MUX)
+    idf.reg_field(at, 3u32 << (base + first_shift & 31), first << (base + first_shift & 31))
+    idf.reg_field(at, 3u32 << (base + second_shift & 31), second << (base + second_shift & 31))
+    idf.exit_from_task(unit + MUX)
+}
+
+@export("pcnt_channel_set_edge_action")
+pub fn set_edge_action(channel: u32, rising: u32, falling: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"pcnt_channel_set_edge_action", 831, c"invalid argument") }
+        set_modes(channel, 2, rising, 0, falling)
+        idf.OK
+    }
+}
+
+@export("pcnt_channel_set_level_action")
+pub fn set_level_action(channel: u32, high: u32, low: u32) -> i32 {
+    provide { std.Unsafe, idf.Rtos, idf.Log } {
+        if channel == 0 { return refuse(idf.INVALID_ARG, c"pcnt_channel_set_level_action", 846, c"invalid argument") }
+        set_modes(channel, 4, high, 6, low)
+        idf.OK
+    }
+}
+
+/// Adds a limit just reached to the accumulated count: the counter itself starts again from 0.
+@inline(always) @overflow(wrap)
+priv fn accumulate(unit: u32, limit: i32) needs { std.Unsafe, idf.Rtos } {
+    if get(unit, ACCUMULATES) == 0 { return }
+    idf.enter(unit + MUX)
+    set_i32(unit, ACCUMULATED, get_i32(unit, ACCUMULATED) + limit)
+    idf.exit(unit + MUX)
+}
+
+/// The interrupt handler, one for each unit, all on the group's interrupt. One interrupt can tell of several
+/// events: the limits come first, and each gets a callback with the count it stands for.
+@export("pcnt_default_isr")
+@overflow(wrap)
+pub fn default_isr(unit: u32) {
+    provide { std.Unsafe, Driver, idf.Rtos } { provide { Callback } {
+        let id = get(unit, ID)
+        let on_reach = get(unit, ON_REACH)
+        if idf.reg_read(INTR_STATUS) & unit_bit(id) == 0 { return }
+        idf.reg_write(INTR_CLEAR, unit_bit(id))
+        let pending = idf.reg_read(STATUS + 4 * id) >> 2
+        let event = Event { count: 0, crossing: NOT_A_CROSSING }
+        let switches = false
+        while pending != 0 {
+            if pending & (1 << REACHED_LOW) != 0 {
+                pending = pending & ~(1 << REACHED_LOW)
+                event.count = get_i32(unit, LOW_LIMIT)
+                accumulate(unit, event.count)
+            } else if pending & (1 << REACHED_HIGH) != 0 {
+                pending = pending & ~(1 << REACHED_HIGH)
+                event.count = get_i32(unit, HIGH_LIMIT)
+                accumulate(unit, event.count)
+            } else if pending & (1 << THRESHOLD_0) != 0 {
+                pending = pending & ~(1 << THRESHOLD_0)
+                event.count = low_half(idf.reg_read(conf(CONF1, id)))
+            } else if pending & (1 << THRESHOLD_1) != 0 {
+                pending = pending & ~(1 << THRESHOLD_1)
+                event.count = high_half(idf.reg_read(conf(CONF1, id)))
+            } else if pending & (1 << CROSSED_ZERO) != 0 {
+                pending = pending & ~(1 << CROSSED_ZERO)
+                event.count = 0
+                event.crossing = idf.reg_read(STATUS + 4 * id) & 3
+            }
+            // The callback's copy: what it does to that must not reach the next event.
+            let told = event
+            if on_reach != 0 && Callback.on_reach(on_reach.to_u64(), unit, mut told, get(unit, USER)) { switches = true }
+        }
+        if switches { Driver.switch_after_isr() }
+    } }
+}
+
+pub fn root() {}

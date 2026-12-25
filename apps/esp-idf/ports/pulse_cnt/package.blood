@@ -1,0 +1,2 @@
+/// `components/esp_driver_pcnt/src/pulse_cnt.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "pulse_cnt", entry: "pulse_cnt.root", ffi: Ffi { symbols: ["*", "@asm", "@indirect"] } }

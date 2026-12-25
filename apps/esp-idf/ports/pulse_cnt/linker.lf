@@ -1,0 +1,6 @@
+# pulse_cnt.c marks its handler IRAM_ATTR: with CONFIG_PCNT_ISR_IRAM_SAFE it runs with the flash cache off. IDF's
+# own linker.lf places the four functions CONFIG_PCNT_CTRL_FUNC_IN_IRAM is about.
+[mapping:blood_pcnt]
+archive: libesp_driver_pcnt.a
+entries:
+    pulse_cnt: pcnt_default_isr (noflash)
