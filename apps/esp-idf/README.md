@@ -10,7 +10,7 @@ Blood's `esp32` target builds static archives that link into an ESP-IDF 5.4.2 ap
 | `features/<name>/` | an app whose Unity cases, compiled by gcc, check one language feature from C's side |
 | `runtime/` | an app whose Unity cases test Blood's runtime on FreeRTOS |
 | `same/` | one report, printed on arm64, wasm32 and the ESP32, that must come out equal |
-| `bench/` | cycles and stack, gcc's C against the ports |
+| `bench/` | cycles and stack, gcc's C against the ports; `bench/kernel/` has the scheduler's: switches, notifications, ticks |
 | `llvm/` | the smallest reproduction of each LLVM defect met |
 | `SCOREBOARD.md`, `GAPS.md` | written by `esp-idf scoreboard` and `esp-idf gaps`; don't edit them |
 | `LLVM.md` | which LLVM, and what is wrong with it |
@@ -108,6 +108,9 @@ A caller that runs with the flash cache off needs both in RAM: the default throu
 - **A `bool` in a struct C fills in is checked when C returns.** Read C's flags as a word, as `Post` in `ports/esp_event` does.
 - **Another component's `linker.lf` may name a C file's private functions**, and the build stops when they are gone: `esp_pm` does so to `task_wdt.c` when `CONFIG_PM_SLP_IRAM_OPT` is on. Search every `linker.lf` for the file's name.
 - **Each string has a section of its own, `.rodata.str.<hash>`,** so the linker drops the ones no linked function uses and keeps one of each in the image. The rest of `.rodata` goes by name as before.
+- **An `@indirect` service is provided on its own**, `provide { Callback } { .. }` inside the `provide` of the rest, and only where that one has `std.Unsafe`. A helper that calls through it says `needs { Callback }`.
+- **A function C or another task calls by address takes a pointer as `u32`** and reads the struct with `Ptr.read_unchecked()`. A `@repr(C)` parameter of an `@export` is checked for null, with the panic.
+- **State that debuggers look for keeps its C name and type in `layout.c`**, as `ports/tasks` does with `pxCurrentTCBs`, the task lists and `TCB_t`. Variables nobody looks for are better in one `@c_static`: a function reaches them all with one address, where C loads one for each.
 - **Code that runs with the flash cache off** may call only IRAM functions and read only RAM: no string constants, no checks that log.
 
 ## What it costs a task
@@ -131,4 +134,4 @@ CPU-3.9, CPU-3.10 and RES-3.8 are fixed in v3.0. The others that list v3.1 conce
 
 ## Licence
 
-The ports are rewrites of Espressif's C, so `ports/` is under ESP-IDF's Apache License 2.0 (`ports/LICENSE`), and each file names the C it came from. The ports of FreeRTOS's own files (`list`, `event_groups`, `stream_buffer`, `timers`, `queue`) and `idf/kernel.blood` are under FreeRTOS's MIT licence instead (`ports/LICENSE-FREERTOS`), which each of them carries. Everything else here is under Blood's MIT licence.
+The ports are rewrites of Espressif's C, so `ports/` is under ESP-IDF's Apache License 2.0 (`ports/LICENSE`), and each file names the C it came from. The ports of FreeRTOS's own files (`list`, `event_groups`, `stream_buffer`, `timers`, `queue`, `tasks`, `port`) and `idf/kernel.blood` are under FreeRTOS's MIT licence instead (`ports/LICENSE-FREERTOS`), which each of them carries. Everything else here is under Blood's MIT licence.
