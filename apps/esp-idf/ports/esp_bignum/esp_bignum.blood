@@ -1,0 +1,274 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/bignum/esp_bignum.c.
+
+/// mbedTLS's multiplication and power of long numbers on the ESP32's hardware: every function `esp_bignum.c` exports on that chip. RSA and
+/// elliptic curves spend their time here. `bignum_alt.c` has the hardware's operations, `mpi.blood` the numbers' layout.
+///
+/// How long these take depends on the numbers, as with mbedTLS's own, whose callers blind what is secret.
+namespace esp_bignum;
+
+/// `SOC_RSA_MAX_BIT_LEN`, in words, and half of it: the longest two numbers the hardware multiplies in the plain way.
+priv const MOST: u32 = 128
+priv const MOST_PLAIN: u32 = 64
+
+/// `MBEDTLS_ERR_MPI_BAD_INPUT_DATA` and `MBEDTLS_ERR_MPI_NOT_ACCEPTABLE`.
+priv const BAD_INPUT: i32 = -0x4
+priv const NOT_ACCEPTABLE: i32 = -0xE
+
+/// `bignum_alt.c`. The names say which of the numbers are this file's own.
+priv extern service Operation {
+    fn acquire() = "esp_mpi_enable_hardware_hw_op";
+    fn release() = "esp_mpi_disable_hardware_hw_op";
+    fn multiply(x: u32, y: u32, size: u32) = "esp_mpi_mul_mpi_hw_op";
+    fn multiply_long(x: u32, y: u32, size: u32) = "esp_mpi_mult_mpi_failover_mod_mult_hw_op";
+    fn multiply_modulo(x: u32, y: u32, m: u32, r_inverse: mpi.Number, m_prime: u32, size: u32) = "esp_mpi_mul_mpi_mod_hw_op";
+    fn montgomery(z: u32, x: u32, y: u32, m: u32, m_prime: u32, size: u32, again: bool) -> i32 = "esp_mont_hw_op";
+    fn montgomery_into(mut z: mpi.Number, x: u32, y: u32, m: u32, m_prime: u32, size: u32, again: bool) -> i32 = "esp_mont_hw_op";
+    fn montgomery_by(z: u32, x: u32, y: mpi.Number, m: u32, m_prime: u32, size: u32, again: bool) -> i32 = "esp_mont_hw_op";
+}
+/// This file's own, by C names, for numbers of its own whose addresses go along.
+priv extern service Own {
+    fn inverse(mut out: mpi.Number, m: u32, size: u32) -> i32 = "blood_mpi_r_inverse";
+    fn inverse_at(out: u32, m: u32, size: u32) -> i32 = "blood_mpi_r_inverse";
+    fn power(z: u32, x: u32, y: u32, m: u32, r_inverse: u32, size: u32) -> i32 = "blood_mpi_power";
+    fn power_with(z: u32, x: u32, y: u32, m: u32, r_inverse: mpi.Number, size: u32) -> i32 = "blood_mpi_power";
+    fn multiply(z: u32, x: u32, y: mpi.Number) -> i32 = "mbedtls_mpi_mul_mpi";
+    fn multiply_into(mut z: mpi.Number, x: u32, y: mpi.Number) -> i32 = "mbedtls_mpi_mul_mpi";
+    fn multiply_by_word(z: u32, x: u32, mut word: u32) -> i32 = "blood_mpi_multiply_by_word";
+}
+
+@inline(always) @overflow(wrap)
+priv fn words_for(bits: u32) -> u32 { (bits + 31) / 32 }
+@inline(always)
+priv fn longest(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+@inline(always) @overflow(wrap)
+priv fn word(n: u32, i: u32) -> u32 needs { std.Unsafe } { idf.load(mpi.words(n) + 4 * i) }
+/// `mpi_words`: how many words a number takes, without zeros above it.
+@inline(never) @overflow(wrap)
+priv fn length(n: u32) -> u32 needs { std.Unsafe } {
+    let count = mpi.room(n)
+    while count > 0 && word(n, count - 1) == 0 { count -= 1 }
+    count
+}
+/// The product's sign, from both numbers' as they are when it is done.
+@inline(always) @overflow(wrap)
+priv fn sign_product(z: u32, x: u32, y: u32) needs { std.Unsafe } { mpi.set_sign(z, mpi.sign(x) * mpi.sign(y)) }
+
+/// `modular_inverse`: -1/m modulo 2^32, for an odd m. Each step doubles how many bits are right, of which m itself has three.
+@inline(always) @overflow(wrap)
+priv fn m_prime_of(m: u32) -> u32 needs { std.Unsafe } {
+    let low = word(m, 0)
+    let inverse = low
+    for _ in 0..4u32 { inverse *= 2 - low * inverse }
+    0 - inverse
+}
+
+/// `calculate_rinv`: R² mod m, by a long division in software. The caller keeps it where it can. Not to be called with the hardware taken, which it may use.
+@export("blood_mpi_r_inverse")
+@overflow(wrap)
+pub fn r_inverse(out: u32, m: u32, size: u32) -> i32 {
+    provide { mpi.Soft } {
+        let square = mpi.NONE
+        mpi.Soft.init(mut square)
+        let code = mpi.Soft.set_bit(mut square, size * 64, 1)
+        if code == 0 { code = mpi.Soft.remainder(out, square, m) }
+        mpi.Soft.free(mut square)
+        code
+    }
+}
+
+/// z = x y mod m. Not one of mbedTLS's functions.
+///
+/// When there is no memory for R's inverse, C gives back the hardware it hasn't taken. This doesn't.
+@export("esp_mpi_mul_mpi_mod")
+@overflow(wrap)
+pub fn multiply_modulo(z: u32, x: u32, y: u32, m: u32) -> i32 {
+    provide { std.Unsafe, Operation, Own, mpi.Hardware, mpi.Soft } {
+        let (x_bits, y_bits, m_bits) = (mpi.Soft.bits(x), mpi.Soft.bits(y), mpi.Soft.bits(m))
+        let count = words_for(if m_bits < x_bits + y_bits { m_bits } else { x_bits + y_bits })
+        let size = mpi.Hardware.round_up(longest(words_for(x_bits), longest(words_for(y_bits), words_for(m_bits))))
+        let inverse = mpi.NONE
+        mpi.Soft.init(mut inverse)
+        let code = Own.inverse(mut inverse, m, size)
+        if code == 0 {
+            let m_prime = m_prime_of(m)
+            Operation.acquire()
+            Operation.multiply_modulo(x, y, m, inverse, m_prime, size)
+            code = mpi.Soft.grow(z, count)
+            if code == 0 {
+                mpi.Hardware.read(mpi.words(z), mpi.room(z), count)
+                sign_product(z, x, y)
+            }
+            Operation.release()
+        }
+        mpi.Soft.free(mut inverse)
+        code
+    }
+}
+
+/// The steps of [[power_in_hardware]] while the hardware is taken: `one` is 1, and `own_x` room for x in Montgomery's form.
+@inline(always) @overflow(wrap)
+priv fn square_and_multiply(z: u32, x: u32, y: u32, m: u32, r_inverse: u32, m_prime: u32, size: u32, one: mpi.Number, mut own_x: mpi.Number) -> i32 needs { std.Unsafe, Operation, idf.Bits } {
+    let code = Operation.montgomery_into(mut own_x, x, r_inverse, m, m_prime, size, false)
+    if code != 0 { return code }
+    // 1 in Montgomery's form.
+    code = Operation.montgomery_by(z, r_inverse, one, m, m_prime, size, true)
+    if code != 0 { return code }
+    let top = length(y) - 1
+    let highest = 32 * top + 31 - idf.leading_zeros(word(y, top))
+    let bit = highest
+    while true {
+        if bit != highest {
+            code = Operation.montgomery(z, z, z, m, m_prime, size, true)
+            if code != 0 { return code }
+        }
+        if word(y, bit / 32) >> (bit & 31) & 1 != 0 {
+            code = Operation.montgomery_by(z, z, own_x, m, m_prime, size, true)
+            if code != 0 { return code }
+        }
+        if bit == 0 { break }
+        bit -= 1
+    }
+    Operation.montgomery_by(z, z, one, m, m_prime, size, true)
+}
+/// `mpi_montgomery_exp_calc`, algorithm 14.94 of the Handbook of Applied Cryptography: z = x^y mod m, for a y above 0.
+@inline(always)
+priv fn power_in_hardware(z: u32, x: u32, y: u32, m: u32, r_inverse: u32, m_prime: u32, size: u32) -> i32 needs { std.Unsafe, Operation, idf.Bits, mpi.Soft } {
+    let (one, own_x) = (mpi.NONE, mpi.NONE)
+    mpi.Soft.init(mut own_x)
+    mpi.Soft.init(mut one)
+    let code = mpi.Soft.grow_own(mut one, size)
+    if code == 0 { code = mpi.Soft.set_bit(mut one, 0, 1) }
+    if code == 0 {
+        Operation.acquire()
+        code = square_and_multiply(z, x, y, m, r_inverse, m_prime, size, one, mut own_x)
+        Operation.release()
+    }
+    mpi.Soft.free(mut own_x)
+    mpi.Soft.free(mut one)
+    code
+}
+
+/// The end of `esp_mpi_exp_mod`: a power for a y above 0, with R's inverse.
+@export("blood_mpi_power")
+@overflow(wrap)
+pub fn power_at(z: u32, x: u32, y: u32, m: u32, r_inverse: u32, size: u32) -> i32 {
+    provide { std.Unsafe, Operation, idf.Bits, mpi.Soft } {
+        let code = power_in_hardware(z, x, y, m, r_inverse, m_prime_of(m), size)
+        if code != 0 { return code }
+        if mpi.sign(x) == mpi.MINUS && word(y, 0) & 1 != 0 {
+            mpi.set_sign(z, mpi.MINUS)
+            return mpi.Soft.add(z, m, z)
+        }
+        mpi.set_sign(z, 1)
+        0
+    }
+}
+/// z = x^y mod m, for mbedTLS. `kept` is 0, or where the caller keeps R's inverse for this m: made here when there is none yet, and by a call of its own,
+/// as the division in it is what takes the most stack.
+@export("mbedtls_mpi_exp_mod")
+@overflow(wrap)
+pub fn power(z: u32, x: u32, y: u32, m: u32, kept: u32) -> i32 {
+    provide { std.Unsafe, Own, mpi.Hardware, mpi.Soft } {
+        let size = mpi.Hardware.round_up(longest(length(m), longest(length(x), length(y))))
+        // A number too long for the hardware.
+        if size > MOST { return if sdkconfig.MBEDTLS_LARGE_KEY_SOFTWARE_MPI != 0 { mpi.Soft.power(z, x, y, m, kept) } else { NOT_ACCEPTABLE } }
+        if mpi.Soft.compare_int(m, 0) <= 0 || word(m, 0) & 1 == 0 || mpi.Soft.compare_int(y, 0) < 0 { return BAD_INPUT }
+        if mpi.Soft.compare_int(y, 0) == 0 { return mpi.Soft.set(z, 1) }
+        if kept != 0 {
+            let code = if mpi.words(kept) == 0 { Own.inverse_at(kept, m, size) } else { 0 }
+            return if code == 0 { Own.power(z, x, y, m, kept, size) } else { code }
+        }
+        let own = mpi.NONE
+        mpi.Soft.init(mut own)
+        let code = Own.inverse(mut own, m, size)
+        if code == 0 { code = Own.power_with(z, x, y, m, own, size) }
+        mpi.Soft.free(mut own)
+        code
+    }
+}
+
+/// `mpi_mult_mpi_failover_mod_mult`: a product of up to 4096 bits whose numbers are longer than half that.
+@inline(never) @overflow(wrap)
+priv fn multiply_long(z: u32, x: u32, y: u32, count: u32) -> i32 needs { std.Unsafe, Operation, idf.Libc, mpi.Hardware, mpi.Soft } {
+    let size = mpi.Hardware.round_up(count)
+    Operation.acquire()
+    Operation.multiply_long(x, y, size)
+    let code = mpi.Soft.grow(z, size)
+    if code == 0 {
+        mpi.Hardware.read(mpi.words(z), mpi.room(z), size)
+        sign_product(z, x, y)
+        // The top word of a product may be 0, and no other: anything else is the hardware's mistake.
+        idf.check(count - length(z) <= 1, c"esp_bignum.c", 666, c"mpi_mult_mpi_failover_mod_mult", c"z_words - mpi_words(Z) <= (size_t)1")
+    }
+    Operation.release()
+    code
+}
+
+/// `mpi_mult_mpi_overlong`: a product too long for the hardware, by way of the halves of its longer number, y. Each half is x's product again, so this may go on.
+@inline(never) @overflow(wrap)
+priv fn multiply_halves(z: u32, x: u32, y: u32, count: u32) -> i32 needs { std.Unsafe, Own, mpi.Soft } {
+    let half = count / 2
+    let low = mpi.Number { words: mpi.words(y), sign_and_room: half << 16 | mpi.sign(y) }
+    let high = mpi.Number { words: mpi.words(y) + 4 * half, sign_and_room: (count - half) << 16 | mpi.sign(y) }
+    let part = mpi.NONE
+    mpi.Soft.init(mut part)
+    let code = Own.multiply_into(mut part, x, low)
+    if code == 0 { code = Own.multiply(z, x, high) }
+    if code == 0 { code = mpi.Soft.shift_left(z, half * 32) }
+    if code == 0 { code = mpi.Soft.add_own(z, z, part) }
+    mpi.Soft.free(mut part)
+    code
+}
+
+/// A number times 1 or -1: a copy.
+@inline(always) @overflow(wrap)
+priv fn copy_signed(z: u32, from: u32, unit: u32) -> i32 needs { std.Unsafe, mpi.Soft } {
+    let code = mpi.Soft.copy(z, from)
+    mpi.set_sign(z, mpi.sign(z) * mpi.sign(unit))
+    code
+}
+
+/// z = x y, for mbedTLS. z may be one of them.
+@export("mbedtls_mpi_mul_mpi")
+@overflow(wrap)
+pub fn multiply(z: u32, x: u32, y: u32) -> i32 {
+    provide { std.Unsafe, Operation, Own, idf.Libc, mpi.Hardware, mpi.Soft } {
+        let (x_bits, y_bits) = (mpi.Soft.bits(x), mpi.Soft.bits(y))
+        let (x_words, y_words, count) = (words_for(x_bits), words_for(y_bits), words_for(x_bits + y_bits))
+        // 0 and 1 go with numbers of any length.
+        if x_bits == 0 || y_bits == 0 { return mpi.Soft.set(z, 0) }
+        if x_bits == 1 { return copy_signed(z, y, x) }
+        if y_bits == 1 { return copy_signed(z, x, y) }
+        let code = mpi.Soft.grow(z, count)
+        if code != 0 { return code }
+        let size = mpi.Hardware.round_up(longest(x_words, y_words))
+        if size > MOST_PLAIN {
+            if count <= MOST { return multiply_long(z, x, y, count) }
+            return if y_words > x_words { multiply_halves(z, x, y, y_words) } else { multiply_halves(z, y, x, x_words) }
+        }
+        Operation.acquire()
+        Operation.multiply(x, y, size)
+        mpi.Hardware.read(mpi.words(z), mpi.room(z), count)
+        Operation.release()
+        sign_product(z, x, y)
+        0
+    }
+}
+
+/// z = x times one word.
+@export("mbedtls_mpi_mul_int")
+pub fn multiply_word(z: u32, x: u32, word: u32) -> i32 {
+    provide { Own } {
+        let one = word
+        Own.multiply_by_word(z, x, mut one)
+    }
+}
+/// The same, with the word by its address: a number points at its words.
+@export("blood_mpi_multiply_by_word")
+pub fn multiply_by_word(z: u32, x: u32, word: u32) -> i32 { provide { Own } { Own.multiply(z, x, mpi.Number { words: word, sign_and_room: 0x1_0001 }) } }
+
+pub fn root() {}
