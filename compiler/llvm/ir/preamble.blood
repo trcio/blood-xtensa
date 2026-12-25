@@ -599,6 +599,12 @@ pub fn text_section(target: LlvmTarget, text: str) -> str {
     ".rodata.str.${derive_hex64("blood.llvm.text.v1", text)}"
 }
 
+/// [[push_cstr_linked]] for a string of the runtime unit, in the section `target` gives a string ([[text_section]]).
+pub fn push_rt_cstr(mut out: str, target: LlvmTarget, sym: str, text: str, link: str) {
+    let section = text_section(target, text)
+    push_cstr_linked(mut out, sym, text, link, if section.len() > 0 { .Some(section) } else { .None })
+}
+
 /// A private C string global `sym` holding `text`, as its record.
 pub fn cstr_row(sym: str, text: str) -> EmitRow { cstr_row_in(sym, text, "") }
 

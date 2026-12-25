@@ -181,16 +181,16 @@ priv fn push_freestanding_state_globals(mut out: str, target: LlvmTarget, mode: 
     push_rt_global_def(mut out, mode, target, link, "@__blood_heap_bytes", "0")
     push_rt_global_def(mut out, mode, target, link, "@__blood_heap_deadline", "-1")
     let names = trap_names()
-    for i in 0..names.len() { push_cstr_global(mut out, "@.trap_str_${i + 1}", names[i]) }
-    for i in 0..RT_FMT_BASE.len() { push_cstr_linked(mut out, RT_FMT_BASE[i].sym, RT_FMT_BASE[i].text, link, Option.None) }
-    push_cstr_linked(mut out, "@.fmt_buf_tail", ", ... (%llu total)", link, Option.None)
-    for i in 0..RT_FMT_CHECKS.len() { push_cstr_linked(mut out, RT_FMT_CHECKS[i].sym, RT_FMT_CHECKS[i].text, link, Option.None) }
+    for i in 0..names.len() { push_rt_cstr(mut out, target, "@.trap_str_${i + 1}", names[i], "private ") }
+    for i in 0..RT_FMT_BASE.len() { push_rt_cstr(mut out, target, RT_FMT_BASE[i].sym, RT_FMT_BASE[i].text, link) }
+    push_rt_cstr(mut out, target, "@.fmt_buf_tail", ", ... (%llu total)", link)
+    for i in 0..RT_FMT_CHECKS.len() { push_rt_cstr(mut out, target, RT_FMT_CHECKS[i].sym, RT_FMT_CHECKS[i].text, link) }
     push_rt_global_def(mut out, mode, target, link, "@__blood_arena_base", "null")
     push_rt_global_def(mut out, mode, target, link, "@__blood_arena_wm", "0")
     push_rt_global_def(mut out, mode, target, link, "@__blood_arena_cap", "${arena_capacity_bytes}")
     out.push("%FailTrace = type $FAIL_TRACE_TYPE\n")
     push_rt_global_def(mut out, mode, target, link, "@__blood_fail", "zeroinitializer")
-    push_cstr_linked(mut out, "@.fail_head", "blood failure: ", link, Option.None)
+    push_rt_cstr(mut out, target, "@.fail_head", "blood failure: ", link)
     push_rt_global_def(mut out, mode, target, link, "@__blood_argc", "0")
     push_rt_global_def(mut out, mode, target, link, "@__blood_argv", "null")
     push_rt_global_def(mut out, mode, target, link, "@__blood_buffer_copies", "0")
@@ -207,9 +207,9 @@ priv fn push_freestanding_state_globals(mut out: str, target: LlvmTarget, mode: 
         push_rt_global_def(mut out, mode, target, link, "@__blood_stack_cap_head", "null")
         out.push("@__blood_export_empty = ${link}constant [16 x i8] zeroinitializer, align 16\n")
     }
-    push_cstr_linked(mut out, "@.blame_host", "<host>", link, Option.None)
-    push_cstr_linked(mut out, "@.blame_caller", "caller", link, Option.None)
-    push_cstr_linked(mut out, "@.blame_callee", "callee", link, Option.None)
+    push_rt_cstr(mut out, target, "@.blame_host", "<host>", link)
+    push_rt_cstr(mut out, target, "@.blame_caller", "caller", link)
+    push_rt_cstr(mut out, target, "@.blame_callee", "callee", link)
     // The same three singletons the native runtime unit always defines ([[rt_singletons_defined]]),
     // so a freestanding `--export-rt` unit exports them as its host's `--dylib` expects.
     out.push(rt_singletons_defined_for(mode, link, target))

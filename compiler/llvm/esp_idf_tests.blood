@@ -170,8 +170,10 @@ test "an ESP-IDF image keeps one panic function, however many Blood objects it l
     let ir = unit_rt_ir(RtInput { target: "xtensa-esp-unknown-elf", arena_capacity_bytes: 4096, unchecked_bounds: false })?
     // `weak` and not hidden, so blood.cmake's --localize-hidden leaves it to the linker, and in instruction RAM.
     assert ir.contains("define weak void @__blood_esp_panic(i32 %kind, ptr %fn_name, i32 %expr_id) #1 section \".iram1.__blood_esp_panic\"")
-    // Its buffer and its texts are its own: they go when it does.
-    assert ir.contains("@__blood_esp_panic_text = internal global") && ir.contains("c\"use_after_free\\00\", section \".rodata.__blood_esp_trap_text\"")
+    // Its buffer is its own and goes when it does. So do its texts, like every string of the runtime.
+    assert ir.contains("@__blood_esp_panic_text = internal global")
+    let texts = [line.clone() for line in ir.lines() if line.starts_with("@.") && line.contains(" x i8] c\"")]
+    assert texts.len() > 40 && (for line in texts { if !line.contains(", section \".rodata.str.") { break false } } else { true })
 }
 
 test "an ESP32 C entry takes its body in line, and no other target's does" {

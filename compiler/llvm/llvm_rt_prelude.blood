@@ -249,7 +249,7 @@ pub fn push_rt_trap(mut out: str, link: str, opts: RtTrapOptions) {
         }
     }
     let fatal_ir: str = if opts.library { "  %is_fatal = icmp slt i8 %kind, 0\n" } else { "" }
-    push_cstr_global(mut out, "@.rt_site_name", "<std.rt>")
+    push_rt_cstr(mut out, opts.target, "@.rt_site_name", "<std.rt>", "private ")
     out.push("@.rt_site = private unnamed_addr constant { i32, i32 } { ${site_word("@.rt_site_name", "@.rt_site", opts.target)}, i32 0 }, align 4\n")
     let site_ir: str = if opts.ignore_site { "  %p = getelementptr inbounds i8, ptr @.rt_site, i64 0\n" } else {
         "  %is_null = icmp ule i64 %site, $RT_SITE_CHARGE_ONLY\n  %given = inttoptr i64 %site to ptr\n  %p = select i1 %is_null, ptr @.rt_site, ptr %given\n"

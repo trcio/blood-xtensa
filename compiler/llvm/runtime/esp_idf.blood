@@ -8,10 +8,6 @@
 /// counterpart for (`mmap` and its kin, `dlsym`) is defined here, as a refusal.
 namespace compiler;
 
-/// Where the panic function's texts go. In a section of their own they leave the image with the copies of
-/// the function the linker drops: an object's other strings share one section, kept or dropped whole.
-priv const ESP_TRAP_TEXT: str = ".rodata.__blood_esp_trap_text"
-
 /// Bytes a trap message may take, its terminator included. Longer text is cut.
 priv const ESP_PANIC_BYTES: u64 = 192
 
@@ -181,11 +177,11 @@ priv fn push_esp_idf_traps(mut out: str, link: str) {
     let rows: Vec<str> = ["ptr @.esp_failure"]
     for i in 0..names.len() {
         rows.push("ptr @.esp_name_${i + 1}")
-        push_cstr_section(mut out, "@.esp_name_${i + 1}", names[i], Option.Some(ESP_TRAP_TEXT))
+        push_rt_cstr(mut out, .XtensaEsp32, "@.esp_name_${i + 1}", names[i], "private ")
     }
     out.push("@__blood_esp_trap_names = internal unnamed_addr constant [${rows.len()} x ptr] [${std.text.join(rows, ", ")}], align 4\n")
     for (sym, text) in [("@.esp_failure", "unhandled failure"), ("@.esp_head", "blood trap: "), ("@.esp_in", " in "), ("@.esp_expr", " (expr "), ("@.esp_end", ")")] {
-        push_cstr_section(mut out, sym, text, Option.Some(ESP_TRAP_TEXT))
+        push_rt_cstr(mut out, .XtensaEsp32, sym, text, "private ")
     }
     push_ir_fn(mut out, "define internal i32 @__blood_esp_put(i32 %at, ptr %s) cold noinline #0 section \".iram1.__blood_esp_put\"", [
         ("entry", ["br label %loop"]),
