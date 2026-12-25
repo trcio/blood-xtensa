@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_system/port/soc/esp32/clk.c.
+
+/// The clocks as an app finds them: every function `components/esp_system/port/soc/esp32/clk.c` exports. Core 0 calls them
+/// before C's constructors and the scheduler: the RTC controller, then the CPU's and the slow clock, then the clocks of the
+/// peripherals nobody has asked for yet.
+namespace clk;
+
+/// `soc_rtc_slow_clk_src_t`.
+priv const RC_SLOW: u32 = 0
+priv const XTAL32K: u32 = 1
+priv const D256: u32 = 2
+/// `slow_clk_sel_t`: the same, and with this bit a clock on the crystal's pin rather than a crystal.
+priv const ON_ITS_PIN: u32 = 1 << 3
+priv const CHOSEN: u32 = if sdkconfig.RTC_CLK_SRC_EXT_CRYS != 0 { XTAL32K } else if sdkconfig.RTC_CLK_SRC_EXT_OSC != 0 { XTAL32K | ON_ITS_PIN } else if sdkconfig.RTC_CLK_SRC_INT_8MD256 != 0 { D256 } else { RC_SLOW }
+
+/// `rtc_cal_sel_t`, over how many cycles, and how often the crystal is tried again.
+priv const MEASURE_RTC: u32 = 0
+priv const MEASURE_XTAL32K: u32 = 2
+priv const CYCLES: u32 = sdkconfig.RTC_CLK_CAL_CYCLES
+priv const RETRIES: i32 = if sdkconfig.RTC_XTAL_CAL_RETRY != 0 { sdkconfig.RTC_XTAL_CAL_RETRY.to_i32() } else { 1 }
+/// A second in microseconds, with a period's 19 bits of fraction.
+priv const SECOND: u64 = 1_000_000 << 19
+
+/// `RTC_CONFIG_DEFAULT()`, an `rtc_config_t`: 20 cycles' wait for each clock, and all three of its switches.
+priv const RTC_CONFIG: u32 = 0x714_1414
+/// `SOC_RTC_FAST_CLK_SRC_RC_FAST`.
+priv const FAST_FROM_RC: u32 = 1
+
+/// `WDT_STAGE0` and `WDT_STAGE_ACTION_RESET_RTC`.
+priv const FIRST: u32 = 0
+priv const RESET_RTC: u32 = 4
+
+/// `DPORT_PERIP_CLK_EN_REG`, `_WIFI_CLK_EN_REG` and `_PERI_CLK_EN_REG`, with a reset register after the first and last, and
+/// `I2S_CLKM_CONF_REG` of each I2S, whose bit 21 runs it from the audio PLL.
+priv const CLOCKS: u32 = 0x3FF0_00C0
+priv const RADIO_CLOCKS: u32 = 0x3FF0_00CC
+priv const CRYPTO_CLOCKS: u32 = 0x3FF0_001C
+priv const I2S_0: u32 = 0x3FF4_F0AC
+priv const I2S_1: u32 = 0x3FF6_D0AC
+priv const FROM_AUDIO_PLL: u32 = 1 << 21
+
+/// What the bootloader may have left on: watchdog, PCNT, LEDC, timer group 1, PWMs and TWAI; AES, SHA, RSA and secure boot;
+/// the radio, SDIO and Ethernet.
+priv const LEFT_ON: u32 = 0x61A_8C08
+priv const CRYPTO_LEFT_ON: u32 = 0xF
+priv const RADIO_LEFT_ON: u32 = 0x3_7C36
+/// What starts afresh after any reset: I2S, I2C, UHCI, RMT, the SPIs but the flash's and their DMA, and the UARTs that
+/// aren't the console.
+priv const FRESH: u32 = 0x65_13D0
+priv const FLASH_SPI: u32 = 1 << 1
+priv const SPI2: u32 = 1 << 6
+priv const SPI3: u32 = 1 << 16
+priv const UARTS: u32 = (if sdkconfig.ESP_CONSOLE_UART_NUM != 0 { 1 << 2 } else { 0 }) | (if sdkconfig.ESP_CONSOLE_UART_NUM != 1 { 1 << 5 } else { 0 }) | (if sdkconfig.ESP_CONSOLE_UART_NUM != 2 { 1 << 23 } else { 0 })
+
+/// `PERIPH_RNG_MODULE`.
+priv const RANDOM: u32 = 24
+
+/// `rtc_cpu_freq_config_t`, and `wdt_hal_context_t` for the RTC's watchdog.
+@repr(C) @derive(Copy)
+pub struct Speed { source: u32, source_mhz: u32, divider: u32, mhz: u32 }
+@repr(C) @derive(Copy)
+pub struct Watchdog { kind: u32, registers: u32 }
+
+priv extern service Rtc {
+    fn init(config: u32) = "rtc_init";
+    fn period(clock: u32, cycles: u32) -> u32 = "rtc_clk_cal";
+    fn set_period(period: u32) = "esp_clk_slowclk_cal_set";
+    fn slow_hertz() -> u32 = "rtc_clk_slow_freq_get_hz";
+    fn set_slow(source: u32) = "rtc_clk_slow_src_set";
+    fn set_fast(source: u32) = "rtc_clk_fast_src_set";
+    fn crystal_mhz() -> u32 = "rtc_clk_xtal_freq_get";
+    fn xtal32k(on: bool) = "rtc_clk_32k_enable";
+    fn xtal32k_pin_on() = "rtc_clk_32k_enable_external";
+    fn xtal32k_pin_off() = "rtc_clk_32k_disable_external";
+    fn rc_fast(on: bool, d256: bool) = "rtc_clk_8m_enable";
+    fn d256_is_on() -> bool = "rtc_clk_8md256_enabled";
+    fn speed(mut out: Speed) = "rtc_clk_cpu_freq_get_config";
+    fn speed_for(mhz: u32, mut out: Speed) -> bool = "rtc_clk_cpu_freq_mhz_to_config";
+    fn set_speed(mut speed: Speed) = "rtc_clk_cpu_freq_set_config";
+    fn configure_in_bootloaders_place() = "bootloader_clock_configure";
+}
+
+priv extern service Hal {
+    fn unlock(mut watchdog: Watchdog) = "wdt_hal_write_protect_disable";
+    fn lock(mut watchdog: Watchdog) = "wdt_hal_write_protect_enable";
+    fn feed(mut watchdog: Watchdog) = "wdt_hal_feed";
+    fn stage(mut watchdog: Watchdog, stage: u32, ticks: u32, action: u32) = "wdt_hal_config_stage";
+}
+
+priv extern service Chip {
+    fn uart_flush(uart: u8) = "esp_rom_output_tx_wait_idle";
+    fn why_reset(core: i32) -> u32 = "esp_rom_get_reset_reason";
+    fn spi_in_use(host: u32) -> bool = "spicommon_periph_in_use";
+    fn enable(module: u32) = "periph_module_enable";
+    fn divide(a: u64, b: u64) -> u64 = "__udivdi3";
+    @asm("rsr.ccount %0") fn cycles() -> u32;
+    @asm("wsr.ccount %0") fn set_cycles(n: u32);
+}
+
+/// `select_rtc_slow_clk`: runs the RTC's slow clock from `chosen`, and measures it. A crystal that doesn't start gives way to
+/// the RC oscillator. It goes round again as long as nothing can be measured.
+@inline(never) @overflow(wrap)
+priv fn select(chosen: u32) needs { std.Unsafe, Rtc, Chip, idf.Log, idf.Early } {
+    let source = chosen & 3
+    let period: u32 = 0
+    let left = RETRIES
+    while period == 0 {
+        if source == XTAL32K {
+            if idf.early_on_at(idf.DEBUG) {
+                idf.Early.text(if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: %s\u{1b}[0m\n" } else { c"D (%lu) %s: %s\n" }, idf.Log.timestamp(), c"clk", c"waiting for 32k oscillator to start up")
+            }
+            if chosen == XTAL32K { Rtc.xtal32k(true) } else if chosen == XTAL32K | ON_ITS_PIN { Rtc.xtal32k_pin_on() }
+            if CYCLES > 0 && Rtc.period(MEASURE_XTAL32K, CYCLES) == 0 {
+                left -= 1
+                if left >= 0 { continue }
+                idf.early_warn(c"clk", c"32 kHz XTAL not found, switching to internal 150 kHz oscillator")
+                source = RC_SLOW
+            }
+        } else if source == D256 {
+            Rtc.rc_fast(true, true)
+        }
+        Rtc.set_slow(source)
+        if source != XTAL32K {
+            Rtc.xtal32k(false)
+            Rtc.xtal32k_pin_off()
+        }
+        period = if CYCLES > 0 { Rtc.period(MEASURE_RTC, CYCLES) } else { Chip.divide(SECOND, Rtc.slow_hertz().to_u64()).to_u32() }
+    }
+    if idf.early_on_at(idf.DEBUG) {
+        idf.Early.number(if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: RTC_SLOW_CLK calibration value: %lu\u{1b}[0m\n" } else { c"D (%lu) %s: RTC_SLOW_CLK calibration value: %lu\n" }, idf.Log.timestamp(), c"clk", period)
+    }
+    Rtc.set_period(period)
+}
+
+@export("esp_rtc_init")
+pub fn init_rtc() { provide { Rtc } { Rtc.init(RTC_CONFIG) } }
+
+/// Gives the bootloader's watchdog `ms` from now, in the slow clock's cycles.
+@inline(always) @overflow(wrap)
+priv fn give_time(mut watchdog: Watchdog, ms: u32) needs { Hal, Rtc, Chip } {
+    let ticks = Chip.divide(ms.to_u64() * Rtc.slow_hertz().to_u64(), 1000).to_u32()
+    Hal.unlock(mut watchdog)
+    Hal.feed(mut watchdog)
+    Hal.stage(mut watchdog, FIRST, ticks, RESET_RTC)
+    Hal.lock(mut watchdog)
+}
+
+/// The slow clock the options choose, and the CPU's frequency. An app may define its own.
+@export("esp_clk_init", weak: true)
+@overflow(wrap)
+pub fn init() {
+    provide { std.Unsafe, Rtc, Hal, Chip, idf.Libc, idf.Log, idf.Early } {
+        if sdkconfig.APP_COMPATIBLE_PRE_V2_1_BOOTLOADERS != 0 || sdkconfig.APP_INIT_CLK != 0 {
+            // Bootloaders before v2.1 leave this undone.
+            if Rtc.crystal_mhz() == 0 {
+                idf.early_warn(c"clk", c"RTC domain not initialised by bootloader")
+                Rtc.configure_in_bootloaders_place()
+            }
+        } else {
+            idf.check(Rtc.crystal_mhz() != 0, c"clk.c", 132, c"esp_clk_init", c"rtc_clk_xtal_freq_get() != SOC_XTAL_FREQ_AUTO")
+        }
+        Rtc.rc_fast(true, Rtc.d256_is_on())
+        Rtc.set_fast(FAST_FROM_RC)
+        // The watchdog counts the slow clock, so a slower one would make its time longer: 1.6 s covers the change.
+        let watchdog = Watchdog { kind: 0, registers: 0x3FF4_8000 }
+        if sdkconfig.BOOTLOADER_WDT_ENABLE != 0 { give_time(mut watchdog, 1600) }
+        select(CHOSEN)
+        if sdkconfig.BOOTLOADER_WDT_ENABLE != 0 { give_time(mut watchdog, sdkconfig.BOOTLOADER_WDT_TIME_MS) }
+        let old = Speed { source: 0, source_mhz: 0, divider: 0, mhz: 0 }
+        let new = Speed { source: 0, source_mhz: 0, divider: 0, mhz: 0 }
+        Rtc.speed(mut old)
+        let possible = Rtc.speed_for(sdkconfig.ESP_DEFAULT_CPU_FREQ_MHZ, mut new)
+        idf.check(possible, c"clk.c", 180, c"esp_clk_init", c"res")
+        // What the UART still has to send would go out at another speed.
+        if sdkconfig.ESP_CONSOLE_ROM_SERIAL_PORT_NUM.to_i32() >= 0 { Chip.uart_flush(sdkconfig.ESP_CONSOLE_ROM_SERIAL_PORT_NUM.to_u8()) }
+        if possible { Rtc.set_speed(mut new) }
+        // The cycles so far, as the new frequency would have counted them.
+        Chip.set_cycles(Chip.divide(Chip.cycles().to_u64() * sdkconfig.ESP_DEFAULT_CPU_FREQ_MHZ.to_u64(), old.mhz.to_u64()).to_u32())
+    }
+}
+
+/// Whether only a core was reset, by a watchdog or by software: what was on before stays on then.
+@inline(always)
+priv fn only_core(why: u32) -> bool { why == 11 || why == 12 || why == 13 }
+
+/// Turns off what nothing uses. An app may define its own.
+@export("esp_perip_clk_init", weak: true)
+@overflow(wrap)
+pub fn init_peripherals() {
+    provide { std.Unsafe, Chip, idf.Dport } {
+        let why_0 = Chip.why_reset(0)
+        let why_1 = if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0 { Chip.why_reset(1) } else { 0 }
+        let off = LEFT_ON
+        let crypto_off = CRYPTO_LEFT_ON
+        let radio_off = RADIO_LEFT_ON
+        if only_core(why_0) || only_core(why_1) {
+            off = ~idf.dport_read(CLOCKS)
+            crypto_off = ~idf.dport_read(CRYPTO_CLOCKS)
+            radio_off = ~idf.dport_read(RADIO_CLOCKS)
+        }
+        off = (off | FRESH | UARTS) & ~FLASH_SPI
+        if sdkconfig.SPIRAM_SPEED_80M != 0 {
+            // External RAM at 80 MHz takes its clock from one of these, in a state that must stay as it is.
+            if Chip.spi_in_use(1) { off = off & ~SPI2 }
+            if Chip.spi_in_use(2) { off = off & ~SPI3 }
+        }
+        // On the 160 MHz clock an I2S draws its current even when it is off.
+        idf.dport_set(I2S_0, FROM_AUDIO_PLL)
+        idf.dport_set(I2S_1, FROM_AUDIO_PLL)
+        idf.dport_clear(CLOCKS, off)
+        idf.dport_set(CLOCKS + 4, off)
+        idf.dport_clear(CRYPTO_CLOCKS, crypto_off)
+        idf.dport_set(CRYPTO_CLOCKS + 4, crypto_off)
+        idf.dport_clear(RADIO_CLOCKS, radio_off)
+        Chip.enable(RANDOM)
+    }
+}
+
+@export("rtc_clk_select_rtc_slow_clk")
+pub fn select_crystal() { provide { std.Unsafe, Rtc, Chip, idf.Log, idf.Early } { select(XTAL32K) } }
+
+pub fn root() {}
