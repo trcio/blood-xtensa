@@ -1,0 +1,8 @@
+# What esp_wifi's and esp_phy's own files ask of Espressif's radio libraries, which never run here: each call to them is printed instead, so the app needs no
+# radio. The same source over gcc's files and over Blood's has to print the same.
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_LWIP_NETIF_LOOPBACK=y
