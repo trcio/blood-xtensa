@@ -1,0 +1,1915 @@
+// SPDX-FileCopyrightText: 2019-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_netif/lwip/esp_netif_lwip.c.
+
+/// Network interfaces over lwIP: every function `components/esp_netif/lwip/esp_netif_lwip.c` exports, in a
+/// build with IPv4, IPv6 and the DHCP server, and without PPP, bridges or address translation. For any other
+/// `port.cmake` keeps C's file.
+///
+/// lwIP belongs to one task. A call from another one goes to it as a message with a function to run, and waits
+/// for the answer. With `CONFIG_LWIP_TCPIP_CORE_LOCKING` it takes lwIP's lock instead. Those functions are
+/// exports, so that a message can hold their addresses and an app gets only the ones it uses. Four have C's
+/// names, which are not `static` there, and take this file's own message.
+///
+/// Of the interfaces that are up, the one with the highest priority is lwIP's default route, unless the app
+/// chose one.
+namespace esp_netif_lwip;
+
+// `struct esp_netif_obj`, by byte offset. Two options add a field each.
+priv const REPORT_BYTES: u32 = 4 * sdkconfig.ESP_NETIF_REPORT_DATA_TRAFFIC
+priv const MAC: u32 = 0
+/// The address the interface has or will have, and the last one an event told of: each an [[Address]].
+priv const IP_INFO: u32 = 8
+priv const OLD_IP_INFO: u32 = 12
+priv const LWIP: u32 = 16
+priv const INIT: u32 = 20
+priv const INPUT: u32 = 24
+priv const HANDLE: u32 = 28
+priv const DHCPS: u32 = 36
+priv const DRIVER: u32 = 40
+priv const TRANSMIT: u32 = 44
+priv const TRANSMIT_WRAP: u32 = 48
+priv const FREE_RX: u32 = 52
+priv const CLIENT_STATUS: u32 = 56
+priv const SERVER_STATUS: u32 = 60
+priv const LOST_TIMER: u32 = 64
+priv const GOT_IP_EVENT: u32 = 68
+priv const LOST_IP_EVENT: u32 = 72
+priv const REPORTS: u32 = 76
+priv const FLAGS: u32 = 76 + REPORT_BYTES
+priv const HOSTNAME: u32 = 80 + REPORT_BYTES
+priv const KEY: u32 = 84 + REPORT_BYTES
+priv const DESCRIPTION: u32 = 88 + REPORT_BYTES
+priv const PRIORITY: u32 = 92 + REPORT_BYTES
+priv const MLD_TIMER: u32 = 96 + REPORT_BYTES
+/// `ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`: three `ip_addr_t`.
+priv const DNS_PER_NETIF: bool = sdkconfig.ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF != 0
+priv const DNS: u32 = 100 + REPORT_BYTES
+priv const NETIF_BYTES: u32 = 100 + REPORT_BYTES + 72 * sdkconfig.ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF
+
+// lwIP's `struct netif`. Its modules keep a pointer each in it, the first one DHCP's.
+priv const HAS_ACD: bool = sdkconfig.LWIP_DHCP_DOES_ARP_CHECK != 0 || sdkconfig.LWIP_DHCP_DOES_ACD_CHECK != 0 || sdkconfig.LWIP_AUTOIP != 0
+priv const CLIENTS: u32 = 3 + (if HAS_ACD { 1 } else { 0 }) + sdkconfig.LWIP_AUTOIP + sdkconfig.LWIP_NUM_NETIF_CLIENT_DATA
+priv const L_IP: u32 = 4
+priv const L_MASK: u32 = 28
+priv const L_GATEWAY: u32 = 52
+priv const L_IP6: u32 = 76
+priv const L_IP6_STATE: u32 = 148
+priv const L_IP6_VALID: u32 = 152
+priv const L_IP6_PREFERRED: u32 = 164
+priv const L_STATE: u32 = 192
+priv const L_DHCP: u32 = 196
+priv const L_HOSTNAME: u32 = 196 + 4 * CLIENTS
+priv const L_MAC: u32 = 204 + 4 * CLIENTS
+priv const L_FLAGS: u32 = 211 + 4 * CLIENTS
+priv const L_NUMBER: u32 = 214 + 4 * CLIENTS
+/// `NETIF_FLAG_UP`.
+priv const L_UP: u32 = 1
+priv const IP6_ADDRESSES: u32 = 3
+
+/// `ip_addr_t` and `esp_ip_addr_t`: four words, a zone, and the type, a byte: 0 for IPv4 and 6 for IPv6.
+priv const IP_TYPE: u32 = 20
+priv const IP_BYTES: u32 = 24
+priv const IP6_BYTES: u32 = 20
+priv const V6: u32 = 6
+/// `IP6_ADDR_INVALID`, `IP6_ADDR_VALID`, `IP6_ADDR_PREFERRED` and `IP6_ADDR_DEPRECATED`.
+priv const IP6_INVALID: u8 = 0
+priv const IP6_VALID: u32 = 0x10
+priv const IP6_PREFERRED: u8 = 0x30
+priv const IP6_DEPRECATED: u8 = 0x10
+
+/// `esp_netif_flags_t`.
+priv const DHCP_CLIENT: u32 = 1
+priv const DHCP_SERVER: u32 = 2
+priv const AUTO_UP: u32 = 4
+priv const GRATUITOUS_ARP: u32 = 8
+priv const EVENT_IP_MODIFIED: u32 = 16
+priv const IS_PPP: u32 = 32
+priv const IS_BRIDGE: u32 = 64
+priv const MLD_REPORT: u32 = 128
+
+/// `esp_netif_dhcp_status_t`.
+priv const DHCP_INIT: u32 = 0
+priv const DHCP_STARTED: u32 = 1
+priv const DHCP_STOPPED: u32 = 2
+
+/// `esp_netif_route_prio_action_t`: why the default route may change.
+priv const STARTED: u32 = 1
+priv const GOT_IP: u32 = 2
+priv const STOPPED: u32 = 3
+priv const LOST_IP: u32 = 4
+priv const SET_DEFAULT: u32 = 5
+
+/// `ip_event_t`.
+priv const EVENT_AP_ASSIGNED: i32 = 2
+priv const EVENT_GOT_IP6: i32 = 3
+priv const EVENT_TX_RX: i32 = 8
+
+/// Errors.
+priv const FAIL: i32 = -1
+priv const INVALID_PARAMS: i32 = 0x5001
+priv const NOT_READY: i32 = 0x5002
+priv const DHCPC_START_FAILED: i32 = 0x5003
+priv const ALREADY_STARTED: i32 = 0x5004
+priv const ALREADY_STOPPED: i32 = 0x5005
+priv const NOT_STOPPED: i32 = 0x5007
+priv const ATTACH_FAILED: i32 = 0x5008
+priv const MLD6_FAILED: i32 = 0x500B
+priv const IP6_ADDR_FAILED: i32 = 0x500C
+priv const DHCPS_START_FAILED: i32 = 0x500D
+
+/// `esp_netif_ip_info_t`: the address, the netmask and the gateway, in network order.
+@repr(C) @derive(Copy)
+pub struct Address { ip: u32, mask: u32, gateway: u32 }
+priv const NOWHERE: Address = Address { ip: 0, mask: 0, gateway: 0 }
+
+/// `ip_event_got_ip_t`. `changed` is a `bool` in the low byte of its word.
+@repr(C) @derive(Copy)
+pub struct GotIp { netif: u32, address: Address, changed: u32 }
+/// `ip_event_got_ip6_t`.
+@repr(C) @derive(Copy)
+pub struct GotIp6 { netif: u32, a: u32, b: u32, c: u32, d: u32, zone: u32, index: i32 }
+/// `ip_event_ap_staipassigned_t`, whose last six bytes in use are the client's MAC address.
+@repr(C) @derive(Copy)
+pub struct Assigned { netif: u32, ip: u32, mac: u32, mac_end: u32 }
+/// `ip_event_tx_rx_t`.
+@repr(C) @derive(Copy)
+pub struct Traffic { netif: u32, bytes: u32, direction: u32 }
+/// `ip6_addr_t`.
+@repr(C) @derive(Copy)
+pub struct Ip6 { a: u32, b: u32, c: u32, d: u32, zone: u32 }
+
+/// Sixteen random bytes.
+@repr(C) @derive(Copy)
+pub struct Seed { a: u32, b: u32, c: u32, d: u32 }
+
+/// What goes to lwIP's task: the answer, the function to run, the interface, and what else it needs. C sends
+/// the address of a structure on the caller's stack for the last six.
+@repr(C) @derive(Copy)
+pub struct Message { kind: i32, answer: i32, run: u32, netif: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32 }
+priv const EMPTY: Message = Message { kind: 0, answer: 0, run: 0, netif: 0, a: 0, b: 0, c: 0, d: 0, e: 0, f: 0 }
+
+priv extern service Data {
+    /// `s_last_default_esp_netif`, and whether the app chose it.
+    @c_static("blood_netif_default", init: [0, 0]) fn chosen() -> std.ffi.MutPtr<u32>;
+    /// `netif_callback`, a `netif_ext_callback_t`: the function, then lwIP's link to the next one.
+    @c_static("blood_netif_callback", init: [0, 0]) fn callback() -> std.ffi.MutPtr<u32>;
+    /// `api_sync_sem` and `api_lock_sem`, without `CONFIG_LWIP_TCPIP_CORE_LOCKING`, and the one [[init]] waits on.
+    @c_static("blood_netif_semaphores", init: [0, 0, 0]) fn semaphores() -> std.ffi.MutPtr<u32>;
+    @c_symbol("IP_EVENT") fn ip_event() -> std.ffi.Ptr<u32>;
+    /// lwIP's "any" address of each kind, zeros.
+    @c_symbol("ip_addr_any") fn any() -> std.ffi.Ptr<u32>;
+    @c_symbol("ip6_addr_any") fn any6() -> std.ffi.Ptr<u32>;
+    /// `sizeof(struct netif)`, and `CONFIG_LWIP_LOCAL_HOSTNAME`, from `layout.c`.
+    @c_symbol("blood_netif_lwip_bytes") fn lwip_bytes() -> std.ffi.Ptr<u32>;
+    @c_symbol("blood_netif_local_hostname") fn local_hostname() -> std.ffi.Ptr<u8>;
+}
+
+/// The functions lwIP is given, by address. Those of the second group run in its task by [[in_lwip]].
+priv extern service Fn {
+    @c_symbol("blood_netif_run") fn run() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_init_done") fn init_done() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_changed") fn changed() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_garp") fn garp() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_mld") fn mld() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_ip_lost") fn ip_lost() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_leased") fn leased() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_store_dns") fn store_dns() -> std.ffi.CFn<u64>;
+    @c_symbol("tcpip_input") fn tcpip_input() -> std.ffi.CFn<u64>;
+
+    @c_symbol("blood_netif_update_default") fn update_default() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_exec") fn exec() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_new") fn new() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_by_key") fn by_key() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_find") fn find() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_destroy") fn destroy() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_set_mac_api") fn set_mac() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_start") fn start() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_stop") fn stop() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_report") fn report() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_dhcpc_stop") fn dhcpc_stop() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_dhcpc_start") fn dhcpc_start() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_dhcps_start") fn dhcps_start() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_dhcps_stop") fn dhcps_stop() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_set_hostname") fn set_hostname() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_up") fn up() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_down") fn down() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_set_old_ip") fn set_old_ip() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_set_ip") fn set_ip() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_leases") fn leases() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_set_dns") fn set_dns() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_get_dns") fn get_dns() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_link_local") fn link_local() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_dhcps_option_api") fn dhcps_option() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_dhcpc_option_api") fn dhcpc_option() -> std.ffi.CFn<u64>;
+    @c_symbol("esp_netif_get_netif_impl_name_api") fn name() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_ppp_auth") fn ppp_auth() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_group") fn group() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_add_ip6") fn add_ip6() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_netif_remove_ip6") fn remove_ip6() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Callback {
+    @indirect fn run(f: u64, mut message: Message) -> i32;
+    @indirect fn run_at(f: u64, message: u32) -> i32;
+    @indirect fn exec(f: u64, context: u32) -> i32;
+    @indirect fn matches(f: u64, netif: u32, context: u32) -> bool;
+    @indirect fn attach(f: u64, netif: u32, driver: u32) -> i32;
+    @indirect fn free_buffer(f: u64, driver: u32, buffer: u32);
+    @indirect fn transmit(f: u64, driver: u32, data: u32, bytes: u32) -> i32;
+    @indirect fn transmit_wrap(f: u64, driver: u32, data: u32, bytes: u32, buffer: u32) -> i32;
+    @indirect fn input(f: u64, handle: u32, data: u32, bytes: u32, buffer: u32) -> i32;
+}
+
+priv extern service Os {
+    fn duplicate(s: u32) -> u32 = "strdup";
+    fn length(s: u32) -> u32 = "strlen";
+    fn free_heap() -> u32 = "esp_get_free_heap_size";
+    fn random(mut at: Seed, bytes: u32) = "esp_fill_random";
+    fn post(base: u32, id: i32, data: GotIp, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+    fn post_ip6(base: u32, id: i32, data: GotIp6, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+    fn post_assigned(base: u32, id: i32, data: Assigned, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+    fn post_traffic(base: u32, id: i32, data: Traffic, bytes: u32, ticks: u32) -> i32 = "esp_event_post";
+}
+
+/// `esp_netif_objects.c`'s list, and functions of this file by their C names.
+priv extern service List {
+    fn add(netif: u32) -> i32 = "esp_netif_add_to_list_unsafe";
+    fn remove(netif: u32) -> i32 = "esp_netif_remove_from_list_unsafe";
+    fn count() -> u32 = "esp_netif_get_nr_of_ifs";
+    fn next(netif: u32) -> u32 = "esp_netif_next_unsafe";
+    fn is_listed(netif: u32) -> bool = "esp_netif_is_netif_listed";
+    fn by_key(key: u32) -> u32 = "esp_netif_get_handle_from_ifkey_unsafe";
+    fn is_up(netif: u32) -> bool = "esp_netif_is_netif_up";
+    fn update_default(netif: u32, action: u32) -> i32 = "esp_netif_update_default_netif";
+    fn address(netif: u32, mut out: Address) -> i32 = "esp_netif_get_ip_info";
+    fn ppp_auth(netif: u32, kind: u32, user: u32, password: u32) -> i32 = "esp_netif_ppp_set_auth_internal";
+}
+
+priv extern service Lwip {
+    /// `sys_thread_tcpip`: asks whether this task may call lwIP, says that it may, or asks if lwIP runs.
+    fn thread(question: u32) -> bool = "sys_thread_tcpip";
+    fn send(callback: u32, mut message: Message, semaphore: u32) -> i8 = "tcpip_send_msg_wait_sem";
+    fn init(done: u32, semaphore: u32) = "tcpip_init";
+    fn seed_isn(time: u32, seed: Seed) = "lwip_init_tcp_isn";
+    fn sem_new(semaphore: u32, count: u8) -> i8 = "sys_sem_new";
+    fn sem_wait(semaphore: u32, ms: u32) -> u32 = "sys_arch_sem_wait";
+    fn sem_free(semaphore: u32) = "sys_sem_free";
+    fn sem_signal(semaphore: u32) = "sys_sem_signal";
+    fn timeout(ms: u32, callback: u32, arg: u32) = "sys_timeout";
+    fn untimeout(callback: u32, arg: u32) = "sys_untimeout";
+    fn arp_request(lwip: u32, ip: u32) -> i8 = "etharp_request";
+    fn report_groups(lwip: u32) = "mld6_report_groups";
+    fn join_group(lwip: u32, group: Ip6) -> i8 = "mld6_joingroup_netif";
+    fn leave_group(lwip: u32, group: Ip6) -> i8 = "mld6_leavegroup_netif";
+    fn parse(family: i32, text: u32, out: u32) -> i32 = "lwip_inet_pton";
+    fn show_ip4(ip: u32, out: u32, bytes: i32) -> u32 = "ip4addr_ntoa_r";
+    fn read_ip4(text: u32) -> u32 = "ipaddr_addr";
+    fn set_dns(index: u8, ip: u32) = "dns_setserver";
+    fn dns(index: u8) -> u32 = "dns_getserver";
+    fn on_dns(callback: u32) -> i8 = "dns_setserver_callback";
+    fn ref_buffer(buffer: u32) = "pbuf_ref";
+    fn free_buffer(buffer: u32) -> u8 = "pbuf_free";
+}
+
+priv extern service Interface {
+    fn add(lwip: u32, ip: u32, mask: u32, gateway: u32, state: u32, init: u32, input: u32) -> u32 = "netif_add";
+    fn remove(lwip: u32) = "netif_remove";
+    fn set_default(lwip: u32) = "netif_set_default";
+    fn up(lwip: u32) = "netif_set_up";
+    fn down(lwip: u32) = "netif_set_down";
+    fn link_up(lwip: u32) = "netif_set_link_up";
+    fn link_down(lwip: u32) = "netif_set_link_down";
+    fn set_address(lwip: u32, ip: u32, mask: u32, gateway: u32) = "netif_set_addr";
+    fn add_callback(callback: u32, f: u32) = "netif_add_ext_callback";
+    fn remove_callback(callback: u32) = "netif_remove_ext_callback";
+    fn name(index: u8, out: u32) -> u32 = "netif_index_to_name";
+    fn make_link_local(lwip: u32, from_mac: u8) = "netif_create_ip6_linklocal_address";
+    fn set_ip6(lwip: u32, index: i8, ip: u32) = "netif_ip6_addr_set";
+    fn set_ip6_state(lwip: u32, index: i8, state: u8) = "netif_ip6_addr_set_state";
+    fn add_ip6(lwip: u32, ip: Ip6, mut index: i8) -> i8 = "netif_add_ip6_address";
+    fn match_ip6(lwip: u32, ip: Ip6) -> i8 = "netif_get_ip6_addr_match";
+}
+
+/// DHCP, the client and the server. An `ip4_addr_t` by value is its one word.
+priv extern service Dhcp {
+    fn start(lwip: u32) -> i8 = "dhcp_start";
+    fn stop(lwip: u32) = "dhcp_stop";
+    fn release(lwip: u32) -> i8 = "dhcp_release";
+    fn cleanup(lwip: u32) = "dhcp_cleanup";
+    fn store_ip(lwip: u32) = "dhcp_ip_addr_store";
+    fn erase_ip(lwip: u32) = "dhcp_ip_addr_erase";
+    fn vendor_info(bytes: u8, out: u32) -> i32 = "dhcp_get_vendor_specific_information";
+    fn set_vendor_class(bytes: u8, text: u32) -> i32 = "dhcp_set_vendor_class_identifier";
+    fn new_server() -> u32 = "dhcps_new";
+    fn delete_server(server: u32) = "dhcps_delete";
+    fn start_server(server: u32, lwip: u32, ip: u32) -> i8 = "dhcps_start";
+    fn stop_server(server: u32, lwip: u32) -> i8 = "dhcps_stop";
+    fn on_lease(server: u32, callback: u32, arg: u32) -> i8 = "dhcps_set_new_lease_cb";
+    fn option(server: u32, id: u8, bytes: u32) -> u32 = "dhcps_option_info";
+    fn set_option(server: u32, id: u8, value: u32, bytes: u32) -> i8 = "dhcps_set_option_info";
+    fn set_dns(server: u32, ip: u32) -> i8 = "dhcps_dns_setserver";
+    fn dns(server: u32, out: u32) -> i8 = "dhcps_dns_getserver";
+    fn lease_of(server: u32, mac: u32, out: u32) -> bool = "dhcp_search_ip_on_mac";
+}
+
+priv extern service Out {
+    fn print(level: u32, format: std.ffi.CStr, a: u32, b: u32) = "blood_netif_print";
+    fn raw(level: u32, tag: std.ffi.CStr, format: u32, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32) = "esp_log_write";
+    /// Four numbers, of which a line takes as many as it names.
+    fn line(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32) = "esp_log_write";
+    fn address(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) = "esp_log_write";
+}
+/// Prints a line with up to two numbers. The format comes as an address, because a Blood function that takes a
+/// `CStr` checks it, which brings in the runtime.
+@export("blood_netif_print")
+pub fn print(level: u32, format: u32, a: u32, b: u32) { provide { idf.Log, Out } { Out.raw(level, c"esp_netif_lwip", format, idf.Log.timestamp(), c"esp_netif_lwip", a, b) } }
+/// `ESP_RETURN_ON_FALSE`, short of returning.
+@inline(always)
+priv fn refused(func: std.ffi.CStr, line: i32, text: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.COMPILER_OPTIMIZATION_CHECKS_SILENT == 0 && sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        idf.Log.check(idf.ERROR, c"esp_netif_lwip", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: %s(%d): %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s(%d): %s\n" }, idf.Log.timestamp(), c"esp_netif_lwip", func, line, text)
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn byte(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load_u8(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set_byte(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store_u8(at + field, value) }
+@inline(always) @overflow(wrap)
+priv fn copy(to: u32, from: u32, bytes: u32) needs { idf.Libc } { let _ = idf.Libc.copy(to, from, bytes) }
+@inline(always)
+priv fn flag(netif: u32, bits: u32) -> bool needs { std.Unsafe } { get(netif, FLAGS) & bits != 0 }
+/// `netif_is_up`.
+@inline(always)
+priv fn is_up(lwip: u32) -> bool needs { std.Unsafe } { byte(lwip, L_FLAGS) & L_UP != 0 }
+
+@inline(always)
+priv fn load_address(at: u32) -> Address needs { std.Unsafe } { Address { ip: idf.load(at), mask: get(at, 4), gateway: get(at, 8) } }
+@inline(always)
+priv fn store_address(at: u32, value: Address) needs { std.Unsafe } {
+    idf.store(at, value.ip)
+    set(at, 4, value.mask)
+    set(at, 8, value.gateway)
+}
+@inline(always)
+priv fn differs(a: Address, b: Address) -> bool { a.ip != b.ip || a.mask != b.mask || a.gateway != b.gateway }
+/// What lwIP has for an interface.
+@inline(always)
+priv fn lwip_address(lwip: u32) -> Address needs { std.Unsafe } { Address { ip: get(lwip, L_IP), mask: get(lwip, L_MASK), gateway: get(lwip, L_GATEWAY) } }
+
+// Calls in lwIP's task.
+
+/// A message by its address. Taking it as a reference would check that for null, with a panic.
+@inline(always)
+priv fn message(at: u32) -> Message needs { std.Unsafe } { std.ffi.Ptr<Message>.from_raw(at.to_u64()).read_unchecked() }
+
+/// `esp_netif_api_cb`: runs a message's function.
+@export("blood_netif_run")
+pub fn run_message(at: u32) {
+    provide { std.Unsafe, Data, Lwip, Out, idf.Log } {
+        let run = message(at).run
+        if run == 0 { return }
+        let answer = provide { Callback } { Callback.run_at(run.to_u64(), at) }
+        set(at, 4, answer.to_u32())
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: call api in lwip: ret=0x%x, give sem\u{1b}[0m\n" } else { c"D (%lu) %s: call api in lwip: ret=0x%x, give sem\n" }, answer.to_u32(), 0) }
+        if sdkconfig.LWIP_TCPIP_CORE_LOCKING == 0 { Lwip.sem_signal(Data.semaphores().raw().to_u32()) }
+    }
+}
+
+/// `esp_netif_lwip_ipc_call_msg`: has lwIP's task run a message's function, or runs it when this is that task.
+@inline(never) @overflow(wrap)
+priv fn in_lwip(mut m: Message) -> i32 needs { Callback, Data, Fn, Lwip, Out, idf.Log } {
+    if Lwip.thread(0) {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: check: local, if=%p fn=%p\u{1b}[0m\n" } else { c"D (%lu) %s: check: local, if=%p fn=%p\n" }, m.netif, m.run) }
+        return if m.run == 0 { FAIL } else { Callback.run(m.run.to_u64(), mut m) }
+    }
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: check: remote, if=%p fn=%p\u{1b}[0m\n" } else { c"D (%lu) %s: check: remote, if=%p fn=%p\n" }, m.netif, m.run) }
+    if sdkconfig.LWIP_TCPIP_CORE_LOCKING != 0 { let _ = Lwip.send(Fn.run().raw().to_u32(), mut m, 0) } else {
+        let answered = Data.semaphores().raw().to_u32()
+        let _ = Lwip.sem_wait(answered + 4, 0)
+        let _ = Lwip.send(Fn.run().raw().to_u32(), mut m, answered)
+        Lwip.sem_signal(answered + 4)
+    }
+    m.answer
+}
+/// The same for a function that takes an interface and one more word.
+@inline(never)
+priv fn ask(run: u32, netif: u32, a: u32) -> i32 needs { Callback, Data, Fn, Lwip, Out, idf.Log } {
+    let m = Message { run, netif, a, ..EMPTY }
+    in_lwip(mut m)
+}
+
+@export("esp_netif_tcpip_exec")
+pub fn exec(f: u32, context: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.exec().raw().to_u32(), f, context) } } }
+@export("blood_netif_exec")
+pub fn do_exec(at: u32) -> i32 {
+    provide { std.Unsafe } {
+        let m = message(at)
+        if m.netif == 0 { FAIL } else { provide { Callback } { Callback.exec(m.netif.to_u64(), m.a) } }
+    }
+}
+
+// The default route.
+
+@inline(always)
+priv fn chosen() -> u32 needs { std.Unsafe, Data } { idf.load(Data.chosen().raw().to_u32()) }
+@inline(always)
+priv fn set_chosen(netif: u32) needs { std.Unsafe, Data } { idf.store(Data.chosen().raw().to_u32(), netif) }
+
+/// `esp_netif_set_default_netif_internal`.
+@inline(never) @overflow(wrap)
+priv fn route_through(netif: u32) needs { std.Unsafe, Interface, Lwip } {
+    Interface.set_default(get(netif, LWIP))
+    if DNS_PER_NETIF { for i in 0..3u32 { Lwip.set_dns(i.to_u8(), netif + DNS + IP_BYTES * i) } }
+}
+
+/// `esp_netif_update_default_netif_lwip`, for `m.a`, one of the actions above.
+@export("blood_netif_update_default")
+pub fn do_update_default(at: u32) -> i32 {
+    provide { std.Unsafe, Data, List, Interface, Lwip, Out, idf.Log } {
+        let m = message(at)
+        let (netif, overridden) = (m.netif, Data.chosen().raw().to_u32())
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_update_default_netif_lwip %p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_update_default_netif_lwip %p\n" }, netif, 0) }
+        if m.a == SET_DEFAULT {
+            set_chosen(netif)
+            set(overridden, 4, 1)
+            route_through(netif)
+            return idf.OK
+        }
+        // An interface chosen before may be gone.
+        let last = chosen()
+        if get(overridden, 4) != 0 {
+            if List.is_listed(last) { return idf.OK }
+            last = 0
+            set_chosen(0)
+            set(overridden, 4, 0)
+        }
+        if m.a == STARTED || m.a == GOT_IP {
+            if !List.is_listed(last) { last = 0 }
+            set_chosen(last)
+            if last != 0 && List.is_up(last) && idf.load_i32(priority_at(last)) > idf.load_i32(priority_at(netif)) { route_through(last) }
+            else if List.is_up(netif) {
+                set_chosen(netif)
+                route_through(netif)
+            }
+            return idf.OK
+        }
+        // The first of those that are up with the highest priority.
+        let (best, next): (u32, u32) = (0, List.next(0))
+        while next != 0 {
+            if List.is_up(next) && (best == 0 || idf.load_i32(priority_at(next)) > idf.load_i32(priority_at(best))) { best = next }
+            next = List.next(next)
+        }
+        set_chosen(best)
+        if best != 0 { route_through(best) }
+        idf.OK
+    }
+}
+@inline(always) @overflow(wrap)
+priv fn priority_at(netif: u32) -> u32 { netif + PRIORITY }
+
+@export("esp_netif_update_default_netif")
+pub fn update_default(netif: u32, action: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.update_default().raw().to_u32(), netif, action) } } }
+@export("esp_netif_set_default_netif")
+pub fn set_default(netif: u32) -> i32 { provide { List } { List.update_default(netif, SET_DEFAULT) } }
+@export("esp_netif_get_default_netif")
+pub fn default_netif() -> u32 { provide { std.Unsafe, Data } { chosen() } }
+
+// Addresses as text, and what is read without lwIP's task.
+
+@export("esp_netif_set_ip4_addr")
+@overflow(wrap)
+pub fn make_ip4(out: u32, a: u8, b: u8, c: u8, d: u8) { provide { std.Unsafe } { idf.store(out, a.to_u32() | b.to_u32() << 8 | c.to_u32() << 16 | d.to_u32() << 24) } }
+@export("esp_ip4addr_ntoa")
+pub fn show_ip4(ip: u32, out: u32, bytes: i32) -> u32 { provide { Lwip } { Lwip.show_ip4(ip, out, bytes) } }
+@export("esp_ip4addr_aton")
+pub fn read_ip4(text: u32) -> u32 { provide { Lwip } { Lwip.read_ip4(text) } }
+
+@inline(always)
+priv fn parse(family: i32, text: u32, out: u32) -> i32 needs { Lwip } {
+    if text == 0 || out == 0 { return idf.INVALID_ARG }
+    if Lwip.parse(family, text, out) == 1 { idf.OK } else { FAIL }
+}
+@export("esp_netif_str_to_ip4")
+pub fn parse_ip4(text: u32, out: u32) -> i32 { provide { Lwip } { parse(2, text, out) } }
+@export("esp_netif_str_to_ip6")
+pub fn parse_ip6(text: u32, out: u32) -> i32 { provide { Lwip } { parse(10, text, out) } }
+
+@export("esp_netif_get_io_driver")
+pub fn driver(netif: u32) -> u32 { provide { std.Unsafe } { get(netif, DRIVER) } }
+@export("esp_netif_get_handle_from_netif_impl")
+pub fn from_lwip(lwip: u32) -> u32 { provide { std.Unsafe } { get(lwip, L_STATE) } }
+@export("esp_netif_get_netif_impl")
+pub fn to_lwip(netif: u32) -> u32 { provide { std.Unsafe } { if netif == 0 { 0 } else { get(netif, LWIP) } } }
+@export("esp_netif_get_flags")
+pub fn flags(netif: u32) -> u32 { provide { std.Unsafe } { get(netif, FLAGS) } }
+@export("esp_netif_get_ifkey")
+pub fn key(netif: u32) -> u32 { provide { std.Unsafe } { get(netif, KEY) } }
+@export("esp_netif_get_desc")
+pub fn description(netif: u32) -> u32 { provide { std.Unsafe } { get(netif, DESCRIPTION) } }
+@export("esp_netif_get_route_prio")
+pub fn priority(netif: u32) -> i32 { provide { std.Unsafe } { if netif == 0 { -1 } else { idf.load_i32(priority_at(netif)) } } }
+/// `ESP_NETIF_IP_EVENT_GOT_IP`, 1, and `ESP_NETIF_IP_EVENT_LOST_IP`, 2, for `kind`.
+@export("esp_netif_get_event_id")
+pub fn event_id(netif: u32, kind: u32) -> i32 {
+    provide { std.Unsafe } { if kind == 1 { get(netif, GOT_IP_EVENT).to_i32() } else if kind == 2 { get(netif, LOST_IP_EVENT).to_i32() } else { -1 } }
+}
+@export("esp_netif_get_netif_impl_index")
+@overflow(wrap)
+pub fn index(netif: u32) -> i32 {
+    provide { std.Unsafe } {
+        if netif == 0 || get(netif, LWIP) == 0 { return -1 }
+        (byte(get(netif, LWIP), L_NUMBER) + 1 & 255).to_i32()
+    }
+}
+@export("esp_netif_is_netif_up")
+pub fn netif_up(netif: u32) -> bool {
+    provide { std.Unsafe, Out, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { Out.print(idf.VERBOSE, if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_netif_is_netif_up esp_netif:%p\u{1b}[0m\n" } else { c"V (%lu) %s: esp_netif_is_netif_up esp_netif:%p\n" }, netif, 0) }
+        netif != 0 && get(netif, LWIP) != 0 && is_up(get(netif, LWIP))
+    }
+}
+
+// Starting lwIP.
+
+/// `tcpip_init_done`.
+@export("blood_netif_init_done")
+pub fn init_done(semaphore: u32) { provide { Lwip } { Lwip.sem_signal(semaphore) } }
+
+@export("esp_netif_init")
+@overflow(wrap)
+pub fn init() -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Os, Out, idf.Log } {
+        let semaphores = Data.semaphores().raw().to_u32()
+        if !Lwip.thread(4) {
+            if sdkconfig.LWIP_HOOK_TCP_ISN_DEFAULT != 0 {
+                // Early enough for the bootloader's source of entropy to be on still.
+                let seed = Seed { a: 0, b: 0, c: 0, d: 0 }
+                Os.random(mut seed, 16)
+                Lwip.seed_isn(idf.Log.timestamp(), seed)
+            }
+            if Lwip.sem_new(semaphores + 8, 0) != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp netif cannot create tcpip_init semaphore\u{1b}[0m\n" } else { c"E (%lu) %s: esp netif cannot create tcpip_init semaphore\n" }, 0, 0) }
+                return FAIL
+            }
+            // lwIP's task isn't there to hold the lock its own setup asks for.
+            if sdkconfig.LWIP_TCPIP_CORE_LOCKING != 0 { let _ = Lwip.thread(1) }
+            Lwip.init(Fn.init_done().raw().to_u32(), semaphores + 8)
+            let _ = Lwip.sem_wait(semaphores + 8, 0)
+            Lwip.sem_free(semaphores + 8)
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: LwIP stack has been initialized\u{1b}[0m\n" } else { c"D (%lu) %s: LwIP stack has been initialized\n" }, 0, 0) }
+            if DNS_PER_NETIF && Lwip.on_dns(Fn.store_dns().raw().to_u32()) != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Feiled to configure DNS set server callback\u{1b}[0m\n" } else { c"E (%lu) %s: Feiled to configure DNS set server callback\n" }, 0, 0) }
+                return FAIL
+            }
+        }
+        if sdkconfig.LWIP_TCPIP_CORE_LOCKING == 0 {
+            if idf.load(semaphores) == 0 && Lwip.sem_new(semaphores, 0) != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp netif api sync sem init fail\u{1b}[0m\n" } else { c"E (%lu) %s: esp netif api sync sem init fail\n" }, 0, 0) }
+                return FAIL
+            }
+            if get(semaphores, 4) == 0 && Lwip.sem_new(semaphores + 4, 1) != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp netif api lock sem init fail\u{1b}[0m\n" } else { c"E (%lu) %s: esp netif api lock sem init fail\n" }, 0, 0) }
+                return FAIL
+            }
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp-netif has been successfully initialized\u{1b}[0m\n" } else { c"D (%lu) %s: esp-netif has been successfully initialized\n" }, 0, 0) }
+        idf.OK
+    }
+}
+
+/// lwIP can't be stopped.
+@export("esp_netif_deinit")
+pub fn deinit() -> i32 { provide { Lwip } { if Lwip.thread(4) { idf.NOT_SUPPORTED } else { idf.INVALID_STATE } } }
+
+// Making and ending an interface.
+
+@inline(always)
+priv fn callback_at() -> u32 needs { Data } { Data.callback().raw().to_u32() }
+
+/// `calloc(1, bytes)`.
+@inline(never)
+priv fn zeroed(bytes: u32) -> u32 needs { idf.Libc, idf.Log, Out, Os } {
+    let at = idf.Libc.calloc_r(0, 1, bytes)
+    if at == 0 { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Failed to allocate %lu bytes (free heap size %lu)\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to allocate %lu bytes (free heap size %lu)\n" }, bytes, Os.free_heap()) } }
+    at
+}
+
+/// `esp_netif_init_configuration`, from an `esp_netif_config_t`: three tables, of which the driver's may come later.
+@inline(always) @overflow(wrap)
+priv fn configure(netif: u32, config: u32) -> i32 needs { std.Unsafe, Os, idf.Libc, idf.Log, Out } {
+    let (base, driver, stack) = (idf.load(config), get(config, 4), get(config, 8))
+    if stack == 0 { return INVALID_PARAMS }
+    copy(netif + MAC, base + 4, 6)
+    let given = get(base, 12)
+    let address = if given == 0 { NOWHERE } else { load_address(given) }
+    store_address(get(netif, IP_INFO), address)
+    store_address(get(netif, OLD_IP_INFO), address)
+    set(netif, LOST_IP_EVENT, get(base, 20))
+    set(netif, GOT_IP_EVENT, get(base, 16))
+    set(netif, FLAGS, idf.load(base))
+    if get(base, 24) != 0 { set(netif, KEY, Os.duplicate(get(base, 24))) }
+    if get(base, 28) != 0 { set(netif, DESCRIPTION, Os.duplicate(get(base, 28))) }
+    set(netif, PRIORITY, get(base, 32))
+    if flag(netif, IS_PPP) {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: PPP not supported, please enable it in lwIP component configuration\u{1b}[0m\n" } else { c"E (%lu) %s: PPP not supported, please enable it in lwIP component configuration\n" }, 0, 0) }
+        return idf.NOT_SUPPORTED
+    }
+    set(netif, INIT, idf.load(stack))
+    set(netif, INPUT, get(stack, 4))
+    set(netif, HANDLE, get(netif, LWIP))
+    if driver != 0 { copy(netif + DRIVER, driver, 16) }
+    idf.OK
+}
+
+/// `esp_netif_new_api`: the new interface, or 0.
+@export("blood_netif_new")
+@overflow(wrap)
+pub fn do_new(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, List, Interface, Dhcp, Lwip, Os, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let config = m.a
+        let base = if config == 0 { 0 } else { idf.load(config) }
+        if base == 0 || get(base, 24) == 0 || List.by_key(get(base, 24)) != 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (config or if_key is NULL or duplicate key)\u{1b}[0m\n" } else { c"E (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (config or if_key is NULL or duplicate key)\n" }, config, 0) }
+            return 0
+        }
+        let both = DHCP_SERVER | DHCP_CLIENT
+        if idf.load(base) & both == both {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (DHCP server and client cannot be configured together)\u{1b}[0m\n" } else { c"E (%lu) %s: esp_netif_new_api: Failed to configure netif with config=%p (DHCP server and client cannot be configured together)\n" }, config, 0) }
+            return 0
+        }
+        let netif = zeroed(NETIF_BYTES)
+        let now = if netif == 0 { 0 } else { zeroed(12) }
+        let before = if now == 0 { 0 } else { zeroed(12) }
+        let lwip = if before == 0 { 0 } else { zeroed(Data.lwip_bytes().read_unchecked()) }
+        if lwip == 0 {
+            idf.Libc.free(before)
+            idf.Libc.free(now)
+            idf.Libc.free(netif)
+            return 0
+        }
+        set(netif, IP_INFO, now)
+        set(netif, OLD_IP_INFO, before)
+        set(netif, LWIP, lwip)
+        let _ = List.add(netif)
+        if idf.load(base) & DHCP_SERVER != 0 {
+            set(netif, DHCPS, Dhcp.new_server())
+            if get(netif, DHCPS) == 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Failed to create dhcp server handle\u{1b}[0m\n" } else { c"E (%lu) %s: Failed to create dhcp server handle\n" }, 0, 0) }
+                end(netif)
+                return 0
+            }
+        }
+        let code = configure(netif, config)
+        if code != idf.OK {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Initial configuration of esp_netif failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: Initial configuration of esp_netif failed with %d\n" }, code.to_u32(), 0) }
+            end(netif)
+            return 0
+        }
+        set(lwip, L_STATE, netif)
+        if idf.load(callback_at()) == 0 { Interface.add_callback(callback_at(), Fn.changed().raw().to_u32()) }
+        netif.to_i32()
+    }
+}
+@export("esp_netif_new")
+pub fn new(config: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.new().raw().to_u32(), 0, config).to_u32() } } }
+
+/// `esp_netif_lwip_remove`.
+@inline(never)
+priv fn detach(netif: u32) needs { std.Unsafe, Fn, Interface, Dhcp, Lwip } {
+    let lwip = get(netif, LWIP)
+    if lwip == 0 { return }
+    if is_up(lwip) { Interface.down(lwip) }
+    Interface.remove(lwip)
+    if sdkconfig.LWIP_ESP_GRATUITOUS_ARP != 0 && flag(netif, GRATUITOUS_ARP) { Lwip.untimeout(Fn.garp().raw().to_u32(), lwip) }
+    if sdkconfig.LWIP_ESP_MLDV6_REPORT != 0 && flag(netif, MLD_REPORT) { stop_mld(netif) }
+    if flag(netif, DHCP_CLIENT) { Dhcp.cleanup(lwip) }
+}
+
+/// `esp_netif_destroy_api`.
+@inline(never)
+priv fn end(netif: u32) needs { std.Unsafe, Data, Fn, List, Interface, Dhcp, Lwip, idf.Libc } {
+    let _ = List.remove(netif)
+    if List.count() == 0 {
+        Interface.remove_callback(callback_at())
+        idf.store(callback_at(), 0)
+    }
+    idf.Libc.free(get(netif, IP_INFO))
+    idf.Libc.free(get(netif, OLD_IP_INFO))
+    idf.Libc.free(get(netif, KEY))
+    idf.Libc.free(get(netif, DESCRIPTION))
+    detach(netif)
+    idf.Libc.free(get(netif, LWIP))
+    idf.Libc.free(get(netif, HOSTNAME))
+    let _ = List.update_default(netif, STOPPED)
+    Dhcp.delete_server(get(netif, DHCPS))
+    idf.Libc.free(netif)
+}
+@export("blood_netif_destroy")
+pub fn do_destroy(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, List, Interface, Dhcp, Lwip, idf.Libc } {
+        let m = message(at)
+        end(m.netif)
+        idf.OK
+    }
+}
+@export("esp_netif_destroy")
+pub fn destroy(netif: u32) { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { if netif != 0 { provide { Callback } { let _ = ask(Fn.destroy().raw().to_u32(), netif, 0) } } } }
+
+@export("blood_netif_by_key")
+pub fn do_by_key(at: u32) -> i32 {
+    provide { std.Unsafe, List } {
+        let m = message(at)
+        List.by_key(m.a).to_i32()
+    }
+}
+@export("esp_netif_get_handle_from_ifkey")
+pub fn by_key(key: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.by_key().raw().to_u32(), 0, key).to_u32() } } }
+
+/// The first interface the caller's function answers yes for: `m.netif` holds that, and `m.a` what it is given.
+@export("blood_netif_find")
+pub fn do_find(at: u32) -> i32 {
+    provide { std.Unsafe, List } {
+        let m = message(at)
+        if m.netif == 0 { return 0 }
+        let next = List.next(0)
+        while next != 0 {
+            if provide { Callback } { Callback.matches(m.netif.to_u64(), next, m.a) } { return next.to_i32() }
+            next = List.next(next)
+        }
+        0
+    }
+}
+@export("esp_netif_find_if")
+pub fn find(matches: u32, context: u32) -> u32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.find().raw().to_u32(), matches, context).to_u32() } } }
+
+// The driver.
+
+@export("esp_netif_attach")
+pub fn attach(netif: u32, driver: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        set(netif, DRIVER, driver)
+        let after = idf.load(driver)
+        if after == 0 { return idf.OK }
+        let code = provide { Callback } { Callback.attach(after.to_u64(), netif, driver) }
+        if code == idf.OK { return idf.OK }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Post-attach callback of driver(%p) failed with %d\u{1b}[0m\n" } else { c"E (%lu) %s: Post-attach callback of driver(%p) failed with %d\n" }, driver, code.to_u32()) }
+        ATTACH_FAILED
+    }
+}
+
+@export("esp_netif_set_driver_config")
+@overflow(wrap)
+pub fn set_driver(netif: u32, config: u32) -> i32 {
+    provide { idf.Libc } {
+        if netif == 0 || config == 0 { return INVALID_PARAMS }
+        copy(netif + DRIVER, config, 16)
+        idf.OK
+    }
+}
+
+/// `m.a` is where the address is.
+@export("esp_netif_set_mac_api")
+@overflow(wrap)
+pub fn do_set_mac(at: u32) -> i32 {
+    provide { std.Unsafe, idf.Libc } {
+        let m = message(at)
+        copy(m.netif + MAC, m.a, 6)
+        copy(get(m.netif, LWIP) + L_MAC, m.a, 6)
+        idf.OK
+    }
+}
+@export("esp_netif_set_mac")
+pub fn set_mac(netif: u32, mac: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if netif == 0 || get(netif, LWIP) == 0 { NOT_READY } else { ask(Fn.set_mac().raw().to_u32(), netif, mac) }
+    } }
+}
+@export("esp_netif_get_mac")
+@overflow(wrap)
+pub fn mac(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, List, idf.Libc } {
+        if netif == 0 || get(netif, LWIP) == 0 { return NOT_READY }
+        copy(out, if List.is_up(netif) { get(netif, LWIP) + L_MAC } else { netif + MAC }, 6)
+        idf.OK
+    }
+}
+
+@export("esp_netif_netstack_buf_ref")
+pub fn ref_buffer(buffer: u32) { provide { Lwip } { Lwip.ref_buffer(buffer) } }
+@export("esp_netif_netstack_buf_free")
+pub fn free_buffer(buffer: u32) { provide { Lwip } { let _ = Lwip.free_buffer(buffer) } }
+
+// Packets. The component's `linker.lf` puts three of these in IRAM with `CONFIG_LWIP_IRAM_OPTIMIZATION`, by the
+// names C has. The driver gave its functions, so that they are there is only asked to spare Blood's own check.
+
+@export("esp_netif_free_rx_buffer")
+pub fn free_rx(netif: u32, buffer: u32) {
+    provide { std.Unsafe } {
+        let f = get(netif, FREE_RX)
+        if f != 0 { provide { Callback } { Callback.free_buffer(f.to_u64(), get(netif, DRIVER), buffer) } }
+    }
+}
+
+/// `IP_EVENT_TX_RX`, for an app that asked for it. `ESP_NETIF_TX` is 0 and `ESP_NETIF_RX` 1.
+@inline(always)
+priv fn report(netif: u32, bytes: u32, direction: u32) needs { std.Unsafe, Data, Os } {
+    if sdkconfig.ESP_NETIF_REPORT_DATA_TRAFFIC != 0 && byte(netif, REPORTS) != 0 { let _ = Os.post_traffic(Data.ip_event().read_unchecked(), EVENT_TX_RX, Traffic { netif, bytes, direction }, 12, 0) }
+}
+
+@export("esp_netif_transmit")
+pub fn transmit(netif: u32, data: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        report(netif, bytes, 0)
+        let f = get(netif, TRANSMIT)
+        if f == 0 { FAIL } else { provide { Callback } { Callback.transmit(f.to_u64(), get(netif, DRIVER), data, bytes) } }
+    }
+}
+@export("esp_netif_transmit_wrap")
+pub fn transmit_wrap(netif: u32, data: u32, bytes: u32, buffer: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        report(netif, bytes, 0)
+        let f = get(netif, TRANSMIT_WRAP)
+        if f == 0 { FAIL } else { provide { Callback } { Callback.transmit_wrap(f.to_u64(), get(netif, DRIVER), data, bytes, buffer) } }
+    }
+}
+@export("esp_netif_receive")
+pub fn receive(netif: u32, data: u32, bytes: u32, buffer: u32) -> i32 {
+    provide { std.Unsafe, Data, Os } {
+        report(netif, bytes, 1)
+        let f = get(netif, INPUT)
+        if f == 0 { return FAIL }
+        let code = provide { Callback } { Callback.input(f.to_u64(), get(netif, HANDLE), data, bytes, buffer) }
+        if sdkconfig.ESP_NETIF_RECEIVE_REPORT_ERRORS != 0 { code } else { idf.OK }
+    }
+}
+
+@export("blood_netif_report")
+pub fn do_report(at: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        let m = message(at)
+        if m.netif == 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Invalid esp_netif\u{1b}[0m\n" } else { c"E (%lu) %s: Invalid esp_netif\n" }, 0, 0) }
+            return INVALID_PARAMS
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_tx_rx_event_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_tx_rx_event_api esp_netif:%p\n" }, m.netif, 0) }
+        set_byte(m.netif, REPORTS, m.a)
+        idf.OK
+    }
+}
+@inline(always)
+priv fn enable_reports(netif: u32, yes: u32) -> i32 needs { Callback, Data, Fn, Lwip, Out, idf.Log } {
+    if sdkconfig.ESP_NETIF_REPORT_DATA_TRAFFIC == 0 { FAIL } else { ask(Fn.report().raw().to_u32(), netif, yes) }
+}
+@export("esp_netif_tx_rx_event_enable")
+pub fn reports_on(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { enable_reports(netif, 1) } } }
+@export("esp_netif_tx_rx_event_disable")
+pub fn reports_off(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { enable_reports(netif, 0) } } }
+
+// Starting, stopping, up and down.
+
+/// `esp_netif_dhcps_cb`: the DHCP server gave a client an address.
+@export("blood_netif_leased")
+pub fn leased(netif: u32, ip: u32, mac: u32) {
+    provide { std.Unsafe, Data, Os, Out, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_dhcps_cb esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_dhcps_cb esp_netif:%p\n" }, netif, 0) }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+            Out.line(idf.INFO, c"esp_netif_lwip", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: DHCP server assigned IP to a client, IP is: %d.%d.%d.%d\u{1b}[0m\n" } else { c"I (%lu) %s: DHCP server assigned IP to a client, IP is: %d.%d.%d.%d\n" }, idf.Log.timestamp(), c"esp_netif_lwip", byte(ip, 0), byte(ip, 1), byte(ip, 2), byte(ip, 3))
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG {
+            Out.address(idf.DEBUG, c"esp_netif_lwip", if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: Client's MAC: %x:%x:%x:%x:%x:%x\u{1b}[0m\n" } else { c"D (%lu) %s: Client's MAC: %x:%x:%x:%x:%x:%x\n" }, idf.Log.timestamp(), c"esp_netif_lwip", byte(mac, 0), byte(mac, 1), byte(mac, 2), byte(mac, 3), byte(mac, 4), byte(mac, 5))
+        }
+        let event = Assigned { netif, ip: word_of(ip), mac: word_of(mac), mac_end: byte(mac, 4) | byte(mac, 5) << 8 }
+        let code = Os.post_assigned(Data.ip_event().read_unchecked(), EVENT_AP_ASSIGNED, event, 16, 0)
+        if code != idf.OK { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: dhcps cb: failed to post IP_EVENT_AP_STAIPASSIGNED (%x)\u{1b}[0m\n" } else { c"E (%lu) %s: dhcps cb: failed to post IP_EVENT_AP_STAIPASSIGNED (%x)\n" }, code.to_u32(), 0) } }
+    }
+}
+/// Four bytes that need not be on a word.
+@inline(always)
+priv fn word_of(at: u32) -> u32 needs { std.Unsafe } { byte(at, 0) | byte(at, 1) << 8 | byte(at, 2) << 16 | byte(at, 3) << 24 }
+
+/// `esp_netif_config_sanity_check`. A bridge has no driver.
+@inline(always)
+priv fn is_complete(netif: u32) -> bool needs { std.Unsafe, Out, idf.Log } {
+    if netif == 0 {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Cannot start esp_netif: esp_netif must not be null\u{1b}[0m\n" } else { c"E (%lu) %s: Cannot start esp_netif: esp_netif must not be null\n" }, 0, 0) }
+        return false
+    }
+    let (transmit, driver, input, make) = (get(netif, TRANSMIT), get(netif, DRIVER), get(netif, INPUT), get(netif, INIT))
+    if make != 0 && (flag(netif, IS_BRIDGE) || transmit != 0 && driver != 0 && input != 0) { return true }
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR {
+        Out.line(idf.ERROR, c"esp_netif_lwip",
+            if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Cannot start esp_netif: Missing mandatory configuration:\nesp_netif->driver_transmit: %p, esp_netif->driver_handle:%p, esp_netif->lwip_input_fn: %p, esp_netif->lwip_init_fn:%p\u{1b}[0m\n" } else { c"E (%lu) %s: Cannot start esp_netif: Missing mandatory configuration:\nesp_netif->driver_transmit: %p, esp_netif->driver_handle:%p, esp_netif->lwip_input_fn: %p, esp_netif->lwip_init_fn:%p\n" },
+            idf.Log.timestamp(), c"esp_netif_lwip", transmit, driver, input, make)
+    }
+    false
+}
+
+/// `esp_netif_lwip_add`: gives the interface to lwIP, whose own part of it a stop has left.
+@inline(always) @overflow(wrap)
+priv fn attach_lwip(netif: u32) -> i32 needs { std.Unsafe, Data, Fn, Interface, Dhcp, Lwip, Out, idf.Libc, idf.Log } {
+    if get(netif, LWIP) == 0 {
+        set(netif, LWIP, idf.Libc.calloc_r(0, 1, Data.lwip_bytes().read_unchecked()))
+        if get(netif, LWIP) == 0 { return idf.NO_MEM }
+    }
+    let lwip = get(netif, LWIP)
+    if flag(netif, IS_PPP) {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: PPP not supported, please enable it in lwIP component configuration\u{1b}[0m\n" } else { c"E (%lu) %s: PPP not supported, please enable it in lwIP component configuration\n" }, 0, 0) }
+        return idf.NOT_SUPPORTED
+    }
+    let address = get(netif, IP_INFO)
+    if Interface.add(lwip, address, address + 4, address + 8, netif, get(netif, INIT), Fn.tcpip_input().raw().to_u32()) == 0 {
+        detach(netif)
+        return NOT_READY
+    }
+    set(lwip, L_STATE, netif)
+    idf.OK
+}
+
+/// Starts the DHCP server of an interface that is up.
+@inline(never) @overflow(wrap)
+priv fn serve(netif: u32) -> i32 needs { std.Unsafe, Fn, Dhcp, Out, idf.Log } {
+    let (server, address) = (get(netif, DHCPS), get(netif, IP_INFO))
+    let _ = Dhcp.on_lease(server, Fn.leased().raw().to_u32(), netif)
+    // `SUBNET_MASK`.
+    let _ = Dhcp.set_option(server, 1, address + 4, 4)
+    if Dhcp.start_server(server, get(netif, LWIP), idf.load(address)) != 0 {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: DHCP server cannot be started\u{1b}[0m\n" } else { c"E (%lu) %s: DHCP server cannot be started\n" }, 0, 0) }
+        set(netif, SERVER_STATUS, DHCP_INIT)
+        return DHCPS_START_FAILED
+    }
+    set(netif, SERVER_STATUS, DHCP_STARTED)
+    idf.OK
+}
+
+/// Without a DHCP client at work an interface is ready for the default route at once. With one it is when it
+/// gets an address.
+@inline(always)
+priv fn route_if_static(netif: u32) needs { std.Unsafe, List } {
+    if !(flag(netif, DHCP_CLIENT) && get(netif, CLIENT_STATUS) != DHCP_STOPPED) { let _ = List.update_default(netif, STARTED) }
+}
+
+/// `esp_netif_start_api`.
+@export("blood_netif_start")
+pub fn do_start(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, List, Interface, Dhcp, Lwip, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_start_api %p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_start_api %p\n" }, netif, 0) }
+        idf.check_error(if is_complete(netif) { idf.OK } else { idf.INVALID_STATE }, c"esp_netif_lwip.c", 1103, c"esp_netif_start_api", c"esp_netif_config_sanity_check(esp_netif)")
+        idf.check_error(attach_lwip(netif), c"esp_netif_lwip.c", 1105, c"esp_netif_start_api", c"esp_netif_lwip_add(esp_netif)")
+        let lwip = get(netif, LWIP)
+        if flag(netif, GRATUITOUS_ARP) {
+            if sdkconfig.LWIP_ESP_GRATUITOUS_ARP != 0 { Lwip.timeout(sdkconfig.LWIP_GARP_TMR_INTERVAL * 1000, Fn.garp().raw().to_u32(), lwip) } else {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { Out.print(idf.WARN, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: CONFIG_LWIP_ESP_GRATUITOUS_ARP not enabled, but esp-netif configured with ESP_NETIF_FLAG_GARP\u{1b}[0m\n" } else { c"W (%lu) %s: CONFIG_LWIP_ESP_GRATUITOUS_ARP not enabled, but esp-netif configured with ESP_NETIF_FLAG_GARP\n" }, 0, 0) }
+            }
+        }
+        if flag(netif, AUTO_UP) {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_start_api Setting the lwip netif%p UP\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_start_api Setting the lwip netif%p UP\n" }, lwip, 0) }
+            Interface.up(lwip)
+            Interface.link_up(lwip)
+        }
+        if !flag(netif, DHCP_SERVER) {
+            route_if_static(netif)
+            return idf.OK
+        }
+        if get(netif, SERVER_STATUS) == DHCP_STARTED {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: DHCP server already started\u{1b}[0m\n" } else { c"D (%lu) %s: DHCP server already started\n" }, 0, 0) }
+            return ALREADY_STARTED
+        }
+        if get(netif, SERVER_STATUS) != DHCP_INIT { return idf.OK }
+        if !is_up(lwip) {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: DHCP server re init\u{1b}[0m\n" } else { c"D (%lu) %s: DHCP server re init\n" }, 0, 0) }
+            return idf.OK
+        }
+        let code = serve(netif)
+        if code != idf.OK { return code }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO {
+            let ip = get(netif, IP_INFO)
+            Out.address(idf.INFO, c"esp_netif_lwip", if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;32mI (%lu) %s: DHCP server started on interface %s with IP: %d.%d.%d.%d\u{1b}[0m\n" } else { c"I (%lu) %s: DHCP server started on interface %s with IP: %d.%d.%d.%d\n" }, idf.Log.timestamp(), c"esp_netif_lwip", get(netif, KEY), byte(ip, 0), byte(ip, 1), byte(ip, 2), byte(ip, 3), 0)
+        }
+        let _ = List.update_default(netif, STARTED)
+        idf.OK
+    }
+}
+@export("esp_netif_start")
+pub fn start(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.start().raw().to_u32(), netif, 0) } } }
+
+/// `esp_netif_reset_ip_info`.
+@inline(always)
+priv fn forget_address(netif: u32) needs { std.Unsafe } { store_address(get(netif, IP_INFO), NOWHERE) }
+
+/// `esp_netif_stop_api`.
+@export("blood_netif_stop")
+pub fn do_stop(at: u32) -> i32 {
+    provide { std.Unsafe, Fn, List, Interface, Dhcp, Lwip } {
+        let m = message(at)
+        let netif = m.netif
+        let lwip = get(netif, LWIP)
+        if lwip == 0 { return NOT_READY }
+        if !is_up(lwip) {
+            detach(netif)
+            return NOT_READY
+        }
+        if flag(netif, DHCP_SERVER) {
+            if Dhcp.stop_server(get(netif, DHCPS), lwip) != 0 || get(netif, SERVER_STATUS) != DHCP_STOPPED { set(netif, SERVER_STATUS, DHCP_INIT) }
+        } else if flag(netif, DHCP_CLIENT) {
+            let _ = Dhcp.release(lwip)
+            Dhcp.stop(lwip)
+            Dhcp.cleanup(lwip)
+            set(netif, CLIENT_STATUS, DHCP_INIT)
+            forget_address(netif)
+        }
+        Interface.down(lwip)
+        detach(netif)
+        let _ = List.update_default(netif, STOPPED)
+        idf.OK
+    }
+}
+@export("esp_netif_stop")
+pub fn stop(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.stop().raw().to_u32(), netif, 0) } } }
+
+/// `netif_send_garp`: tells the network again and again where this address is, once there is one.
+@export("blood_netif_garp")
+@overflow(wrap)
+pub fn garp(lwip: u32) {
+    provide { std.Unsafe, Fn, Lwip } {
+        if get(lwip, L_IP) != 0 { let _ = Lwip.arp_request(lwip, lwip + L_IP) }
+        Lwip.timeout(sdkconfig.LWIP_GARP_TMR_INTERVAL * 1000, Fn.garp().raw().to_u32(), lwip)
+    }
+}
+
+/// `netif_send_mldv6`: reports the multicast groups the interface is in, for as long as it is up.
+@export("blood_netif_mld")
+pub fn mld(netif: u32) {
+    provide { std.Unsafe, Fn, Lwip } {
+        set_byte(netif, MLD_TIMER, 0)
+        if !is_up(get(netif, LWIP)) { return }
+        Lwip.report_groups(get(netif, LWIP))
+        start_mld(netif)
+    }
+}
+@inline(always)
+priv fn start_mld(netif: u32) needs { std.Unsafe, Fn, Lwip } {
+    if !is_up(get(netif, LWIP)) || byte(netif, MLD_TIMER) != 0 { return }
+    set_byte(netif, MLD_TIMER, 1)
+    Lwip.timeout(sdkconfig.LWIP_MLDV6_TMR_INTERVAL * 1000, Fn.mld().raw().to_u32(), netif)
+}
+@inline(never)
+priv fn stop_mld(netif: u32) needs { std.Unsafe, Fn, Lwip } {
+    if byte(netif, MLD_TIMER) == 0 { return }
+    set_byte(netif, MLD_TIMER, 0)
+    Lwip.untimeout(Fn.mld().raw().to_u32(), netif)
+}
+
+/// `esp_netif_up_api`, with the address the interface had last or was given.
+@export("blood_netif_up")
+@overflow(wrap)
+pub fn do_up(at: u32) -> i32 {
+    provide { std.Unsafe, List, Interface, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_up_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_up_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_STATE }
+        let (lwip, address) = (get(netif, LWIP), get(netif, IP_INFO))
+        Interface.set_address(lwip, address, address + 4, address + 8)
+        Interface.up(lwip)
+        Interface.link_up(lwip)
+        route_if_static(netif)
+        idf.OK
+    }
+}
+@export("esp_netif_up")
+pub fn up(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.up().raw().to_u32(), netif, 0) } } }
+
+/// `esp_netif_down_api`. The address goes from lwIP; an event says that it is lost if none comes in time.
+@export("blood_netif_down")
+@overflow(wrap)
+pub fn do_down(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, List, Interface, Dhcp, Lwip, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_down_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_down_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_STATE }
+        let lwip = get(netif, LWIP)
+        if flag(netif, DHCP_CLIENT) && get(netif, CLIENT_STATUS) == DHCP_STARTED {
+            Dhcp.stop(lwip)
+            set(netif, CLIENT_STATUS, DHCP_INIT)
+            forget_address(netif)
+        }
+        if sdkconfig.LWIP_ESP_MLDV6_REPORT != 0 && flag(netif, MLD_REPORT) { stop_mld(netif) }
+        for i in 0..IP6_ADDRESSES {
+            Interface.set_ip6(lwip, i.to_i8(), Data.any6().raw().to_u32())
+            set(lwip, L_IP6_VALID + 4 * i, 0)
+            set(lwip, L_IP6_PREFERRED + 4 * i, 0)
+            Interface.set_ip6_state(lwip, i.to_i8(), IP6_INVALID)
+        }
+        let any = Data.any().raw().to_u32()
+        Interface.set_address(lwip, any, any, any)
+        Interface.down(lwip)
+        Interface.link_down(lwip)
+        if flag(netif, DHCP_CLIENT) { start_lost_timer(netif) }
+        let _ = List.update_default(netif, STOPPED)
+        idf.OK
+    }
+}
+@export("esp_netif_down")
+pub fn down(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.down().raw().to_u32(), netif, 0) } } }
+
+// Addresses.
+
+/// `netif_callback_fn`: lwIP tells what changed in an interface. The low bits of `reason` are `LWIP_NSC_*`: any of
+/// four of IPv4, and one of an IPv6 address, whose number and state before are the first two bytes of `args`.
+@export("blood_netif_changed")
+@overflow(wrap)
+pub fn changed(lwip: u32, reason: u32, args: u32) {
+    provide { std.Unsafe, Data, Fn, List, Dhcp, Lwip, Os, Out, idf.Log } {
+        if reason & 0xF0 != 0 { ip4_changed(lwip) }
+        if reason & 0x200 != 0 && args != 0 {
+            let i = byte(args, 0)
+            if byte(args, 1) & IP6_VALID == 0 && byte(lwip, L_IP6_STATE + i) & IP6_VALID != 0 { ip6_valid(lwip, i) }
+        }
+    }
+}
+
+/// `IP_EVENT`, with an `ip_event_got_ip_t`.
+@inline(always)
+priv fn post(netif: u32, id: u32, address: Address, is_new: bool) -> i32 needs { std.Unsafe, Data, Os } {
+    Os.post(Data.ip_event().read_unchecked(), id.to_i32(), GotIp { netif, address, changed: if is_new { 1 } else { 0 } }, 20, 0)
+}
+
+/// Remembers an interface's address, offers it for the default route and posts the event that it has one.
+@inline(never)
+priv fn got_address(netif: u32, now: Address) -> i32 needs { std.Unsafe, Data, List, Os } {
+    let before = get(netif, OLD_IP_INFO)
+    let is_new = differs(now, load_address(before))
+    let _ = List.update_default(netif, GOT_IP)
+    store_address(before, now)
+    post(netif, get(netif, GOT_IP_EVENT), now, is_new)
+}
+
+/// `esp_netif_internal_dhcpc_cb`.
+@inline(never)
+priv fn ip4_changed(lwip: u32) needs { std.Unsafe, Data, Fn, List, Dhcp, Lwip, Os, Out, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_internal_dhcpc_cb lwip-netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_internal_dhcpc_cb lwip-netif:%p\n" }, lwip, 0) }
+    // lwIP's own loopback has no interface of ours, nor has one that is just being made.
+    let netif = if lwip == 0 { 0 } else { get(lwip, L_STATE) }
+    if netif == 0 { return }
+    let (now, known) = (lwip_address(lwip), get(netif, IP_INFO))
+    if now.ip == 0 {
+        if idf.load(known) != 0 { start_lost_timer(netif) }
+        return
+    }
+    if !differs(now, load_address(known)) {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p ip unchanged\u{1b}[0m\n" } else { c"D (%lu) %s: if%p ip unchanged\n" }, netif, 0) }
+        return
+    }
+    store_address(known, now)
+    let code = got_address(netif, now)
+    if code != idf.OK { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: dhcpc cb: failed to post got ip event (%x)\u{1b}[0m\n" } else { c"E (%lu) %s: dhcpc cb: failed to post got ip event (%x)\n" }, code.to_u32(), 0) } }
+    if sdkconfig.LWIP_DHCP_RESTORE_LAST_IP != 0 { Dhcp.store_ip(lwip) }
+}
+
+/// `esp_netif_ip_lost_timer`: no address came back in time.
+@export("blood_netif_ip_lost")
+pub fn ip_lost(netif: u32) {
+    provide { std.Unsafe, Data, List, Os, Out, idf.Log } {
+        // It may be gone.
+        if !List.is_listed(netif) {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_ip_lost_timer esp_netif=%p not active any more\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_ip_lost_timer esp_netif=%p not active any more\n" }, netif, 0) }
+            return
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_ip_lost_timer esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_ip_lost_timer esp_netif:%p\n" }, netif, 0) }
+        set_byte(netif, LOST_TIMER, 0)
+        let lwip = get(netif, LWIP)
+        if lwip != 0 && get(lwip, L_IP) != 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p ip lost tmr: no need raise ip lost event\u{1b}[0m\n" } else { c"D (%lu) %s: if%p ip lost tmr: no need raise ip lost event\n" }, netif, 0) }
+            return
+        }
+        let _ = List.update_default(netif, LOST_IP)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p ip lost tmr: raise ip lost event\u{1b}[0m\n" } else { c"D (%lu) %s: if%p ip lost tmr: raise ip lost event\n" }, netif, 0) }
+        store_address(get(netif, OLD_IP_INFO), NOWHERE)
+        if get(netif, LOST_IP_EVENT) == 0 { return }
+        let code = post(netif, get(netif, LOST_IP_EVENT), NOWHERE, false)
+        if code != idf.OK { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: ip lost timer: failed to post lost ip event (%x)\u{1b}[0m\n" } else { c"E (%lu) %s: ip lost timer: failed to post lost ip event (%x)\n" }, code.to_u32(), 0) } }
+    }
+}
+
+/// `esp_netif_start_ip_lost_timer`.
+@inline(never)
+priv fn start_lost_timer(netif: u32) needs { std.Unsafe, Fn, Lwip, Out, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_start_ip_lost_timer esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_start_ip_lost_timer esp_netif:%p\n" }, netif, 0) }
+    if byte(netif, LOST_TIMER) != 0 {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p start ip lost tmr: already started\u{1b}[0m\n" } else { c"D (%lu) %s: if%p start ip lost tmr: already started\n" }, netif, 0) }
+        return
+    }
+    if get(netif, LWIP) == 0 || sdkconfig.ESP_NETIF_IP_LOST_TIMER_INTERVAL == 0 {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p start ip lost tmr: no need start because netif=%p\u{1b}[0m\n" } else { c"D (%lu) %s: if%p start ip lost tmr: no need start because netif=%p\n" }, netif, get(netif, LWIP)) }
+        return
+    }
+    set_byte(netif, LOST_TIMER, 1)
+    Lwip.timeout(sdkconfig.ESP_NETIF_IP_LOST_TIMER_INTERVAL * 1000, Fn.ip_lost().raw().to_u32(), netif)
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: if%p start ip lost tmr: interval=%d\u{1b}[0m\n" } else { c"D (%lu) %s: if%p start ip lost tmr: interval=%d\n" }, netif, sdkconfig.ESP_NETIF_IP_LOST_TIMER_INTERVAL) }
+}
+
+@export("esp_netif_get_old_ip_info")
+pub fn old_address(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_get_old_ip_info esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_get_old_ip_info esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 || out == 0 { return idf.INVALID_ARG }
+        store_address(out, load_address(get(netif, OLD_IP_INFO)))
+        idf.OK
+    }
+}
+@export("esp_netif_get_ip_info")
+pub fn address(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_get_ip_info esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_get_ip_info esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 || out == 0 { return idf.INVALID_ARG }
+        let lwip = get(netif, LWIP)
+        store_address(out, if lwip != 0 && is_up(lwip) { lwip_address(lwip) } else { load_address(get(netif, IP_INFO)) })
+        idf.OK
+    }
+}
+@export("esp_netif_is_valid_static_ip")
+pub fn is_static(address: u32) -> bool { provide { std.Unsafe } { idf.load(address) != 0 && get(address, 4) != 0 } }
+
+/// `m.a` is where the address is.
+@export("blood_netif_set_old_ip")
+pub fn do_set_old_address(at: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        let m = message(at)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_set_ip_old_info_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_set_ip_old_info_api esp_netif:%p\n" }, m.netif, 0) }
+        if m.netif == 0 || m.a == 0 { return idf.INVALID_STATE }
+        store_address(get(m.netif, OLD_IP_INFO), load_address(m.a))
+        idf.OK
+    }
+}
+@export("esp_netif_set_old_ip_info")
+pub fn set_old_address(netif: u32, address: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.set_old_ip().raw().to_u32(), netif, address) } } }
+
+/// `esp_netif_set_ip_info_api`: an address of the app's own, which DHCP has to have stopped for.
+@export("blood_netif_set_ip")
+@overflow(wrap)
+pub fn do_set_address(at: u32) -> i32 {
+    provide { std.Unsafe, Data, List, Interface, Lwip, Os, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_set_ip_info_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_set_ip_info_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 || m.a == 0 { return idf.INVALID_STATE }
+        if flag(netif, DHCP_SERVER) { if get(netif, SERVER_STATUS) != DHCP_STOPPED { return NOT_STOPPED } }
+        else if flag(netif, DHCP_CLIENT) {
+            if get(netif, CLIENT_STATUS) != DHCP_STOPPED { return NOT_STOPPED }
+            clear_dns()
+        }
+        let now = load_address(m.a)
+        store_address(get(netif, IP_INFO), now)
+        let lwip = get(netif, LWIP)
+        if lwip == 0 || !is_up(lwip) { return idf.OK }
+        Interface.set_address(lwip, m.a, m.a + 4, m.a + 8)
+        if flag(netif, EVENT_IP_MODIFIED) && now.ip != 0 {
+            let code = got_address(netif, now)
+            if code != idf.OK { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: set ip info: failed to post got ip event (%x)\u{1b}[0m\n" } else { c"E (%lu) %s: set ip info: failed to post got ip event (%x)\n" }, code.to_u32(), 0) } }
+        }
+        idf.OK
+    }
+}
+@export("esp_netif_set_ip_info")
+pub fn set_address(netif: u32, address: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.set_ip().raw().to_u32(), netif, address) } } }
+
+// DHCP.
+
+/// `esp_netif_dhcpc_stop_api`.
+@export("blood_netif_dhcpc_stop")
+pub fn do_dhcpc_stop(at: u32) -> i32 {
+    provide { std.Unsafe, Fn, Dhcp, Lwip, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_dhcpc_stop_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_dhcpc_stop_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: dhcp client stop called with NULL api\u{1b}[0m\n" } else { c"E (%lu) %s: dhcp client stop called with NULL api\n" }, 0, 0) }
+            return INVALID_PARAMS
+        }
+        let lwip = get(netif, LWIP)
+        if get(netif, CLIENT_STATUS) == DHCP_STARTED {
+            if lwip == 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp client if not ready\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp client if not ready\n" }, 0, 0) }
+                return NOT_READY
+            }
+            Dhcp.stop(lwip)
+            forget_address(netif)
+            start_lost_timer(netif)
+        } else if get(netif, CLIENT_STATUS) == DHCP_STOPPED {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp client already stopped\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp client already stopped\n" }, 0, 0) }
+            return ALREADY_STOPPED
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp client stop successfully\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp client stop successfully\n" }, 0, 0) }
+        set(netif, CLIENT_STATUS, DHCP_STOPPED)
+        if sdkconfig.LWIP_DHCP_RESTORE_LAST_IP != 0 { Dhcp.erase_ip(lwip) }
+        idf.OK
+    }
+}
+@export("esp_netif_dhcpc_stop")
+pub fn dhcpc_stop(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.dhcpc_stop().raw().to_u32(), netif, 0) } } }
+
+/// `dns_clear_servers(true)`: all but the fallback, the last of three.
+@inline
+priv fn clear_dns() needs { Lwip } {
+    Lwip.set_dns(0, 0)
+    Lwip.set_dns(1, 0)
+}
+
+/// `esp_netif_dhcpc_start_api`. The client of an interface that isn't up starts when that is.
+@export("blood_netif_dhcpc_start")
+@overflow(wrap)
+pub fn do_dhcpc_start(at: u32) -> i32 {
+    provide { std.Unsafe, Fn, Dhcp, Lwip, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_dhcpc_start_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_dhcpc_start_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_ARG }
+        if get(netif, CLIENT_STATUS) == DHCP_STARTED {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp client already started\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp client already started\n" }, 0, 0) }
+            return ALREADY_STARTED
+        }
+        let lwip = get(netif, LWIP)
+        forget_address(netif)
+        clear_dns()
+        if lwip == 0 || !is_up(lwip) {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp client re init\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp client re init\n" }, 0, 0) }
+            set(netif, CLIENT_STATUS, DHCP_INIT)
+            return idf.OK
+        }
+        // The address, the netmask and the gateway, as IPv4 zeros.
+        let _ = idf.Libc.fill(lwip + L_IP, 0, 3 * IP_BYTES)
+        start_lost_timer(netif)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: starting dhcp client\u{1b}[0m\n" } else { c"D (%lu) %s: starting dhcp client\n" }, 0, 0) }
+        if Dhcp.start(lwip) != 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: dhcp client start failed\u{1b}[0m\n" } else { c"E (%lu) %s: dhcp client start failed\n" }, 0, 0) }
+            return DHCPC_START_FAILED
+        }
+        set(netif, CLIENT_STATUS, DHCP_STARTED)
+        idf.OK
+    }
+}
+@export("esp_netif_dhcpc_start")
+pub fn dhcpc_start(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.dhcpc_start().raw().to_u32(), netif, 0) } } }
+
+@inline(always)
+priv fn status(netif: u32, out: u32, other: u32, field: u32) -> i32 needs { std.Unsafe } {
+    if netif == 0 || flag(netif, other) { return idf.INVALID_ARG }
+    idf.store(out, get(netif, field))
+    idf.OK
+}
+@export("esp_netif_dhcps_get_status")
+pub fn dhcps_status(netif: u32, out: u32) -> i32 { provide { std.Unsafe } { status(netif, out, DHCP_CLIENT, SERVER_STATUS) } }
+@export("esp_netif_dhcpc_get_status")
+pub fn dhcpc_status(netif: u32, out: u32) -> i32 { provide { std.Unsafe } { status(netif, out, DHCP_SERVER, CLIENT_STATUS) } }
+
+/// `esp_netif_dhcps_start_api`.
+@export("blood_netif_dhcps_start")
+pub fn do_dhcps_start(at: u32) -> i32 {
+    provide { std.Unsafe, Fn, Dhcp, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_dhcps_start_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_dhcps_start_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_ARG }
+        if get(netif, SERVER_STATUS) == DHCP_STARTED {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp server already started\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp server already started\n" }, 0, 0) }
+            return ALREADY_STARTED
+        }
+        let lwip = get(netif, LWIP)
+        if lwip != 0 && is_up(lwip) { return serve(netif) }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp server re init\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp server re init\n" }, 0, 0) }
+        set(netif, SERVER_STATUS, DHCP_INIT)
+        idf.OK
+    }
+}
+@export("esp_netif_dhcps_start")
+pub fn dhcps_start(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.dhcps_start().raw().to_u32(), netif, 0) } } }
+
+/// `esp_netif_dhcps_stop_api`.
+@export("blood_netif_dhcps_stop")
+pub fn do_dhcps_stop(at: u32) -> i32 {
+    provide { std.Unsafe, Dhcp, Out, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_dhcps_stop_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_dhcps_stop_api esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_ARG }
+        if get(netif, SERVER_STATUS) == DHCP_STARTED {
+            if Dhcp.stop_server(get(netif, DHCPS), get(netif, LWIP)) != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp server if not ready\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp server if not ready\n" }, 0, 0) }
+                return NOT_READY
+            }
+        } else if get(netif, SERVER_STATUS) == DHCP_STOPPED {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp server already stopped\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp server already stopped\n" }, 0, 0) }
+            return ALREADY_STOPPED
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: dhcp server stop successfully\u{1b}[0m\n" } else { c"D (%lu) %s: dhcp server stop successfully\n" }, 0, 0) }
+        set(netif, SERVER_STATUS, DHCP_STOPPED)
+        idf.OK
+    }
+}
+@export("esp_netif_dhcps_stop")
+pub fn dhcps_stop(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.dhcps_stop().raw().to_u32(), netif, 0) } } }
+
+/// Looks up the addresses the server gave `m.a` clients. `m.b` is a table of twelve bytes each: a MAC address,
+/// and room for the client's IP address at 8.
+@export("blood_netif_leases")
+@overflow(wrap)
+pub fn do_leases(at: u32) -> i32 {
+    provide { std.Unsafe, Dhcp } {
+        let m = message(at)
+        for i in 0..m.a { let _ = Dhcp.lease_of(get(m.netif, DHCPS), m.b + 12 * i, m.b + 12 * i + 8) }
+        idf.OK
+    }
+}
+@export("esp_netif_dhcps_get_clients_by_mac")
+pub fn leases(netif: u32, n: i32, table: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if netif == 0 || get(netif, DHCPS) == 0 || n < 0 || table == 0 { return INVALID_PARAMS }
+        let m = Message { run: Fn.leases().raw().to_u32(), netif, a: n.to_u32(), b: table, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+/// `esp_netif_dhcp_option_mode_t`, and the options these functions know, by DHCP's numbers.
+priv const OP_SET: u32 = 1
+priv const OP_GET: u32 = 2
+priv const OPTION_MASK: u32 = 1
+priv const OPTION_DNS: u32 = 6
+priv const OPTION_ROUTER: u32 = 32
+priv const OPTION_VENDOR_INFO: u32 = 43
+priv const OPTION_RANGE: u32 = 50
+priv const OPTION_LEASE_TIME: u32 = 51
+priv const OPTION_RETRIES: u32 = 52
+priv const OPTION_VENDOR_CLASS: u32 = 60
+priv const OPTION_PORTAL: u32 = 114
+
+/// `htonl`.
+@inline @overflow(wrap)
+priv fn swapped(x: u32) -> u32 { x << 24 | (x & 0xFF00) << 8 | x >> 8 & 0xFF00 | x >> 24 }
+
+/// Whether the server may give out the addresses of a `dhcps_lease_t`, `{bool enable; first; last}`: up to 100, all
+/// of the interface's network, none of them its own.
+@inline(always) @overflow(wrap)
+priv fn is_range(netif: u32, range: u32) -> bool needs { std.Unsafe, List } {
+    if idf.load_u8(range) == 0 { return true }
+    let own = NOWHERE
+    let _ = List.address(netif, mut own)
+    let (server, mask) = (swapped(own.ip), swapped(own.mask))
+    let (bottom, top) = (server & mask, server & mask | ~mask)
+    let (first, last) = (swapped(get(range, 4)), swapped(get(range, 8)))
+    server != bottom && server != top && !(server >= first && server <= last) && first > bottom && first < top && last > bottom && last < top
+        && last - first + 1 <= 100 && first < last
+}
+
+/// One of the server's options: `m.a` is what to do, `m.b` the option, `m.c` where the caller's value is and `m.d` its
+/// length.
+@export("esp_netif_dhcps_option_api")
+pub fn do_dhcps_option(at: u32) -> i32 {
+    provide { std.Unsafe, List, Dhcp, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let (netif, id, value) = (m.netif, m.b, m.c)
+        let own = Dhcp.option(get(netif, DHCPS), id.to_u8(), m.d)
+        if own == 0 || value == 0 { return INVALID_PARAMS }
+        let offer: u32 = if id == OPTION_ROUTER { 1 } else if id == OPTION_DNS { 2 } else { 0 }
+        if m.a == OP_GET {
+            if get(netif, SERVER_STATUS) == DHCP_STOPPED { return ALREADY_STOPPED }
+            if id == OPTION_LEASE_TIME { idf.store(value, idf.load(own)) }
+            else if id == OPTION_MASK || id == OPTION_RANGE { copy(value, own, m.d) }
+            else if offer != 0 { idf.store_u8(value, if idf.load_u8(own) & offer != 0 { 1 } else { 0 }) }
+            return idf.OK
+        }
+        if m.a != OP_SET { return INVALID_PARAMS }
+        if get(netif, SERVER_STATUS) == DHCP_STARTED { return ALREADY_STARTED }
+        let from = own
+        if id == OPTION_LEASE_TIME { idf.store(own, if idf.load(value) != 0 { idf.load(value) } else { 120 }) }
+        else if id == OPTION_MASK {
+            // Only the netmask of the interface itself is refused, as in C: the server's own has to change first.
+            if get(get(netif, IP_INFO), 4) == word_of(value) {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: Please use esp_netif_set_ip_info interface to configure subnet mask\u{1b}[0m\n" } else { c"E (%lu) %s: Please use esp_netif_set_ip_info interface to configure subnet mask\n" }, 0, 0) }
+                return INVALID_PARAMS
+            }
+            copy(own, value, m.d)
+        } else if id == OPTION_RANGE {
+            if !is_range(netif, value) { return INVALID_PARAMS }
+            copy(own, value, m.d)
+        } else if offer != 0 { idf.store_u8(own, if idf.load_u8(value) != 0 { idf.load_u8(own) | offer } else { idf.load_u8(own) & ~offer }) }
+        else if id == OPTION_PORTAL { from = value }
+        let _ = Dhcp.set_option(get(netif, DHCPS), id.to_u8(), from, m.d)
+        idf.OK
+    }
+}
+@export("esp_netif_dhcps_option")
+pub fn dhcps_option(netif: u32, op: u32, id: u32, value: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if netif == 0 || get(netif, DHCPS) == 0 { return NOT_READY }
+        let m = Message { run: Fn.dhcps_option().raw().to_u32(), netif, a: op, b: id, c: value, d: bytes, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+/// One of the client's options. `struct dhcp` has the number of tries, one byte, at 6.
+@export("esp_netif_dhcpc_option_api")
+@overflow(wrap)
+pub fn do_dhcpc_option(at: u32) -> i32 {
+    provide { std.Unsafe, Dhcp } {
+        let m = message(at)
+        let (netif, id, value) = (m.netif, m.b, m.c)
+        let client = get(get(netif, LWIP), L_DHCP)
+        if client == 0 || value == 0 { return INVALID_PARAMS }
+        let vendor = sdkconfig.LWIP_DHCP_DISABLE_VENDOR_CLASS_ID == 0
+        if m.a == OP_GET {
+            if get(netif, CLIENT_STATUS) == DHCP_STOPPED { return ALREADY_STOPPED }
+            if vendor && id == OPTION_VENDOR_INFO { return Dhcp.vendor_info(m.d.to_u8(), value) }
+            if id != OPTION_RETRIES { return INVALID_PARAMS }
+            if m.d == 1 { idf.store_u8(value, byte(client, 6)) }
+            return idf.OK
+        }
+        if m.a != OP_SET { return INVALID_PARAMS }
+        if get(netif, CLIENT_STATUS) == DHCP_STARTED { return ALREADY_STARTED }
+        if vendor && id == OPTION_VENDOR_CLASS { return Dhcp.set_vendor_class(m.d.to_u8(), value) }
+        if id != OPTION_RETRIES { return INVALID_PARAMS }
+        if m.d == 1 { set_byte(client, 6, idf.load_u8(value)) }
+        idf.OK
+    }
+}
+@export("esp_netif_dhcpc_option")
+pub fn dhcpc_option(netif: u32, op: u32, id: u32, value: u32, bytes: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if netif == 0 || get(netif, LWIP) == 0 { return NOT_READY }
+        let m = Message { run: Fn.dhcpc_option().raw().to_u32(), netif, a: op, b: id, c: value, d: bytes, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+// Names.
+
+/// `esp_netif_set_hostname_api`, of up to 32 characters.
+@export("blood_netif_set_hostname")
+pub fn do_set_hostname(at: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let netif = m.netif
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_set_hostname_api esp_netif:%p hostname %s\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_set_hostname_api esp_netif:%p hostname %s\n" }, netif, m.a) }
+        if netif == 0 { return idf.INVALID_ARG }
+        if Os.length(m.a) > 32 { return INVALID_PARAMS }
+        let lwip = get(netif, LWIP)
+        if lwip == 0 { return NOT_READY }
+        idf.Libc.free(get(netif, HOSTNAME))
+        let name = Os.duplicate(m.a)
+        set(netif, HOSTNAME, name)
+        set(lwip, L_HOSTNAME, if name != 0 { name } else { Data.local_hostname().raw().to_u32() })
+        if name != 0 { idf.OK } else { idf.NO_MEM }
+    }
+}
+@export("esp_netif_set_hostname")
+pub fn set_hostname(netif: u32, name: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.set_hostname().raw().to_u32(), netif, name) } } }
+@export("esp_netif_get_hostname")
+pub fn hostname(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_get_hostname esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_get_hostname esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 { return idf.INVALID_ARG }
+        let lwip = get(netif, LWIP)
+        let name = if lwip == 0 { 0 } else { get(lwip, L_HOSTNAME) }
+        if name == 0 { return NOT_READY }
+        idf.store(out, name)
+        idf.OK
+    }
+}
+
+/// lwIP's own name for the interface, such as "st1", goes to `m.a`.
+@export("esp_netif_get_netif_impl_name_api")
+@overflow(wrap)
+pub fn do_name(at: u32) -> i32 {
+    provide { std.Unsafe, Interface } {
+        let m = message(at)
+        let _ = Interface.name((byte(get(m.netif, LWIP), L_NUMBER) + 1).to_u8(), m.a)
+        idf.OK
+    }
+}
+@export("esp_netif_get_netif_impl_name")
+pub fn name(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_get_netif_impl_name esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_get_netif_impl_name esp_netif:%p\n" }, netif, 0) }
+        if netif == 0 || get(netif, LWIP) == 0 { INVALID_PARAMS } else { ask(Fn.name().raw().to_u32(), netif, out) }
+    } }
+}
+
+// DNS servers.
+
+/// `store_dnsserver_info`, with `CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF`: an interface keeps its own servers for
+/// when it is the default route. An address of zeros is kept as IPv4's.
+@export("blood_netif_store_dns")
+@overflow(wrap)
+pub fn store_dns(lwip: u32, index: u8, server: u32) {
+    provide { std.Unsafe, List, idf.Libc } {
+        let netif = if lwip == 0 { 0 } else { get(lwip, L_STATE) }
+        if netif == 0 || !List.is_listed(netif) { return }
+        let at = netif + DNS + IP_BYTES * index.to_u32()
+        let given = server != 0 && !is_any(server)
+        let is_v6 = given && byte(server, IP_TYPE) == V6
+        let _ = idf.Libc.fill(at, 0, IP_BYTES)
+        if given { copy(at, server, if is_v6 { IP6_BYTES } else { 4 }) }
+        if is_v6 { set_byte(at, IP_TYPE, V6) }
+    }
+}
+/// `ip_addr_isany_val` and `ESP_IP_IS_ANY`.
+@inline(always)
+priv fn is_any(ip: u32) -> bool needs { std.Unsafe } { idf.load(ip) == 0 && (byte(ip, IP_TYPE) != V6 || get(ip, 4) | get(ip, 8) | get(ip, 12) == 0) }
+
+/// `esp_netif_set_dns_info_api`: `m.a` says which server, and `m.b` where its address is.
+@export("blood_netif_set_dns")
+pub fn do_set_dns(at: u32) -> i32 {
+    provide { std.Unsafe, Data, List, Dhcp, Lwip, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let (netif, which, server) = (m.netif, m.a, m.b)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_set_dns_info: if=%p type=%d\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_set_dns_info: if=%p type=%d\n" }, netif, which) }
+        if netif != 0 && flag(netif, DHCP_SERVER) {
+            // What the server tells its clients, which is one.
+            if which != 0 {
+                if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: set dns invalid type\u{1b}[0m\n" } else { c"D (%lu) %s: set dns invalid type\n" }, 0, 0) }
+                return INVALID_PARAMS
+            }
+            let _ = Dhcp.set_dns(get(netif, DHCPS), server)
+            return idf.OK
+        }
+        if DNS_PER_NETIF {
+            if netif != 0 { store_dns(get(netif, LWIP), which.to_u8(), server) }
+            if netif != 0 && netif != chosen() { return idf.OK }
+        }
+        Lwip.set_dns(which.to_u8(), server)
+        idf.OK
+    }
+}
+@export("esp_netif_set_dns_info")
+pub fn set_dns(netif: u32, which: u32, server: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if !DNS_PER_NETIF && netif == 0 { return INVALID_PARAMS }
+        if server == 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: set dns null dns\u{1b}[0m\n" } else { c"D (%lu) %s: set dns null dns\n" }, 0, 0) }
+            return INVALID_PARAMS
+        }
+        if (byte(server, IP_TYPE) == 0 || byte(server, IP_TYPE) == V6) && is_any(server) {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: set dns invalid dns\u{1b}[0m\n" } else { c"D (%lu) %s: set dns invalid dns\n" }, 0, 0) }
+            return INVALID_PARAMS
+        }
+        let m = Message { run: Fn.set_dns().raw().to_u32(), netif, a: which, b: server, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+/// `esp_netif_get_dns_info_api`.
+@export("blood_netif_get_dns")
+@overflow(wrap)
+pub fn do_get_dns(at: u32) -> i32 {
+    provide { std.Unsafe, Dhcp, Lwip, Out, idf.Libc, idf.Log } {
+        let m = message(at)
+        let (netif, which, out) = (m.netif, m.a, m.b)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_get_dns_info: esp_netif=%p type=%d\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_get_dns_info: esp_netif=%p type=%d\n" }, netif, which) }
+        if netif != 0 && flag(netif, DHCP_SERVER) {
+            let _ = Dhcp.dns(get(netif, DHCPS), out)
+            set_byte(out, IP_TYPE, 0)
+            return idf.OK
+        }
+        let server = if DNS_PER_NETIF && netif != 0 { netif + DNS + IP_BYTES * which } else { Lwip.dns(which.to_u8()) }
+        if server != 0 { copy(out, server, IP_BYTES) }
+        idf.OK
+    }
+}
+@export("esp_netif_get_dns_info")
+pub fn dns(netif: u32, which: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        if !DNS_PER_NETIF && netif == 0 { return INVALID_PARAMS }
+        if out == 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: esp_netif_get_dns_info: dns_info cannot be NULL\u{1b}[0m\n" } else { c"E (%lu) %s: esp_netif_get_dns_info: dns_info cannot be NULL\n" }, 0, 0) }
+            return INVALID_PARAMS
+        }
+        let m = Message { run: Fn.get_dns().raw().to_u32(), netif, a: which, b: out, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+// IPv6.
+
+@inline(always) @overflow(wrap)
+priv fn ip6_at(lwip: u32, i: u32) -> u32 { lwip + L_IP6 + IP_BYTES * i }
+@inline(always) @overflow(wrap)
+priv fn ip6_state(lwip: u32, i: u32) -> u32 needs { std.Unsafe } { byte(lwip, L_IP6_STATE + i) }
+@inline(always) @overflow(wrap)
+priv fn is_preferred(lwip: u32, i: u32) -> bool needs { std.Unsafe } { ip6_state(lwip, i) == IP6_PREFERRED.to_u32() }
+/// `ip6_addr_isglobal`: 2000::/3, of an address in network order.
+@inline(always)
+priv fn is_global(first: u32) -> bool { first & 0xE0 == 0x20 }
+/// lwIP's part of an interface that is up, or 0.
+@inline(always)
+priv fn running(netif: u32) -> u32 needs { std.Unsafe } {
+    let lwip = get(netif, LWIP)
+    if lwip != 0 && is_up(lwip) { lwip } else { 0 }
+}
+
+/// `esp_ip6_addr_type_t`: unknown, global, link-local, site-local, unique local, IPv4 mapped.
+@export("esp_netif_ip6_get_addr_type")
+pub fn ip6_type(ip: u32) -> u32 {
+    provide { std.Unsafe } {
+        let first = idf.load(ip)
+        if is_global(first) { 1 } else if first & 0xC0FF == 0x80FE { 2 } else if first & 0xC0FF == 0xC0FE { 3 } else if first & 0xFE == 0xFC { 4 }
+        else if first == 0 && get(ip, 4) == 0 && get(ip, 8) == 0xFFFF_0000 { 5 } else { 0 }
+    }
+}
+
+/// `esp_netif_internal_nd6_cb`: lwIP found that nobody else has one of the interface's addresses.
+@inline(never) @overflow(wrap)
+priv fn ip6_valid(lwip: u32, i: u32) needs { std.Unsafe, Data, Fn, List, Lwip, Os, Out, idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_internal_nd6_cb lwip-netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_internal_nd6_cb lwip-netif:%p\n" }, lwip, 0) }
+    let netif = if lwip == 0 { 0 } else { get(lwip, L_STATE) }
+    if netif == 0 { return }
+    if flag(netif, MLD_REPORT) {
+        if sdkconfig.LWIP_ESP_MLDV6_REPORT != 0 { start_mld(netif) } else {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.WARN { Out.print(idf.WARN, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;33mW (%lu) %s: CONFIG_LWIP_ESP_MLDV6_REPORT not enabled, but esp-netif configured with ESP_NETIF_FLAG_MLDV6_REPORT\u{1b}[0m\n" } else { c"W (%lu) %s: CONFIG_LWIP_ESP_MLDV6_REPORT not enabled, but esp-netif configured with ESP_NETIF_FLAG_MLDV6_REPORT\n" }, 0, 0) }
+        }
+    }
+    let _ = List.update_default(netif, GOT_IP)
+    let ip = load_ip6(ip6_at(lwip, i))
+    let code = post_ip6(netif, ip, i.to_i32())
+    if code != idf.OK { if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: nd6 cb: failed to post IP_EVENT_GOT_IP6 (%x)\u{1b}[0m\n" } else { c"E (%lu) %s: nd6 cb: failed to post IP_EVENT_GOT_IP6 (%x)\n" }, code.to_u32(), 0) } }
+}
+@inline(always)
+priv fn load_ip6(at: u32) -> Ip6 needs { std.Unsafe } { Ip6 { a: idf.load(at), b: get(at, 4), c: get(at, 8), d: get(at, 12), zone: byte(at, 16) } }
+@inline(always)
+priv fn post_ip6(netif: u32, ip: Ip6, index: i32) -> i32 needs { std.Unsafe, Data, Os } {
+    Os.post_ip6(Data.ip_event().read_unchecked(), EVENT_GOT_IP6, GotIp6 { netif, a: ip.a, b: ip.b, c: ip.c, d: ip.d, zone: ip.zone, index }, 28, 0)
+}
+
+/// `esp_netif_create_ip6_linklocal_api`.
+@export("blood_netif_link_local")
+pub fn do_make_link_local(at: u32) -> i32 {
+    provide { std.Unsafe, Interface, Out, idf.Log } {
+        let m = message(at)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { Out.print(idf.VERBOSE, if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_netif_create_ip6_linklocal_api esp-netif:%p\u{1b}[0m\n" } else { c"V (%lu) %s: esp_netif_create_ip6_linklocal_api esp-netif:%p\n" }, m.netif, 0) }
+        let lwip = running(m.netif)
+        if lwip == 0 { return FAIL }
+        Interface.make_link_local(lwip, 1)
+        idf.OK
+    }
+}
+@export("esp_netif_create_ip6_linklocal")
+pub fn make_link_local(netif: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.link_local().raw().to_u32(), netif, 0) } } }
+
+/// The link-local address is always the first.
+@export("esp_netif_get_ip6_linklocal")
+pub fn link_local(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Libc, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { Out.print(idf.VERBOSE, if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_netif_get_ip6_linklocal esp-netif:%p\u{1b}[0m\n" } else { c"V (%lu) %s: esp_netif_get_ip6_linklocal esp-netif:%p\n" }, netif, 0) }
+        if netif == 0 || out == 0 { return INVALID_PARAMS }
+        let lwip = running(netif)
+        if lwip == 0 || !is_preferred(lwip, 0) { return FAIL }
+        copy(out, ip6_at(lwip, 0), IP6_BYTES)
+        idf.OK
+    }
+}
+@export("esp_netif_get_ip6_global")
+pub fn global_ip6(netif: u32, out: u32) -> i32 {
+    provide { std.Unsafe, Out, idf.Libc, idf.Log } {
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.VERBOSE { Out.print(idf.VERBOSE, if sdkconfig.LOG_COLORS != 0 { c"V (%lu) %s: esp_netif_get_ip6_global esp-netif:%p\u{1b}[0m\n" } else { c"V (%lu) %s: esp_netif_get_ip6_global esp-netif:%p\n" }, netif, 0) }
+        if netif == 0 || out == 0 { return INVALID_PARAMS }
+        let lwip = running(netif)
+        if lwip == 0 { return FAIL }
+        for i in 1..IP6_ADDRESSES {
+            if is_preferred(lwip, i) && is_global(idf.load(ip6_at(lwip, i))) {
+                copy(out, ip6_at(lwip, i), IP6_BYTES)
+                return idf.OK
+            }
+        }
+        FAIL
+    }
+}
+
+/// Copies the addresses that aren't all zeros and are valid, or preferred, one after another. How many.
+@inline(never) @overflow(wrap)
+priv fn all_ip6(netif: u32, out: u32, preferred: bool) -> i32 needs { std.Unsafe, idf.Libc } {
+    if netif == 0 || out == 0 { return 0 }
+    let lwip = running(netif)
+    if lwip == 0 { return 0 }
+    let n: u32 = 0
+    for i in 0..IP6_ADDRESSES {
+        let at = ip6_at(lwip, i)
+        if !(if preferred { is_preferred(lwip, i) } else { ip6_state(lwip, i) & IP6_VALID != 0 }) { continue }
+        if byte(at, IP_TYPE) == V6 && idf.load(at) | get(at, 4) | get(at, 8) | get(at, 12) | byte(at, 16) == 0 { continue }
+        copy(out + IP6_BYTES * n, at, IP6_BYTES)
+        n += 1
+    }
+    n.to_i32()
+}
+@export("esp_netif_get_all_ip6")
+pub fn valid_ip6(netif: u32, out: u32) -> i32 { provide { std.Unsafe, idf.Libc } { all_ip6(netif, out, false) } }
+@export("esp_netif_get_all_preferred_ip6")
+pub fn preferred_ip6(netif: u32, out: u32) -> i32 { provide { std.Unsafe, idf.Libc } { all_ip6(netif, out, true) } }
+
+/// `esp_netif_join_ip6_multicast_group_api` and its opposite, for `m.b` 1 and 0. The group is at `m.a`; its zone is
+/// left out, as in all of the next functions.
+@export("blood_netif_group")
+pub fn do_group(at: u32) -> i32 {
+    provide { std.Unsafe, Lwip, Out, idf.Log } {
+        let m = message(at)
+        let group = Ip6 { zone: 0, ..load_ip6(m.a) }
+        if m.b != 0 {
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_join_ip6_multicast_group_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_join_ip6_multicast_group_api esp_netif:%p\n" }, m.netif, 0) }
+            if Lwip.join_group(get(m.netif, LWIP), group) == 0 { return idf.OK }
+            if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR { Out.print(idf.ERROR, if sdkconfig.LOG_COLORS != 0 { c"\u{1b}[0;31mE (%lu) %s: failed to join ip6 multicast group\u{1b}[0m\n" } else { c"E (%lu) %s: failed to join ip6 multicast group\n" }, 0, 0) }
+            return MLD6_FAILED
+        }
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_leave_ip6_multicast_group_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_leave_ip6_multicast_group_api esp_netif:%p\n" }, m.netif, 0) }
+        if Lwip.leave_group(get(m.netif, LWIP), group) == 0 { return idf.OK }
+        refused(c"esp_netif_leave_ip6_multicast_group_api", 2712, c"Failed to leave ip6 multicast group")
+        MLD6_FAILED
+    }
+}
+@inline(always)
+priv fn change_group(netif: u32, group: u32, joins: u32) -> i32 needs { Callback, Data, Fn, Lwip, Out, idf.Log } {
+    let m = Message { run: Fn.group().raw().to_u32(), netif, a: group, b: joins, ..EMPTY }
+    in_lwip(mut m)
+}
+@export("esp_netif_join_ip6_multicast_group")
+pub fn join_group(netif: u32, group: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { change_group(netif, group, 1) } } }
+@export("esp_netif_leave_ip6_multicast_group")
+pub fn leave_group(netif: u32, group: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { change_group(netif, group, 0) } } }
+
+/// `esp_netif_add_ip6_address_api`: the address is in `m.a` to `m.e`, with its zone, and `m.f` says if it is preferred.
+@export("blood_netif_add_ip6")
+pub fn do_add_ip6(at: u32) -> i32 {
+    provide { std.Unsafe, Data, List, Interface, Os, Out, idf.Log } {
+        let m = message(at)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_add_ip6_address_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_add_ip6_address_api esp_netif:%p\n" }, m.netif, 0) }
+        let ip = Ip6 { a: m.a, b: m.b, c: m.c, d: m.d, zone: 0 }
+        let (lwip, index): (u32, i8) = (get(m.netif, LWIP), -1)
+        let code = Interface.add_ip6(lwip, ip, mut index)
+        if code != 0 || index < 0 {
+            refused(c"esp_netif_add_ip6_address_api", 2733, c"Failed to add ip6 address")
+            return IP6_ADDR_FAILED
+        }
+        let _ = List.update_default(m.netif, GOT_IP)
+        Interface.set_ip6_state(lwip, index, if m.f != 0 { IP6_PREFERRED } else { IP6_DEPRECATED })
+        let posted = post_ip6(m.netif, Ip6 { zone: m.e, ..ip }, index.to_i32())
+        if posted != idf.OK { refused(c"esp_netif_add_ip6_address_api", 2740, c"Failed to post IP_EVENT_GOT_IP6") }
+        posted
+    }
+}
+/// `esp_ip6_addr_t` comes by value, as its five words.
+@export("esp_netif_add_ip6_address")
+pub fn add_ip6(netif: u32, a: u32, b: u32, c: u32, d: u32, zone: u32, preferred: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        let m = Message { run: Fn.add_ip6().raw().to_u32(), netif, a, b, c, d, e: zone & 255, f: preferred & 255, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+
+/// `esp_netif_remove_ip6_address_api`.
+@export("blood_netif_remove_ip6")
+pub fn do_remove_ip6(at: u32) -> i32 {
+    provide { std.Unsafe, Interface, Out, idf.Log } {
+        let m = message(at)
+        if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.DEBUG { Out.print(idf.DEBUG, if sdkconfig.LOG_COLORS != 0 { c"D (%lu) %s: esp_netif_remove_ip6_address_api esp_netif:%p\u{1b}[0m\n" } else { c"D (%lu) %s: esp_netif_remove_ip6_address_api esp_netif:%p\n" }, m.netif, 0) }
+        let lwip = get(m.netif, LWIP)
+        let index = Interface.match_ip6(lwip, Ip6 { zone: 0, ..load_ip6(m.a) })
+        if index != -1 { Interface.set_ip6_state(lwip, index, IP6_INVALID) }
+        idf.OK
+    }
+}
+@export("esp_netif_remove_ip6_address")
+pub fn remove_ip6(netif: u32, ip: u32) -> i32 { provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } { ask(Fn.remove_ip6().raw().to_u32(), netif, ip) } } }
+
+// What this configuration has nothing behind. The first calls into a file only PPP builds, so an app that uses it
+// doesn't link, as with C.
+
+@export("blood_netif_ppp_auth")
+pub fn do_ppp_auth(at: u32) -> i32 {
+    provide { std.Unsafe, List } {
+        let m = message(at)
+        List.ppp_auth(m.netif, m.a, m.b, m.c)
+    }
+}
+@export("esp_netif_ppp_set_auth")
+pub fn ppp_auth(netif: u32, kind: u32, user: u32, password: u32) -> i32 {
+    provide { std.Unsafe, Data, Fn, Lwip, Out, idf.Log } { provide { Callback } {
+        let m = Message { run: Fn.ppp_auth().raw().to_u32(), netif, a: kind & 255, b: user, c: password, ..EMPTY }
+        in_lwip(mut m)
+    } }
+}
+@export("esp_netif_napt_enable")
+pub fn napt_on(_netif: u32) -> i32 { idf.NOT_SUPPORTED }
+@export("esp_netif_napt_disable")
+pub fn napt_off(_netif: u32) -> i32 { idf.NOT_SUPPORTED }
+/// lwIP counts traffic by it, when it counts.
+@export("esp_netif_set_link_speed")
+pub fn set_link_speed(_netif: u32, _speed: u32) -> i32 { idf.OK }
+
+pub fn root() {}
