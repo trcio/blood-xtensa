@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: The Mbed TLS Contributors
+// SPDX-FileCopyrightText: 2016-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/include/bignum_impl.h.
+
+/// mbedTLS's numbers, for the ports of `bignum_alt.c` and `esp_bignum.c`.
+namespace mpi;
+
+/// `mbedtls_mpi`: where its 32-bit words are, the low one first, then the sign, 1 or -1, in 16 bits, and in 16 more how many words there is
+/// room for.
+@repr(C) @derive(Copy)
+pub struct Number { words: u32, sign_and_room: u32 }
+pub const NONE: Number = Number { words: 0, sign_and_room: 1 }
+
+@inline(always)
+pub fn words(n: u32) -> u32 needs { std.Unsafe } { idf.load(n) }
+@inline(always) @overflow(wrap)
+pub fn room(n: u32) -> u32 needs { std.Unsafe } { idf.load(n + 4) >> 16 }
+@inline(always) @overflow(wrap)
+pub fn sign(n: u32) -> u32 needs { std.Unsafe } { idf.load(n + 4) & 0xFFFF }
+/// `sign` is the low 16 bits of 1 or -1.
+@inline(always) @overflow(wrap)
+pub fn set_sign(n: u32, sign: u32) needs { std.Unsafe } { idf.store(n + 4, idf.load(n + 4) & 0xFFFF_0000 | sign & 0xFFFF) }
+pub const MINUS: u32 = 0xFFFF
+
+/// `mpi_hal.c`. An operation's first and second number go in the blocks X and Z, the modulus into M.
+pub extern service Hardware {
+    fn round_up(words: u32) -> u32 = "mpi_hal_calc_hardware_words";
+    fn power_up() = "mpi_hal_enable_hardware_hw_op";
+    fn power_down() = "mpi_hal_disable_hardware_hw_op";
+    fn enable_interrupt(is_on: bool) = "mpi_hal_interrupt_enable";
+    fn clear_interrupt() = "mpi_hal_clear_interrupt";
+    fn set_mode(mode: u32) = "mpi_hal_set_mode";
+    fn write(block: u32, at: u32, words: u32, count: u32, size: u32) = "mpi_hal_write_to_mem_block";
+    fn write_word(block: u32, at: i32, word: u32) = "mpi_hal_write_at_offset";
+    fn write_m_prime(m_prime: u32) = "mpi_hal_write_m_prime";
+    fn write_r_inverse(r_inverse: u32) = "mpi_hal_write_rinv";
+    fn start(operation: u32) = "mpi_hal_start_op";
+    fn wait() = "mpi_hal_wait_op_complete";
+    fn read(words: u32, room: u32, count: u32) = "mpi_hal_read_result_hw_op";
+}
+
+/// mbedTLS's own arithmetic. An answer but 0 is an error.
+pub extern service Soft {
+    fn init(mut n: Number) = "mbedtls_mpi_init";
+    fn free(mut n: Number) = "mbedtls_mpi_free";
+    fn grow(n: u32, words: u32) -> i32 = "mbedtls_mpi_grow";
+    fn grow_own(mut n: Number, words: u32) -> i32 = "mbedtls_mpi_grow";
+    fn set_bit(mut n: Number, bit: u32, value: u8) -> i32 = "mbedtls_mpi_set_bit";
+    fn bits(n: u32) -> u32 = "mbedtls_mpi_bitlen";
+    fn compare(a: u32, b: u32) -> i32 = "mbedtls_mpi_cmp_mpi";
+    fn compare_int(a: u32, b: i32) -> i32 = "mbedtls_mpi_cmp_int";
+    fn set(n: u32, value: i32) -> i32 = "mbedtls_mpi_lset";
+    fn copy(to: u32, from: u32) -> i32 = "mbedtls_mpi_copy";
+    fn add(out: u32, a: u32, b: u32) -> i32 = "mbedtls_mpi_add_mpi";
+    fn add_own(out: u32, a: u32, b: Number) -> i32 = "mbedtls_mpi_add_mpi";
+    fn subtract(out: u32, a: u32, b: u32) -> i32 = "mbedtls_mpi_sub_mpi";
+    fn shift_left(n: u32, bits: u32) -> i32 = "mbedtls_mpi_shift_l";
+    fn remainder(out: u32, a: Number, b: u32) -> i32 = "mbedtls_mpi_mod_mpi";
+    fn power(out: u32, a: u32, e: u32, m: u32, r: u32) -> i32 = "mbedtls_mpi_exp_mod_soft";
+}

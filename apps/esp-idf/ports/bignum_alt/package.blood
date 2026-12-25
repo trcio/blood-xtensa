@@ -1,0 +1,2 @@
+/// `components/mbedtls/port/bignum/bignum_alt.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "bignum_alt", entry: "bignum_alt.root", ffi: Ffi { symbols: ["*", "@asm"] } }

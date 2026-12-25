@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: 2023 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/mbedtls/port/bignum/bignum_alt.c.
+
+/// The ESP32's hardware for long numbers, one operation at a time: every function `bignum_alt.c` exports. `esp_bignum.c` makes mbedTLS's arithmetic of
+/// them. `mpi.blood` has the numbers' layout.
+///
+/// The hardware multiplies two numbers, or two in Montgomery's way: X times Z, divided by R, the power of two past its size, all modulo M.
+namespace bignum_alt;
+
+/// `mpi_param_t`, and `MPI_MULT`.
+priv const X: u32 = 0
+priv const Z: u32 = 2
+priv const M: u32 = 3
+priv const MULTIPLY: u32 = 0
+
+/// The lock `esp_crypto_lock.c` has for this hardware.
+priv extern service Lock {
+    fn take() = "esp_crypto_mpi_lock_acquire";
+    fn give() = "esp_crypto_mpi_lock_release";
+}
+
+@export("esp_mpi_enable_hardware_hw_op")
+pub fn acquire() {
+    provide { std.Unsafe, Lock, crypto_clock.Shared, mpi.Hardware } {
+        Lock.take()
+        crypto_clock.start(crypto_clock.RSA, crypto_clock.SIGNATURE)
+        mpi.Hardware.power_up()
+    }
+}
+@export("esp_mpi_disable_hardware_hw_op")
+pub fn release() {
+    provide { std.Unsafe, Lock, crypto_clock.Shared, mpi.Hardware } {
+        mpi.Hardware.power_down()
+        crypto_clock.stop(crypto_clock.RSA)
+        Lock.give()
+    }
+}
+
+@export("esp_mpi_hardware_words")
+pub fn round_up(words: u32) -> u32 { provide { mpi.Hardware } { mpi.Hardware.round_up(words) } }
+@export("esp_mpi_interrupt_enable")
+pub fn enable_interrupt(is_on: bool) { provide { mpi.Hardware } { mpi.Hardware.enable_interrupt(is_on) } }
+@export("esp_mpi_interrupt_clear")
+pub fn clear_interrupt() { provide { mpi.Hardware } { mpi.Hardware.clear_interrupt() } }
+
+@inline(always)
+priv fn write(block: u32, number: u32, size: u32) needs { std.Unsafe, mpi.Hardware } { mpi.Hardware.write(block, 0, mpi.words(number), mpi.room(number), size) }
+
+/// Starts a Montgomery multiplication's second step, with `y`. The first one, with `x`, has to end before.
+@inline(always)
+priv fn second_step(y: u32, size: u32) needs { std.Unsafe, mpi.Hardware } {
+    mpi.Hardware.start(MULTIPLY)
+    mpi.Hardware.wait()
+    write(X, y, size)
+    mpi.Hardware.start(MULTIPLY)
+}
+
+/// Starts x y mod m, in two steps, of which R's inverse, R² mod m, makes up for the division in the first. The mode is the size in blocks of
+/// 512 bits, less 1.
+@export("esp_mpi_mul_mpi_mod_hw_op")
+@overflow(wrap)
+pub fn multiply_modulo(x: u32, y: u32, m: u32, r_inverse: u32, m_prime: u32, size: u32) {
+    provide { std.Unsafe, mpi.Hardware } {
+        mpi.Hardware.set_mode(size / 16 - 1)
+        write(M, m, size)
+        write(X, x, size)
+        write(Z, r_inverse, size)
+        mpi.Hardware.write_m_prime(m_prime)
+        second_step(y, size)
+    }
+}
+
+/// Starts x y. The second number goes above as many words of zeros, which the hardware has there from its start.
+@export("esp_mpi_mul_mpi_hw_op")
+@overflow(wrap)
+pub fn multiply(x: u32, y: u32, size: u32) {
+    provide { std.Unsafe, mpi.Hardware } {
+        write(X, x, size)
+        mpi.Hardware.write(Z, size * 4, mpi.words(y), mpi.room(y), size)
+        mpi.Hardware.write_m_prime(0)
+        mpi.Hardware.set_mode(size * 2 / 16 + 7)
+        mpi.Hardware.start(MULTIPLY)
+    }
+}
+
+/// Starts x y for numbers too long for [[multiply]], whose product still fits: modulo all ones, which it can't reach.
+@export("esp_mpi_mult_mpi_failover_mod_mult_hw_op")
+@overflow(wrap)
+pub fn multiply_long(x: u32, y: u32, size: u32) {
+    provide { std.Unsafe, mpi.Hardware } {
+        for i in 0..size { mpi.Hardware.write_word(M, (4 * i).to_i32(), 0xFFFF_FFFF) }
+        mpi.Hardware.write_m_prime(1)
+        mpi.Hardware.set_mode(size / 16 - 1)
+        write(X, x, size)
+        // R's inverse is 1.
+        mpi.Hardware.write_r_inverse(1)
+        for i in 1..size { mpi.Hardware.write_word(Z, (4 * i).to_i32(), 0) }
+        second_step(y, size)
+    }
+}
+
+/// z = x y / R mod m, and waits for it. `again` says that the hardware still has m. z may be x or y.
+@export("esp_mont_hw_op")
+@overflow(wrap)
+pub fn montgomery(z: u32, x: u32, y: u32, m: u32, m_prime: u32, size: u32, again: bool) -> i32 {
+    provide { std.Unsafe, mpi.Hardware, mpi.Soft } {
+        if !again {
+            write(M, m, size)
+            mpi.Hardware.write_m_prime(m_prime)
+            mpi.Hardware.set_mode(size / 16 - 1)
+        }
+        write(X, x, size)
+        write(Z, y, size)
+        mpi.Hardware.start(MULTIPLY)
+        mpi.set_sign(z, 1)
+        let code = mpi.Soft.grow(z, size)
+        if code != 0 { return code }
+        mpi.Hardware.read(mpi.words(z), mpi.room(z), size)
+        // The hardware's answer is below 2 m.
+        if mpi.Soft.compare(z, m) >= 0 { mpi.Soft.subtract(z, z, m) } else { 0 }
+    }
+}
+
+pub fn root() {}
