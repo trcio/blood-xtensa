@@ -1,0 +1,2 @@
+/// `components/vfs/vfs_eventfd.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "vfs_eventfd", entry: "vfs_eventfd.root", ffi: Ffi { symbols: ["*", "@asm"] } }

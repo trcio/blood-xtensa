@@ -1,0 +1,6 @@
+set(BLOOD_EVENTFD_WITHOUT)
+if(NOT CONFIG_VFS_SUPPORT_SELECT)
+    set(BLOOD_EVENTFD_WITHOUT WITHOUT blood_eventfd_start_select blood_eventfd_end_select)
+endif()
+blood_replace(COMPONENT vfs OBJECT vfs_eventfd SOURCES vfs_eventfd.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG VFS_SUPPORT_DIR VFS_SUPPORT_TERMIOS VFS_SUPPORT_SELECT ${BLOOD_EVENTFD_WITHOUT})

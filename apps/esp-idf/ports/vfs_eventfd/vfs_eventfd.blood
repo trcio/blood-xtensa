@@ -1,0 +1,381 @@
+// SPDX-FileCopyrightText: 2021-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/vfs/vfs_eventfd.c.
+
+/// Descriptors that count events, as Linux's `eventfd` makes them: every function
+/// `components/vfs/vfs_eventfd.c` exports. A write adds to the count, a read takes all of it, and `select`
+/// waits for one that isn't 0. One made with `EFD_SUPPORT_ISR` can be written to from an interrupt.
+///
+/// Each event keeps a list of the `select`s that wait on it. Each `select` has a list of its own, of what it
+/// waits on here, so one node is on two lists.
+namespace vfs_eventfd;
+
+/// `event_context_t`, by byte offset: the event's number, or one of the two below it; two `bool`s; the count, 64
+/// bits; the first waiting `select`; and the locks, of which the second is for [[FROM_ISR]] ones.
+priv const FD: u32 = 0
+priv const FROM_ISR: u32 = 4
+priv const IS_SET: u32 = 5
+priv const VALUE: u32 = 8
+priv const WAITERS: u32 = 16
+priv const LOCK: u32 = 20
+priv const MUX: u32 = 24
+priv const EVENT_BYTES: u32 = 32
+/// `FD_INVALID`, and `FD_PENDING_SELECT` for one closed while a `select` waits on it.
+priv const FREE: i32 = -1
+priv const CLOSING: i32 = -2
+
+/// `event_select_args_t`: the event, the sets to answer in, `esp_vfs_select_sem_t` as its two words, the neighbours
+/// on the event's list, and the next on the `select`'s.
+priv const EVENT: u32 = 0
+priv const READ_SET: u32 = 4
+priv const ERROR_SET: u32 = 8
+priv const IS_LOCAL: u32 = 12
+priv const SEMAPHORE: u32 = 16
+priv const PREVIOUS: u32 = 20
+priv const NEXT: u32 = 24
+priv const NEXT_ASKED: u32 = 28
+priv const WAITER_BYTES: u32 = 32
+
+/// `esp_vfs_t`, in words, and those of its fields this driver has.
+priv const HAS_SELECT: bool = sdkconfig.VFS_SUPPORT_SELECT != 0
+priv const DRIVER_FLAGS: u64 = 0
+priv const DRIVER_WRITE: u64 = 1
+priv const DRIVER_READ: u64 = 3
+priv const DRIVER_CLOSE: u64 = 7
+priv const DRIVER_SELECT: u64 = 12 + 16 * sdkconfig.VFS_SUPPORT_DIR.to_u64() + 7 * sdkconfig.VFS_SUPPORT_TERMIOS.to_u64()
+priv const DRIVER_START: u64 = if HAS_SELECT { DRIVER_SELECT } else { 0 }
+priv const DRIVER_END: u64 = if HAS_SELECT { DRIVER_SELECT + 5 } else { 0 }
+/// `ESP_VFS_FLAG_DEFAULT`.
+priv const DEFAULT: u32 = 1
+
+/// `sizeof(uint64_t)`, all a read or a write takes.
+priv const COUNT_BYTES: u32 = 8
+/// `EFD_SUPPORT_ISR`, `MAX_FDS`, and error numbers `idf` leaves out.
+priv const SUPPORT_ISR: i32 = 16
+priv const FDS: u32 = 64
+priv const EIO: i32 = 5
+priv const EACCES: i32 = 13
+
+priv extern service Data {
+    /// The driver's own id, -1 while it isn't registered. C leaves out `static`.
+    @c_static("s_eventfd_vfs_id", init: [0xFFFF_FFFF]) fn id() -> std.ffi.MutPtr<i32>;
+    /// `s_event_size`, then `s_events`.
+    @c_static("blood_eventfd_events", init: [0, 0]) fn events() -> std.ffi.MutPtr<u32>;
+    @c_symbol("blood_eventfd_write") fn write() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_eventfd_read") fn read() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_eventfd_close") fn close() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_eventfd_start_select") fn start_select() -> std.ffi.CFn<u64>;
+    @c_symbol("blood_eventfd_end_select") fn end_select() -> std.ffi.CFn<u64>;
+}
+
+priv extern service Os {
+    fn lock_init(at: u32) = "_lock_init_recursive";
+    fn lock_close(at: u32) = "_lock_close_recursive";
+    fn lock(at: u32) = "_lock_acquire_recursive";
+    fn unlock(at: u32) = "_lock_release_recursive";
+    fn switch_task() = "_frxt_setup_switch";
+}
+
+priv extern service Vfs {
+    fn register(@ptr driver: [u32], context: u32, id: u32) -> i32 = "esp_vfs_register_with_id";
+    fn unregister(id: i32) -> i32 = "esp_vfs_unregister_with_id";
+    fn register_fd(id: i32, local: u32, permanent: bool, mut fd: i32) -> i32 = "esp_vfs_register_fd_with_local_fd";
+    /// `esp_vfs_select_sem_t` goes by value, as its two words.
+    fn wake(is_local: u32, semaphore: u32) = "esp_vfs_select_triggered";
+    fn wake_from_isr(is_local: u32, semaphore: u32, mut woken: i32) = "esp_vfs_select_triggered_isr";
+}
+
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+@inline(always) @overflow(wrap)
+priv fn set(at: u32, field: u32, value: u32) needs { std.Unsafe } { idf.store(at + field, value) }
+
+@inline(always)
+priv fn count() -> u32 needs { std.Unsafe, Data } { idf.load(Data.events().raw().to_u32()) }
+@inline(always) @overflow(wrap)
+priv fn event_at(fd: u32) -> u32 needs { std.Unsafe, Data } { get(Data.events().raw().to_u32(), 4) + EVENT_BYTES * fd }
+@inline(always)
+priv fn id() -> i32 needs { std.Unsafe, Data } { idf.load_i32(Data.id().raw().to_u32()) }
+
+/// Whether an event is there under its own number.
+@inline(always)
+priv fn is_open(event: u32, fd: u32) -> bool needs { std.Unsafe } { get(event, FD) == fd }
+
+/// An event's lock, and its spinlock when interrupts write to it too.
+@inline(always) @overflow(wrap)
+priv fn enter(event: u32) needs { std.Unsafe, idf.Rtos } { if idf.load_u8(event + FROM_ISR) != 0 { idf.enter_from_task(event + MUX) } }
+@inline(always) @overflow(wrap)
+priv fn exit(event: u32) needs { std.Unsafe, idf.Rtos } { if idf.load_u8(event + FROM_ISR) != 0 { idf.exit_from_task(event + MUX) } }
+@inline(never) @overflow(wrap)
+priv fn hold(event: u32) needs { std.Unsafe, Os, idf.Rtos } {
+    Os.lock(event + LOCK)
+    enter(event)
+}
+@inline(never) @overflow(wrap)
+priv fn release(event: u32) needs { std.Unsafe, Os, idf.Rtos } {
+    exit(event)
+    Os.unlock(event + LOCK)
+}
+
+/// `trigger_select_for_event`.
+priv fn wake_all(event: u32) needs { std.Unsafe, Vfs } {
+    let waiter = get(event, WAITERS)
+    while waiter != 0 {
+        Vfs.wake(get(waiter, IS_LOCAL), get(waiter, SEMAPHORE))
+        waiter = get(waiter, NEXT)
+    }
+}
+
+/// The set bit of an event in an `fd_set`, whose first word it is in or whose second.
+@inline(always) @overflow(wrap)
+priv fn word_of(set: u32, fd: u32) -> u32 { set + (fd >> 5) * 4 }
+@inline(always)
+priv fn has(set: u32, fd: u32) -> bool needs { std.Unsafe } { idf.load(word_of(set, fd)) >> (fd & 31) & 1 != 0 }
+@inline(always)
+priv fn add(set: u32, fd: u32) needs { std.Unsafe } { idf.store(word_of(set, fd), idf.load(word_of(set, fd)) | 1u32 << (fd & 31)) }
+@inline(always)
+priv fn remove(set: u32, fd: u32) needs { std.Unsafe } { idf.store(word_of(set, fd), idf.load(word_of(set, fd)) & ~(1u32 << (fd & 31))) }
+
+/// `event_start_select`. The sets keep only what is ready already. A failure leaves the nodes made before it, as in C.
+@export("blood_eventfd_start_select")
+@overflow(wrap)
+pub fn start_select(n: i32, read: u32, write: u32, error: u32, is_local: u32, semaphore: u32, state: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Rtos, idf.Libc } {
+        let (asked, ready): (u32, bool) = (0, false)
+        let end = if n.to_u32() < count() { n.to_u32() } else { count() }
+        for fd in 0..end {
+            let event = event_at(fd)
+            Os.lock(event + LOCK)
+            if is_open(event, fd) && (has(read, fd) || has(write, fd) || has(error, fd)) {
+                let waiter = idf.Libc.malloc(WAITER_BYTES)
+                if waiter == 0 {
+                    Os.unlock(event + LOCK)
+                    return idf.NO_MEM
+                }
+                enter(event)
+                set(waiter, EVENT, fd)
+                set(waiter, IS_LOCAL, is_local)
+                set(waiter, SEMAPHORE, semaphore)
+                set(waiter, ERROR_SET, if has(error, fd) { error } else { 0 })
+                remove(error, fd)
+                // An event can always be written to.
+                if has(write, fd) { ready = true }
+                set(waiter, READ_SET, 0)
+                if has(read, fd) {
+                    set(waiter, READ_SET, read)
+                    if idf.load_u8(event + IS_SET) != 0 { ready = true } else { remove(read, fd) }
+                }
+                let first = get(event, WAITERS)
+                set(waiter, PREVIOUS, 0)
+                set(waiter, NEXT, first)
+                if first != 0 { set(first, PREVIOUS, waiter) }
+                set(waiter, NEXT_ASKED, asked)
+                asked = waiter
+                set(event, WAITERS, waiter)
+                exit(event)
+            }
+            Os.unlock(event + LOCK)
+        }
+        idf.store(state, asked)
+        if ready { Vfs.wake(is_local, semaphore) }
+        idf.OK
+    }
+}
+
+/// `event_end_select`: answers for each event, and takes the nodes off the events' lists.
+@export("blood_eventfd_end_select")
+@overflow(wrap)
+pub fn end_select(state: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Libc } {
+        let waiter = state
+        while waiter != 0 {
+            let fd = get(waiter, EVENT)
+            let event = event_at(fd)
+            hold(event)
+            if !is_open(event, fd) {
+                // Closed meanwhile.
+                let error = get(waiter, ERROR_SET)
+                if error != 0 { add(error, fd) }
+            } else {
+                let read = get(waiter, READ_SET)
+                if read != 0 && idf.load_u8(event + IS_SET) != 0 { add(read, fd) }
+            }
+            let (previous, next, next_asked) = (get(waiter, PREVIOUS), get(waiter, NEXT), get(waiter, NEXT_ASKED))
+            if previous != 0 { set(previous, NEXT, next) } else { set(event, WAITERS, next) }
+            if next != 0 { set(next, PREVIOUS, previous) }
+            // The last `select` of a closed event frees it.
+            if previous == 0 && next == 0 && idf.load_i32(event + FD) == CLOSING { idf.store_i32(event + FD, FREE) }
+            release(event)
+            idf.Libc.free(waiter)
+            waiter = next_asked
+        }
+        idf.OK
+    }
+}
+
+/// `signal_event_fd_from_isr`, for an event made for it.
+@inline(never) @overflow(wrap)
+priv fn write_from_isr(event: u32, fd: u32, data: u32) -> i32 needs { std.Unsafe, Os, Vfs, idf.Rtos, idf.Errno } {
+    let (result, switches): (i32, bool) = (COUNT_BYTES.to_i32(), false)
+    idf.enter(event + MUX)
+    if is_open(event, fd) {
+        idf.store_u8(event + IS_SET, 1)
+        idf.store_wide(event + VALUE, idf.load_wide(event + VALUE) + idf.load_wide(data))
+        let waiter = get(event, WAITERS)
+        while waiter != 0 {
+            // C hands over a variable it never sets, and the callee only ever makes it true.
+            let woken: i32 = idf.FALSE
+            Vfs.wake_from_isr(get(waiter, IS_LOCAL), get(waiter, SEMAPHORE), mut woken)
+            if woken != idf.FALSE { switches = true }
+            waiter = get(waiter, NEXT)
+        }
+    } else { result = idf.fails(idf.EBADF) }
+    idf.exit(event + MUX)
+    if switches { Os.switch_task() }
+    result
+}
+
+@inline(always)
+priv fn takes(fd: i32, data: u32, size: u32) -> bool needs { std.Unsafe, Data } { fd.to_u32() < count() && data != 0 && size == COUNT_BYTES }
+
+/// `event_write`.
+@export("blood_eventfd_write")
+@overflow(wrap)
+pub fn write(fd: i32, data: u32, size: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Rtos, idf.Cpu, idf.Errno } {
+        if !takes(fd, data, size) { return idf.fails(idf.EINVAL) }
+        let event = event_at(fd.to_u32())
+        if !idf.can_yield() { return write_from_isr(event, fd.to_u32(), data) }
+        hold(event)
+        let result = if is_open(event, fd.to_u32()) {
+            idf.store_u8(event + IS_SET, 1)
+            idf.store_wide(event + VALUE, idf.load_wide(event + VALUE) + idf.load_wide(data))
+            wake_all(event)
+            COUNT_BYTES.to_i32()
+        } else { idf.fails(idf.EBADF) }
+        release(event)
+        result
+    }
+}
+
+/// `event_read`. It never waits: the count may be 0.
+@export("blood_eventfd_read")
+@overflow(wrap)
+pub fn read(fd: i32, out: u32, size: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, idf.Rtos, idf.Errno } {
+        if !takes(fd, out, size) { return idf.fails(idf.EINVAL) }
+        let event = event_at(fd.to_u32())
+        hold(event)
+        let result = if is_open(event, fd.to_u32()) {
+            idf.store_wide(out, idf.load_wide(event + VALUE))
+            idf.store_u8(event + IS_SET, 0)
+            idf.store_wide(event + VALUE, 0)
+            COUNT_BYTES.to_i32()
+        } else { idf.fails(idf.EBADF) }
+        release(event)
+        result
+    }
+}
+
+/// `event_close`.
+@export("blood_eventfd_close")
+@overflow(wrap)
+pub fn close(fd: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Rtos, idf.Errno } {
+        if fd.to_u32() >= count() { return idf.fails(idf.EINVAL) }
+        let event = event_at(fd.to_u32())
+        hold(event)
+        let result = if is_open(event, fd.to_u32()) {
+            if get(event, WAITERS) == 0 { idf.store_i32(event + FD, FREE) } else {
+                idf.store_i32(event + FD, CLOSING)
+                wake_all(event)
+            }
+            idf.store_wide(event + VALUE, 0)
+            0
+        } else { idf.fails(idf.EBADF) }
+        release(event)
+        result
+    }
+}
+
+@export("esp_vfs_eventfd_register")
+@overflow(wrap)
+pub fn register(config: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Libc } {
+        if config == 0 || idf.load(config) >= FDS { return idf.INVALID_ARG }
+        if id() != FREE { return idf.INVALID_STATE }
+        let n = idf.load(config)
+        let events = idf.Libc.calloc(n, EVENT_BYTES, idf.CAP_DEFAULT)
+        idf.store(Data.events().raw().to_u32(), n)
+        set(Data.events().raw().to_u32(), 4, events)
+        for fd in 0..n {
+            Os.lock_init(event_at(fd) + LOCK)
+            idf.store_i32(event_at(fd) + FD, FREE)
+        }
+        // An `esp_vfs_t`, null for each function this driver doesn't have, and room for one with every option on.
+        let driver: [u32; 41] = [0; 41]
+        driver[DRIVER_FLAGS] = DEFAULT
+        driver[DRIVER_WRITE] = Data.write().raw().to_u32()
+        driver[DRIVER_READ] = Data.read().raw().to_u32()
+        driver[DRIVER_CLOSE] = Data.close().raw().to_u32()
+        if HAS_SELECT {
+            driver[DRIVER_START] = Data.start_select().raw().to_u32()
+            driver[DRIVER_END] = Data.end_select().raw().to_u32()
+        }
+        Vfs.register(driver, 0, Data.id().raw().to_u32())
+    }
+}
+
+@export("esp_vfs_eventfd_unregister")
+@overflow(wrap)
+pub fn unregister() -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Libc } {
+        if id() == FREE { return idf.INVALID_STATE }
+        let code = Vfs.unregister(id())
+        if code == idf.OK { idf.store_i32(Data.id().raw().to_u32(), FREE) }
+        for fd in 0..count() { Os.lock_close(event_at(fd) + LOCK) }
+        idf.Libc.free(event_at(0))
+        code
+    }
+}
+
+/// Makes an event that starts at `first`, and answers its descriptor. With none free it answers -1 and leaves
+/// `errno` alone, as C does.
+@export("eventfd")
+@overflow(wrap)
+pub fn eventfd(first: u32, flags: i32) -> i32 {
+    provide { std.Unsafe, Data, Os, Vfs, idf.Rtos, idf.Errno } {
+        if flags & ~SUPPORT_ISR != 0 { return idf.fails(idf.EINVAL) }
+        if id() == FREE { return idf.fails(EACCES) }
+        for fd in 0..count() {
+            let event = event_at(fd)
+            Os.lock(event + LOCK)
+            if idf.load_i32(event + FD) != FREE {
+                Os.unlock(event + LOCK)
+                continue
+            }
+            let descriptor: i32 = -1
+            let code = Vfs.register_fd(id(), fd, false, mut descriptor)
+            if code != idf.OK {
+                Os.unlock(event + LOCK)
+                return idf.fails(if code == idf.NO_MEM { idf.ENOMEM } else if code == idf.INVALID_ARG { idf.EINVAL } else { EIO })
+            }
+            set(event, FD, fd)
+            idf.store_u8(event + FROM_ISR, if flags != 0 { 1 } else { 0 })
+            if sdkconfig.ESP_SYSTEM_SINGLE_CORE_MODE == 0 {
+                idf.store(event + MUX, idf.MUX_FREE)
+                idf.store(event + MUX + 4, 0)
+            }
+            enter(event)
+            idf.store_u8(event + IS_SET, 0)
+            idf.store_wide(event + VALUE, first.to_u64())
+            set(event, WAITERS, 0)
+            release(event)
+            return descriptor
+        }
+        -1
+    }
+}
+
+pub fn root() {}
