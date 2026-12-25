@@ -1,0 +1,10 @@
+if(NOT CONFIG_ESP_PHY_ENABLED OR NOT CONFIG_IDF_TARGET_ESP32)
+    message(STATUS "Blood: phy_common is for the ESP32's radio, so it stays out")
+    return()
+endif()
+set(BLOOD_PHY_COMMON_WITHOUT)
+if(NOT CONFIG_BT_ENABLED AND NOT CONFIG_ESP_WIFI_ENABLED)
+    set(BLOOD_PHY_COMMON_WITHOUT WITHOUT phy_enabled_modem_contains)
+endif()
+blood_replace(COMPONENT esp_phy OBJECT phy_common SOURCES phy_common.c PACKAGE ${CMAKE_CURRENT_LIST_DIR}
+              CONFIG ESP_WIFI_ENABLED BT_ENABLED ESP_PHY_PLL_TRACK_DEBUG ${BLOOD_PHY_COMMON_WITHOUT})

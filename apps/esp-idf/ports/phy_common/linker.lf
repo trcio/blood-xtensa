@@ -1,0 +1,5 @@
+# The one function phy_common.c marks IRAM_ATTR.
+[mapping:blood_phy_common]
+archive: libesp_phy.a
+entries:
+    phy_common: phy_ant_need_update (noflash)

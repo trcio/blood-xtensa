@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: 2023-2025 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's components/esp_phy/src/phy_common.c.
+
+/// Who uses the radio, when its oscillator was last tuned, and which antennas it has: every function
+/// `components/esp_phy/src/phy_common.c` exports on the ESP32.
+namespace phy_common;
+
+/// `esp_phy_modem_t`, a bit for each user of the radio.
+priv const WIFI: u32 = 1
+priv const BLUETOOTH: u32 = 2
+priv const IEEE802154: u32 = 4
+priv const HAS_WIFI: bool = sdkconfig.ESP_WIFI_ENABLED != 0
+priv const HAS_BLUETOOTH: bool = sdkconfig.BT_ENABLED != 0
+/// `PHY_TRACK_PLL_PERIOD_IN_US`.
+priv const PERIOD: i64 = 1000000
+
+/// `esp_phy_ant_config_t`: how receiving and sending choose an antenna, `esp_phy_ant_mode_t`, which one is the first, and both antennas' numbers,
+/// four bits each.
+priv const RECEIVE: u32 = 0
+priv const FIRST: u32 = 4
+priv const SEND: u32 = 8
+priv const NUMBERS: u32 = 12
+priv const ANTENNA_BYTES: u32 = 16
+priv const ONLY_1: u32 = 1
+priv const AUTOMATIC: u32 = 2
+priv const MODES: u32 = 3
+priv const ANTENNAS: u32 = 2
+
+/// `gpio_config_t`, and `ANT_SEL0_IDX`, the first of the signals that switch antennas.
+@repr(C) @derive(Copy)
+pub struct Pin { mask: u64, mode: u32, pull_up: u32, pull_down: u32, interrupt: u32 }
+priv const OUTPUT: u32 = 2
+priv const ANTENNA_SIGNAL: u32 = 216
+priv const PINS: u32 = 4
+
+priv extern service Data {
+    /// `s_phy_modem_flag`, `phy_track_pll_timer`, `s_phy_ant_gpio_config`, a byte for each of four pins, and `s_phy_ant_config`.
+    @c_static("blood_phy_state", init: [0; 7]) fn state() -> std.ffi.MutPtr<u32>;
+    /// When each kind of user's oscillator was last tuned, 64 bits each: Wi-Fi's, then the others'.
+    @c_static("blood_phy_tuned", init: [0; 4]) fn tuned() -> std.ffi.MutPtr<u32>;
+    /// `s_phy_ant_need_update_flag`, read with the flash cache off.
+    @c_static("blood_phy_new_antennas", init: [0]) fn has_new_antennas() -> std.ffi.MutPtr<u32>;
+    /// `esp_timer_create_args_t`, and "phy-track-pll-timer".
+    @c_static("blood_phy_timer", init: ["blood_phy_tune", 0, 0, "blood_phy_timer_name", 0], const: true) fn timer() -> std.ffi.Ptr<u32>;
+    @c_static("blood_phy_timer_name", init: [0x2D79_6870, 0x6361_7274, 0x6C70_2D6B, 0x6974_2D6C, 0x0072_656D], const: true) fn timer_name() -> std.ffi.Ptr<u32>;
+}
+priv const USERS: u32 = 0
+priv const TIMER: u32 = 4
+priv const ANTENNA_PINS: u32 = 8
+priv const ANTENNA: u32 = 12
+
+priv extern service Os {
+    fn now() -> i64 = "esp_timer_get_time";
+    fn new_timer(args: u32, out: u32) -> i32 = "esp_timer_create";
+    fn start_timer(timer: u32, period: u64) -> i32 = "esp_timer_start_periodic";
+    fn stop_timer(timer: u32) -> i32 = "esp_timer_stop";
+    fn delete_timer(timer: u32) -> i32 = "esp_timer_delete";
+    fn lock(mut lock: u32) = "_lock_acquire";
+    fn unlock(mut lock: u32) = "_lock_release";
+    fn is_reserved(pins: u64) -> bool = "esp_gpio_is_reserved";
+    fn configure(pin: Pin) -> i32 = "gpio_config";
+    fn connect(pin: u32, signal: u32, is_inverted: bool, enable_is_inverted: bool) = "esp_rom_gpio_connect_out_signal";
+}
+/// Espressif's radio library, and `phy_init.c`.
+priv extern service Radio {
+    fn tune(for_wifi: bool, for_others: bool) = "phy_param_track_tot";
+    fn set_first(antenna: u8) = "ant_dft_cfg";
+    fn set_send(antenna: u8) = "ant_tx_cfg";
+    fn set_receive(is_automatic: bool, first: u8, second: u8) = "ant_rx_cfg";
+    fn lock() -> u32 = "phy_get_lock";
+}
+priv extern service Own { fn update_antennas() = "phy_ant_update"; }
+
+priv const COLORS: bool = sdkconfig.LOG_COLORS != 0
+priv const ERROR: bool = sdkconfig.LOG_MAXIMUM_LEVEL >= idf.ERROR
+priv extern service Out { fn three(level: u32, tag: std.ffi.CStr, format: std.ffi.CStr, ...time: u32, tag2: std.ffi.CStr, a: u32, b: u32, c: u32) = "esp_log_write"; }
+@inline(always)
+priv fn error(text: std.ffi.CStr) needs { idf.Log } {
+    if ERROR { idf.Log.text(idf.ERROR, c"phy_comm", if COLORS { c"\u{1b}[0;31mE (%lu) %s: %s\u{1b}[0m\n" } else { c"E (%lu) %s: %s\n" }, idf.Log.timestamp(), c"phy_comm", text) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn state_at(field: u32) -> u32 needs { Data } { Data.state().raw().to_u32() + field }
+@inline(always) @overflow(wrap)
+priv fn get(at: u32, field: u32) -> u32 needs { std.Unsafe } { idf.load(at + field) }
+
+// Users.
+
+/// The flags are read and written whole, in memory both cores see.
+@inline(always)
+priv fn users() -> u32 needs { std.Unsafe, Data } { idf.reg_read(state_at(USERS)) }
+@export("phy_enabled_modem_contains")
+pub fn has_user(user: u32) -> bool { provide { std.Unsafe, Data } { users() & user != 0 } }
+@export("phy_set_modem_flag")
+pub fn add_user(user: u32) { provide { std.Unsafe, Data } { idf.reg_write(state_at(USERS), users() | user) } }
+@export("phy_clr_modem_flag")
+pub fn remove_user(user: u32) { provide { std.Unsafe, Data } { idf.reg_write(state_at(USERS), users() & ~user) } }
+@export("phy_get_modem_flag")
+pub fn all_users() -> u32 { provide { std.Unsafe, Data } { users() } }
+
+// The oscillator, `PLL` in C, which drifts with the temperature.
+
+/// Where the time of a kind of user is, 0 for Wi-Fi and 1 for the others.
+@inline(always) @overflow(wrap)
+priv fn tuned_at(kind: u32) -> u32 needs { Data } { Data.tuned().raw().to_u32() + 8 * kind }
+
+/// `phy_track_pll_internal`.
+@inline(never)
+priv fn tune_now() needs { std.Unsafe, Data, Os, Radio, idf.Log } {
+    let wifi = HAS_WIFI && users() & WIFI != 0
+    if wifi { idf.store_i64(tuned_at(0), Os.now()) }
+    let others = HAS_BLUETOOTH && users() & (BLUETOOTH | IEEE802154) != 0
+    if others { idf.store_i64(tuned_at(1), Os.now()) }
+    if !wifi && !others { return }
+    if sdkconfig.ESP_PHY_PLL_TRACK_DEBUG != 0 {
+        if HAS_BLUETOOTH { say(others, c"I (%lu) %s: BT or IEEE802154 tracks PLL: %s\n", c"\u{1b}[0;32mI (%lu) %s: BT or IEEE802154 tracks PLL: %s\u{1b}[0m\n") }
+        if HAS_WIFI { say(wifi, c"I (%lu) %s: Wi-Fi tracks PLL: %s\n", c"\u{1b}[0;32mI (%lu) %s: Wi-Fi tracks PLL: %s\u{1b}[0m\n") }
+    }
+    Radio.tune(wifi, others)
+}
+@inline(always)
+priv fn say(is_true: bool, format: std.ffi.CStr, colored: std.ffi.CStr) needs { idf.Log } {
+    if sdkconfig.LOG_MAXIMUM_LEVEL >= idf.INFO { idf.Log.text(idf.INFO, c"PLL_TRACK", if COLORS { colored } else { format }, idf.Log.timestamp(), c"PLL_TRACK", if is_true { c"True" } else { c"False" }) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn is_due(kind: u32) -> bool needs { std.Unsafe, Data, Os } { Os.now() - idf.load_i64(tuned_at(kind)) > PERIOD }
+/// Tunes when the last time is a second ago, for a radio that is off too often for the timer.
+@export("phy_track_pll")
+pub fn tune_when_due() {
+    provide { std.Unsafe, Data, Os, Radio, idf.Log } {
+        let wifi = HAS_WIFI && users() & WIFI != 0 && is_due(0)
+        if wifi || HAS_BLUETOOTH && users() & (BLUETOOTH | IEEE802154) != 0 && is_due(1) { tune_now() }
+    }
+}
+
+/// `phy_track_pll_timer_callback`. The lock is a handle, so a copy of it is the same lock.
+@export("blood_phy_tune")
+pub fn on_timer(arg: u32) {
+    provide { std.Unsafe, Data, Os, Radio, idf.Log } {
+        let lock = Radio.lock()
+        Os.lock(mut lock)
+        tune_now()
+        Os.unlock(mut lock)
+    }
+}
+@export("phy_track_pll_init")
+pub fn start_tuning() {
+    provide { std.Unsafe, Data, Os, idf.Libc } {
+        idf.check_error(Os.new_timer(Data.timer().raw().to_u32(), state_at(TIMER)), c"phy_common.c", 115, c"phy_track_pll_init", c"esp_timer_create(&phy_track_pll_timer_args, &phy_track_pll_timer)")
+        idf.check_error(Os.start_timer(idf.load(state_at(TIMER)), 1000000), c"phy_common.c", 116, c"phy_track_pll_init", c"esp_timer_start_periodic(phy_track_pll_timer, PHY_TRACK_PLL_PERIOD_IN_US)")
+    }
+}
+@export("phy_track_pll_deinit")
+pub fn stop_tuning() {
+    provide { std.Unsafe, Data, Os, idf.Libc } {
+        idf.check_error(Os.stop_timer(idf.load(state_at(TIMER))), c"phy_common.c", 121, c"phy_track_pll_deinit", c"esp_timer_stop(phy_track_pll_timer)")
+        idf.check_error(Os.delete_timer(idf.load(state_at(TIMER))), c"phy_common.c", 122, c"phy_track_pll_deinit", c"esp_timer_delete(phy_track_pll_timer)")
+    }
+}
+
+// Antennas.
+
+@export("phy_ant_need_update")
+pub fn has_new_antennas() -> bool { provide { std.Unsafe, Data } { idf.load(Data.has_new_antennas().raw().to_u32()) != 0 } }
+@export("phy_ant_clr_update_flag")
+pub fn antennas_are_set() { provide { std.Unsafe, Data } { idf.store(Data.has_new_antennas().raw().to_u32(), 0) } }
+
+/// Connects the pins that switch antennas, up to four: a byte for each, the lowest bit whether there is one, then its number. All or none.
+@export("esp_phy_set_ant_gpio")
+@overflow(wrap)
+pub fn set_pins(pins: u32) -> i32 {
+    provide { std.Unsafe, Data, Os, Out, idf.Log } {
+        if pins == 0 {
+            error(c"Invalid configuration")
+            return idf.INVALID_ARG
+        }
+        for n in 0..PINS {
+            let pin = idf.load_u8(pins + n)
+            // C asks about the number as if it were a mask of pins, and so does this.
+            if pin & 1 != 0 && Os.is_reserved((pin >> 1).to_u64()) {
+                if ERROR { Out.three(idf.ERROR, c"phy_comm", if COLORS { c"\u{1b}[0;31mE (%lu) %s: gpio[%d] number: %d is reserved\n\u{1b}[0m\n" } else { c"E (%lu) %s: gpio[%d] number: %d is reserved\n\n" }, idf.Log.timestamp(), c"phy_comm", n, pin >> 1, 0) }
+                return idf.INVALID_ARG
+            }
+        }
+        for n in 0..PINS {
+            let pin = idf.load_u8(pins + n)
+            if pin & 1 != 0 {
+                let _ = Os.configure(Pin { mask: 1u64 << (pin >> 1 & 63), mode: OUTPUT, pull_up: 0, pull_down: 0, interrupt: 0 })
+                Os.connect(pin >> 1, ANTENNA_SIGNAL + n, false, false)
+            }
+        }
+        for n in 0..PINS { idf.store_u8(state_at(ANTENNA_PINS) + n, idf.load_u8(pins + n)) }
+        idf.OK
+    }
+}
+@export("esp_phy_get_ant_gpio")
+@overflow(wrap)
+pub fn pins(out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Log } {
+        if out == 0 {
+            error(c"Invalid configuration")
+            return idf.INVALID_ARG
+        }
+        for n in 0..PINS { idf.store_u8(out + n, idf.load_u8(state_at(ANTENNA_PINS) + n)) }
+        idf.OK
+    }
+}
+
+/// Tells the radio library which antennas to use.
+@export("phy_ant_update")
+@overflow(wrap)
+pub fn update_antennas() {
+    provide { std.Unsafe, Data, Radio } {
+        let at = state_at(ANTENNA)
+        let numbers = get(at, NUMBERS)
+        let (first, second) = ((numbers & 15).to_u8(), (numbers >> 4 & 15).to_u8())
+        let (receive, send) = (get(at, RECEIVE), get(at, SEND))
+        Radio.set_first(if get(at, FIRST) == 1 { 1 } else { 0 })
+        Radio.set_send(if send == ONLY_1 { second } else { first })
+        Radio.set_receive(receive == AUTOMATIC, if receive == ONLY_1 { second } else { first }, if receive == ONLY_1 || receive == AUTOMATIC { second } else { first })
+    }
+}
+
+/// `phy_ant_config_check`.
+@inline(always)
+priv fn is_possible(antennas: u32) -> bool needs { std.Unsafe, Out, idf.Log } {
+    let (receive, send, first) = (get(antennas, RECEIVE), get(antennas, SEND), get(antennas, FIRST))
+    if receive >= MODES || send >= MODES || first >= ANTENNAS {
+        if ERROR { Out.three(idf.ERROR, c"phy_comm", if COLORS { c"\u{1b}[0;31mE (%lu) %s: Invalid antenna: rx=%d, tx=%d, default=%d\u{1b}[0m\n" } else { c"E (%lu) %s: Invalid antenna: rx=%d, tx=%d, default=%d\n" }, idf.Log.timestamp(), c"phy_comm", receive, send, first) }
+        return false
+    }
+    if send == AUTOMATIC && receive != AUTOMATIC {
+        error(c"If tx ant is AUTO, also need to set rx ant to AUTO")
+        return false
+    }
+    true
+}
+@export("esp_phy_set_ant")
+pub fn set_antennas(antennas: u32) -> i32 {
+    provide { std.Unsafe, Data, Own, Out, idf.Libc, idf.Log } {
+        if antennas == 0 || !is_possible(antennas) { return idf.INVALID_ARG }
+        let _ = idf.Libc.copy(state_at(ANTENNA), antennas, ANTENNA_BYTES)
+        // A radio that is off gets them when it is turned on.
+        if users() == 0 { idf.store(Data.has_new_antennas().raw().to_u32(), 1) } else { Own.update_antennas() }
+        idf.OK
+    }
+}
+@export("esp_phy_get_ant")
+pub fn antennas(out: u32) -> i32 {
+    provide { std.Unsafe, Data, idf.Libc, idf.Log } {
+        if out == 0 {
+            error(c"Invalid args")
+            return idf.INVALID_ARG
+        }
+        let _ = idf.Libc.copy(out, state_at(ANTENNA), ANTENNA_BYTES)
+        idf.OK
+    }
+}
+
+pub fn root() {}

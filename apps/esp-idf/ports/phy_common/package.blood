@@ -1,0 +1,2 @@
+/// `components/esp_phy/src/phy_common.c` of ESP-IDF 5.4.2, in Blood.
+Package { name: "phy_common", entry: "phy_common.root", ffi: Ffi { symbols: ["*", "@asm"] } }
