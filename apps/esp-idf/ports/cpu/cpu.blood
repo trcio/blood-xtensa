@@ -1,0 +1,176 @@
+// SPDX-FileCopyrightText: 2020-2024 Espressif Systems (Shanghai) CO LTD
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified: rewritten in Blood from ESP-IDF 5.4.2's
+// components/esp_hw_support/cpu.c, with parts of
+// components/hal/esp32/include/hal/cpu_utility_ll.h and components/xtensa/include/xt_utils.h.
+
+/// Stopping, starting and resetting a core, its breakpoints and watchpoints, and compare-and-set: every function
+/// `components/esp_hw_support/cpu.c` exports.
+///
+/// The panic handler and code without the flash cache call these. IDF's own `linker.lf` puts them in IRAM, by the
+/// names they have here too.
+namespace cpu;
+
+priv const CORES: i32 = 2
+
+/// `RTC_CNTL_OPTIONS0_REG` and `RTC_CNTL_SW_CPU_STALL_REG`. A core stands still while its 2 bits in the first and its
+/// 6 in the second hold 0x86 between them, 2 and 0x21.
+priv const OPTIONS: u32 = 0x3FF4_8000
+priv const STALLS: u32 = 0x3FF4_80AC
+priv const LOW_BITS: u32 = 3
+priv const HIGH_BITS: u32 = 0x3F
+priv const LOW_KEY: u32 = 2
+priv const HIGH_KEY: u32 = 0x21
+priv const RESET_0: u32 = 1 << 5
+priv const RESET_1: u32 = 1 << 4
+
+/// `SOC_CPU_WATCHPOINTS_NUM`, `SOC_CPU_WATCHPOINT_MAX_REGION_SIZE` and `esp_cpu_watchpoint_trigger_t`.
+priv const WATCHPOINTS: i32 = 2
+priv const MOST_BYTES: u32 = 64
+priv const ON_LOAD: u32 = 0
+priv const ON_STORE: u32 = 1
+priv const ON_ACCESS: u32 = 2
+
+/// `SOC_EXTRAM_DATA_LOW` and `_HIGH`.
+priv const EXTERNAL: u32 = 0x3F80_0000
+priv const EXTERNAL_END: u32 = 0x3FC0_0000
+
+priv extern service Core {
+    @asm("waiti 0") fn wait();
+    @asm("rsr.ibreakenable %0") fn breakpoints() -> u32;
+    @asm("wsr.ibreakenable %0") fn set_breakpoints(on: u32);
+    @asm("wsr.ibreaka0 %0") fn set_break_0(at: u32);
+    @asm("wsr.ibreaka1 %0") fn set_break_1(at: u32);
+    @asm("wsr.dbreaka0 %0") fn set_watch_0(at: u32);
+    @asm("wsr.dbreaka1 %0") fn set_watch_1(at: u32);
+    @asm("wsr.dbreakc0 %0") fn control_watch_0(control: u32);
+    @asm("wsr.dbreakc1 %0") fn control_watch_1(control: u32);
+    /// C's `%`, which here leaves division by zero to the CPU.
+    @asm("remu %0, %1, %2") fn remainder(a: u32, b: u32) -> u32;
+    @asm("mov %0, %3 ; wsr.scompare1 %2 ; s32c1i %0, %1, 0") fn compare_and_set(at: u32, expected: u32, desired: u32) -> u32;
+    @asm("rsil %0, 3") fn mask() -> u32;
+    @asm("memw ; wsr.ps %0") fn unmask(status: u32);
+}
+
+priv extern service Data {
+    /// Held while a core compares and sets a word in external RAM, where the instruction for it doesn't work.
+    @c_static("blood_external_cas", init: [0]) fn external_lock() -> std.ffi.MutPtr<u32>;
+}
+
+@inline(always)
+priv fn check(core: i32, line: i32, func: std.ffi.CStr) needs { idf.Libc } { idf.check(core >= 0 && core < CORES, c"cpu.c", line, func, c"core_id >= 0 && core_id < SOC_CPU_CORES_NUM") }
+
+@export("esp_cpu_stall")
+pub fn stall(core: i32) {
+    provide { std.Unsafe, idf.Libc } {
+        check(core, 33, c"esp_cpu_stall")
+        let low: u32 = if core == 0 { 2 } else { 0 }
+        let high: u32 = if core == 0 { 26 } else { 20 }
+        idf.reg_clear(OPTIONS, LOW_BITS << low)
+        idf.reg_set(OPTIONS, LOW_KEY << low)
+        idf.reg_clear(STALLS, HIGH_BITS << high)
+        idf.reg_set(STALLS, HIGH_KEY << high)
+    }
+}
+
+@export("esp_cpu_unstall")
+pub fn unstall(core: i32) {
+    provide { std.Unsafe, idf.Libc } {
+        check(core, 41, c"esp_cpu_unstall")
+        idf.reg_clear(OPTIONS, if core == 0 { LOW_BITS << 2 } else { LOW_BITS })
+        idf.reg_clear(STALLS, if core == 0 { HIGH_BITS << 26 } else { HIGH_BITS << 20 })
+    }
+}
+
+@export("esp_cpu_reset")
+pub fn reset(core: i32) {
+    provide { std.Unsafe, idf.Libc } {
+        check(core, 48, c"esp_cpu_reset")
+        idf.reg_set(OPTIONS, if core == 0 { RESET_0 } else { RESET_1 })
+    }
+}
+
+@export("esp_cpu_wait_for_intr")
+pub fn wait_for_interrupt() { provide { Core } { Core.wait() } }
+
+@export("esp_cpu_set_breakpoint")
+pub fn set_breakpoint(n: u32, at: u32) -> i32 {
+    provide { Core } {
+        if n == 1 { Core.set_break_1(at) } else { Core.set_break_0(at) }
+        Core.set_breakpoints(Core.breakpoints() | bit(n))
+        idf.OK
+    }
+}
+
+@export("esp_cpu_clear_breakpoint")
+pub fn clear_breakpoint(n: u32) -> i32 {
+    provide { Core } {
+        Core.set_breakpoints(Core.breakpoints() & ~bit(n))
+        if n == 1 { Core.set_break_1(0) } else { Core.set_break_0(0) }
+        idf.OK
+    }
+}
+
+/// `BIT(n)`, whose shift takes the low 5 bits of `n`.
+@inline
+priv fn bit(n: u32) -> u32 { 1 << (n & 31) }
+
+@export("esp_cpu_set_watchpoint")
+@overflow(wrap)
+pub fn set_watchpoint(n: i32, at: u32, bytes: u32, trigger: u32) -> i32 {
+    provide { Core, idf.Bits } {
+        if n < 0 || n >= WATCHPOINTS { return idf.INVALID_ARG }
+        // The region is a power of two of bytes, at a multiple of its size.
+        if Core.remainder(at, bytes) != 0 { return idf.INVALID_ARG }
+        if bytes == 0 || bytes > MOST_BYTES || bytes & bytes - 1 != 0 { return idf.INVALID_ARG }
+        let control = 0x3F << (31 - idf.leading_zeros(bytes) & 31) & 0x3F
+        if trigger == ON_LOAD || trigger == ON_ACCESS { control |= 1 << 30 }
+        if trigger == ON_STORE || trigger == ON_ACCESS { control |= 1 << 31 }
+        if n == 1 {
+            Core.set_watch_1(at)
+            Core.control_watch_1(control)
+        } else {
+            Core.set_watch_0(at)
+            Core.control_watch_0(control)
+        }
+        idf.OK
+    }
+}
+
+@export("esp_cpu_clear_watchpoint")
+pub fn clear_watchpoint(n: i32) -> i32 {
+    provide { Core } {
+        if n == 1 {
+            Core.control_watch_1(0)
+            Core.set_watch_1(0)
+        } else {
+            Core.control_watch_0(0)
+            Core.set_watch_0(0)
+        }
+        idf.OK
+    }
+}
+
+/// Sets the word at `at` to `desired` if it is `expected`, and says whether it was. In external RAM another core that
+/// is doing the same makes it fail.
+@export("esp_cpu_compare_and_set")
+pub fn compare_and_set(at: u32, expected: u32, desired: u32) -> bool {
+    provide { std.Unsafe, Core, Data } {
+        if sdkconfig.SPIRAM != 0 && at >= EXTERNAL && at < EXTERNAL_END {
+            let status = Core.mask()
+            let lock = Data.external_lock().raw().to_u32()
+            let was = false
+            if Core.compare_and_set(lock, 0, 1) == 0 {
+                was = idf.reg_read(at) == expected
+                if was { idf.reg_write(at, desired) }
+                idf.reg_write(lock, 0)
+            }
+            Core.unmask(status)
+            return was
+        }
+        Core.compare_and_set(at, expected, desired) == expected
+    }
+}
+
+pub fn root() {}

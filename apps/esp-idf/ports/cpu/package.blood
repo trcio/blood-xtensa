@@ -1,0 +1,2 @@
+/// `components/esp_hw_support/cpu.c` of ESP-IDF 5.4.2, in Blood, for the ESP32.
+Package { name: "cpu", entry: "cpu.root", ffi: Ffi { symbols: ["*", "@asm"] } }
